@@ -1,0 +1,44 @@
+[package]
+name = "termc"
+version = "0.1.0"
+edition = "2024"
+description = "A lightweight native terminal emulator inspired by Tabby, built with CPUI."
+license = "MIT"
+repository = "https://github.com/nqcpn/termc"
+readme = "README.md"
+keywords = ["terminal", "ssh", "sftp", "pty", "cpui"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+cpui = "0.4.3"
+alacritty_terminal = "0.26.0"
+portable-pty = "0.9.0"
+parking_lot = "0.12"
+log = "0.4"
+env_logger = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+russh = { version = "0.67.1", default-features = false, features = [
+    "flate2",
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "4.0.0"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+keyring = "4.2"
+dirs = "7.0"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
