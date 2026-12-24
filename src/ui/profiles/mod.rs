@@ -1,151 +1,21 @@
 //! Tabby-style SSH Profile Manager sheet, Host Key verification dialog,
 //! and runtime secret prompt dialog.
 
-use std::path::PathBuf;
+pub mod dialogs;
+pub mod form;
 
-use cpui::{Color, FileDialog, IconName, Rect, Ui};
+pub use dialogs::{
+    HOST_KEY_DIALOG_KEY, HostKeyModalDecision, SECRET_PROMPT_DIALOG_KEY, SecretPromptDecision,
+    SecretPromptState, render_host_key_dialog, render_secret_prompt_dialog,
+};
+pub use form::ProfileFormState;
+
+use cpui::{Color, IconName, Rect, Ui};
 
 use crate::profile::{SshAuthMethod, SshProfile};
-use crate::session::HostKeyPrompt;
 use crate::ui::ChromeColors;
 
 pub const PROFILES_SHEET_KEY: &str = "ssh-profiles";
-pub const HOST_KEY_DIALOG_KEY: &str = "ssh-host-key";
-pub const SECRET_PROMPT_DIALOG_KEY: &str = "ssh-secret-prompt";
-const KEY_FILE_DIALOG_KEY: &str = "ssh-private-key-file";
-
-/// Editable form fields for creating or updating an [`SshProfile`].
-#[derive(Debug, Clone)]
-pub struct ProfileFormState {
-    /// Empty string for a new profile; existing ID when editing.
-    pub editing_id: Option<String>,
-    pub name: String,
-    pub group: String,
-    pub host: String,
-    pub port: String,
-    pub username: String,
-    pub use_private_key: bool,
-    pub key_path: String,
-    /// Password (when `!use_private_key`) or optional key passphrase (when `use_private_key`).
-    /// Only written to Windows Credential Manager when non-empty.
-    pub secret: String,
-    pub keepalive_secs: String,
-    pub error: Option<String>,
-}
-
-impl Default for ProfileFormState {
-    fn default() -> Self {
-        Self {
-            editing_id: None,
-            name: String::new(),
-            group: String::new(),
-            host: String::new(),
-            port: "22".to_string(),
-            username: default_username(),
-            use_private_key: false,
-            key_path: default_key_path(),
-            secret: String::new(),
-            keepalive_secs: "30".to_string(),
-            error: None,
-        }
-    }
-}
-
-impl ProfileFormState {
-    pub fn from_profile(profile: &SshProfile) -> Self {
-        let (use_private_key, key_path) = match &profile.auth {
-            SshAuthMethod::Password => (false, default_key_path()),
-            SshAuthMethod::PrivateKey { key_path } => {
-                (true, key_path.to_string_lossy().into_owned())
-            }
-        };
-        Self {
-            editing_id: Some(profile.id.clone()),
-            name: profile.name.clone(),
-            group: profile.group.clone().unwrap_or_default(),
-            host: profile.host.clone(),
-            port: profile.port.to_string(),
-            username: profile.username.clone(),
-            use_private_key,
-            key_path,
-            secret: String::new(),
-            keepalive_secs: profile.keepalive_secs.to_string(),
-            error: None,
-        }
-    }
-
-    pub fn validate(&self) -> Result<(SshProfile, Option<String>), String> {
-        let host = self.host.trim();
-        if host.is_empty() {
-            return Err("Host cannot be empty.".to_string());
-        }
-        let username = self.username.trim();
-        if username.is_empty() {
-            return Err("Username cannot be empty.".to_string());
-        }
-        let port: u16 = self
-            .port
-            .trim()
-            .parse()
-            .ok()
-            .filter(|&p| p > 0)
-            .ok_or_else(|| "Port must be a number between 1 and 65535.".to_string())?;
-        let keepalive_secs: u64 = self
-            .keepalive_secs
-            .trim()
-            .parse()
-            .map_err(|_| "KeepAlive interval must be a non-negative integer.".to_string())?;
-
-        let auth = if self.use_private_key {
-            let kp = self.key_path.trim();
-            if kp.is_empty() {
-                return Err("Private key path cannot be empty.".to_string());
-            }
-            SshAuthMethod::PrivateKey {
-                key_path: PathBuf::from(kp),
-            }
-        } else {
-            SshAuthMethod::Password
-        };
-
-        let name = {
-            let trimmed = self.name.trim();
-            if trimmed.is_empty() {
-                format!("{username}@{host}")
-            } else {
-                trimmed.to_string()
-            }
-        };
-
-        let group = {
-            let trimmed = self.group.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        };
-
-        let profile = SshProfile {
-            id: self.editing_id.clone().unwrap_or_default(),
-            name,
-            group,
-            host: host.to_string(),
-            port,
-            username: username.to_string(),
-            auth,
-            keepalive_secs,
-        };
-
-        let secret = if self.secret.is_empty() {
-            None
-        } else {
-            Some(self.secret.clone())
-        };
-
-        Ok((profile, secret))
-    }
-}
 
 /// Visual tone for inline status notices in the SSH Profiles sheet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +110,7 @@ impl ProfilePanelState {
     }
 }
 
+/// Slice-level mirror of `ProfileStore::filter` used until the panel accepts `&ProfileStore`.
 fn profile_matches_filter(
     profile: &SshProfile,
     normalized_query: &str,
@@ -289,7 +160,7 @@ pub fn render_profiles_sheet(
     };
 
     // Handle native file picker result for private key selection.
-    if let Some([chosen]) = ui.file_dialog_result(KEY_FILE_DIALOG_KEY)
+    if let Some([chosen]) = ui.file_dialog_result(form::KEY_FILE_DIALOG_KEY)
         && let Some(form) = &mut state.form
     {
         form.key_path = chosen.to_string_lossy().into_owned();
@@ -305,7 +176,7 @@ pub fn render_profiles_sheet(
         .size(440)
         .children(|ui| {
             if let Some(form) = &mut state.form {
-                if render_profile_form(ui, form, &mut actions) {
+                if form::render_profile_form(ui, form, &mut actions) {
                     state.form = None;
                 }
             } else {
@@ -556,141 +427,6 @@ fn render_profile_list(
     });
 }
 
-fn render_profile_form(
-    ui: &mut Ui<'_>,
-    form: &mut ProfileFormState,
-    actions: &mut Vec<ProfilePanelAction>,
-) -> bool {
-    let mut close_form = false;
-
-    ui.scroll().fill().gap(10).children(|ui| {
-        labeled_input(ui, "Profile Name", &mut form.name, "e.g. Prod API");
-        labeled_input(ui, "Group (optional)", &mut form.group, "e.g. Production");
-
-        ui.row().w_fill().gap(8).children(|ui| {
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("Host").text_size(12).muted();
-                ui.text_input(&mut form.host)
-                    .placeholder("192.168.1.10 or example.com")
-                    .w_fill();
-            });
-            ui.column().w(84).gap(4).children(|ui| {
-                ui.text("Port").text_size(12).muted();
-                ui.text_input(&mut form.port).placeholder("22").w_fill();
-            });
-        });
-
-        labeled_input(ui, "Username", &mut form.username, "root");
-
-        // Auth method selector.
-        ui.column().w_fill().gap(4).children(|ui| {
-            ui.text("Authentication").text_size(12).muted();
-            ui.row().w_fill().gap(8).children(|ui| {
-                let pw_btn = if !form.use_private_key {
-                    ui.button("Password").small().primary()
-                } else {
-                    ui.button("Password").small().outline()
-                };
-                if pw_btn.clicked() {
-                    form.use_private_key = false;
-                }
-
-                let key_btn = if form.use_private_key {
-                    ui.button("Private Key").small().primary()
-                } else {
-                    ui.button("Private Key").small().outline()
-                };
-                if key_btn.clicked() {
-                    form.use_private_key = true;
-                }
-            });
-        });
-
-        if form.use_private_key {
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("Private Key Path").text_size(12).muted();
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.text_input(&mut form.key_path)
-                        .placeholder(r"C:\Users\you\.ssh\id_ed25519")
-                        .w_fill();
-                    if ui.button("Browse…").small().outline().clicked() {
-                        let mut dlg = FileDialog::open_file().title("Select SSH Private Key");
-                        if let Some(ssh_dir) = dirs::home_dir().map(|h| h.join(".ssh"))
-                            && ssh_dir.is_dir()
-                        {
-                            dlg = dlg.directory(ssh_dir);
-                        }
-                        ui.show_file_dialog(KEY_FILE_DIALOG_KEY, dlg);
-                    }
-                });
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("Key Passphrase (saved in Windows Credential Manager)")
-                    .text_size(12)
-                    .muted();
-                let ph = if form.editing_id.is_some() {
-                    "Leave blank to keep existing passphrase"
-                } else {
-                    "Optional passphrase"
-                };
-                ui.text_input(&mut form.secret)
-                    .password()
-                    .placeholder(ph)
-                    .w_fill();
-            });
-        } else {
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("Password (saved in Windows Credential Manager)")
-                    .text_size(12)
-                    .muted();
-                let ph = if form.editing_id.is_some() {
-                    "Leave blank to keep existing or prompt on connect"
-                } else {
-                    "Optional — will prompt on connect if blank"
-                };
-                ui.text_input(&mut form.secret)
-                    .password()
-                    .placeholder(ph)
-                    .w_fill();
-            });
-        }
-
-        labeled_input(
-            ui,
-            "KeepAlive Interval (seconds, 0 = disabled)",
-            &mut form.keepalive_secs,
-            "30",
-        );
-
-        if let Some(err) = &form.error {
-            ui.text(err)
-                .text_size(12)
-                .text_color(ChromeColors::STATUS_EXITED);
-        }
-    });
-
-    ui.row().w_fill().gap(8).justify_end().pt(8).children(|ui| {
-        if ui.button("Cancel").outline().clicked() {
-            close_form = true;
-        }
-        if ui.button("Save Profile").primary().clicked() {
-            match form.validate() {
-                Ok((profile, secret)) => {
-                    form.error = None;
-                    actions.push(ProfilePanelAction::Save { profile, secret });
-                    close_form = true;
-                }
-                Err(msg) => {
-                    form.error = Some(msg);
-                }
-            }
-        }
-    });
-
-    close_form
-}
-
 fn notice_dismiss_button(ui: &mut Ui<'_>) -> bool {
     let resp = ui.canvas(20, 20).aria_label("Dismiss notice").paint(|p| {
         let hovered = p.response().hovered();
@@ -710,201 +446,6 @@ fn notice_dismiss_button(ui: &mut Ui<'_>) -> bool {
     });
     ui.tooltip(&resp, "Dismiss");
     resp.clicked()
-}
-
-fn labeled_input(ui: &mut Ui<'_>, label: &str, value: &mut String, placeholder: &str) {
-    ui.column().w_fill().gap(4).children(|ui| {
-        ui.text(label).text_size(12).muted();
-        ui.text_input(value).placeholder(placeholder).w_fill();
-    });
-}
-
-/// Decision returned by the Host Key verification modal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostKeyModalDecision {
-    Trust,
-    Reject,
-}
-
-/// Render the Host Key verification dialog for `prompt`.
-pub fn render_host_key_dialog(
-    ui: &mut Ui<'_>,
-    prompt: &HostKeyPrompt,
-) -> Option<HostKeyModalDecision> {
-    let mut decision = None;
-    let title = if prompt.is_mismatch {
-        "SSH Host Key Changed!"
-    } else {
-        "Verify SSH Host Key"
-    };
-
-    ui.dialog(HOST_KEY_DIALOG_KEY).title(title).children(|ui| {
-        ui.column().w_fill().gap(10).children(|ui| {
-            if prompt.is_mismatch {
-                ui.row()
-                    .w_fill()
-                    .p(10)
-                    .rounded(6)
-                    .bg(Color::hex(0x3a181c))
-                    .border(1, ChromeColors::STATUS_EXITED)
-                    .children(|ui| {
-                        ui.text(
-                            "WARNING: The remote host key has changed since your last connection. \
-                             This could indicate a man-in-the-middle attack or a reinstalled server.",
-                        )
-                        .text_size(12)
-                        .text_color(ChromeColors::STATUS_EXITED);
-                    });
-            } else {
-                ui.text(format_args!(
-                    "The authenticity of host '{}:{}' cannot be established.",
-                    prompt.host, prompt.port
-                ))
-                .text_size(13);
-            }
-
-            ui.column()
-                .w_fill()
-                .p(10)
-                .gap(4)
-                .rounded(6)
-                .bg(Color::hex(0x10141c))
-                .border(1, ChromeColors::TAB_BORDER)
-                .children(|ui| {
-                    ui.text(format_args!("Host: {}:{}", prompt.host, prompt.port))
-                        .mono()
-                        .text_size(12);
-                    ui.text(format_args!("Algorithm: {}", prompt.algorithm))
-                        .mono()
-                        .text_size(12);
-                    ui.text(format_args!("Fingerprint: {}", prompt.fingerprint))
-                        .mono()
-                        .text_size(12);
-                    if let Some(expected) = &prompt.expected_fingerprint {
-                        ui.text(format_args!("Previous key: {expected}"))
-                            .mono()
-                            .text_size(11)
-                            .muted();
-                    }
-                });
-
-            ui.row().w_fill().gap(8).justify_end().pt(4).children(|ui| {
-                if ui.button("Reject").outline().clicked() {
-                    decision = Some(HostKeyModalDecision::Reject);
-                    ui.close_dialog(HOST_KEY_DIALOG_KEY);
-                }
-                let trust_btn = if prompt.is_mismatch {
-                    ui.button("Replace & Trust").danger()
-                } else {
-                    ui.button("Trust & Connect").primary()
-                };
-                if trust_btn.clicked() {
-                    decision = Some(HostKeyModalDecision::Trust);
-                    ui.close_dialog(HOST_KEY_DIALOG_KEY);
-                }
-            });
-        });
-    });
-
-    if ui.dialog_dismissed(HOST_KEY_DIALOG_KEY) && decision.is_none() {
-        decision = Some(HostKeyModalDecision::Reject);
-    }
-
-    decision
-}
-
-/// Pending state when prompting the user for a password or private-key passphrase.
-#[derive(Debug, Clone)]
-pub struct SecretPromptState {
-    pub profile: SshProfile,
-    pub is_passphrase: bool,
-    pub reconnect_active_tab: bool,
-    pub secret: String,
-    pub save_to_keyring: bool,
-}
-
-/// Decision returned by the runtime secret prompt modal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecretPromptDecision {
-    Connect,
-    Cancel,
-}
-
-/// Render the runtime password / passphrase prompt dialog.
-pub fn render_secret_prompt_dialog(
-    ui: &mut Ui<'_>,
-    state: &mut SecretPromptState,
-) -> Option<SecretPromptDecision> {
-    let mut decision = None;
-    let title = if state.is_passphrase {
-        format!("Passphrase for {}", state.profile.name)
-    } else {
-        format!("Password for {}", state.profile.name)
-    };
-
-    ui.dialog(SECRET_PROMPT_DIALOG_KEY)
-        .title(&title)
-        .children(|ui| {
-            ui.column().w_fill().gap(10).children(|ui| {
-                ui.text(format_args!(
-                    "{}@{}:{}",
-                    state.profile.username, state.profile.host, state.profile.port
-                ))
-                .mono()
-                .text_size(12)
-                .muted();
-
-                let input = ui
-                    .text_input(&mut state.secret)
-                    .password()
-                    .placeholder(if state.is_passphrase {
-                        "Enter private key passphrase"
-                    } else {
-                        "Enter SSH password"
-                    })
-                    .w_fill()
-                    .response();
-
-                ui.checkbox(
-                    &mut state.save_to_keyring,
-                    "Save in Windows Credential Manager",
-                );
-
-                ui.row().w_fill().gap(8).justify_end().pt(4).children(|ui| {
-                    if ui.button("Cancel").outline().clicked() {
-                        decision = Some(SecretPromptDecision::Cancel);
-                        ui.close_dialog(SECRET_PROMPT_DIALOG_KEY);
-                    }
-                    if ui.button("Connect").primary().clicked() || input.submitted() {
-                        decision = Some(SecretPromptDecision::Connect);
-                        ui.close_dialog(SECRET_PROMPT_DIALOG_KEY);
-                    }
-                });
-            });
-        });
-
-    if ui.dialog_dismissed(SECRET_PROMPT_DIALOG_KEY) && decision.is_none() {
-        decision = Some(SecretPromptDecision::Cancel);
-    }
-
-    decision
-}
-
-fn default_username() -> String {
-    std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "root".to_string())
-}
-
-fn default_key_path() -> String {
-    dirs::home_dir()
-        .map(|h| {
-            h.join(".ssh")
-                .join("id_ed25519")
-                .to_string_lossy()
-                .into_owned()
-        })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
