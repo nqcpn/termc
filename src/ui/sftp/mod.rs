@@ -276,29 +276,6 @@ pub(super) fn sidebar_icon_button(
     !disabled && resp.clicked()
 }
 
-pub(super) fn truncate_label(text: &str, max_width: f32, measure: impl Fn(&str) -> f32) -> String {
-    if measure(text) <= max_width {
-        return text.to_owned();
-    }
-    let ellipsis = "…";
-    let ellipsis_w = measure(ellipsis);
-    if ellipsis_w >= max_width {
-        return ellipsis.to_owned();
-    }
-    let mut end = 0usize;
-    for (idx, ch) in text.char_indices() {
-        let next_end = idx + ch.len_utf8();
-        if measure(&text[..next_end]) + ellipsis_w > max_width {
-            break;
-        }
-        end = next_end;
-    }
-    let mut out = String::with_capacity(end + ellipsis.len());
-    out.push_str(&text[..end]);
-    out.push_str(ellipsis);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

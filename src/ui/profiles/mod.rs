@@ -12,7 +12,7 @@ pub use form::ProfileFormState;
 
 use cpui::{Color, IconName, Rect, Ui};
 
-use crate::profile::{SshAuthMethod, SshProfile};
+use crate::profile::{SshAuthMethod, SshProfile, filter_profiles};
 use crate::ui::ChromeColors;
 
 pub const PROFILES_SHEET_KEY: &str = "ssh-profiles";
@@ -100,37 +100,13 @@ impl ProfilePanelState {
         if !has_active_filter {
             return;
         }
-        let q = self.search_query.trim().to_lowercase();
-        let any_match = profiles
-            .iter()
-            .any(|p| profile_matches_filter(p, &q, self.selected_group.as_deref()));
+        let any_match =
+            !filter_profiles(profiles, &self.search_query, self.selected_group.as_deref())
+                .is_empty();
         if !any_match {
             self.clear_filters();
         }
     }
-}
-
-/// Slice-level mirror of `ProfileStore::filter` used until the panel accepts `&ProfileStore`.
-fn profile_matches_filter(
-    profile: &SshProfile,
-    normalized_query: &str,
-    selected_group: Option<&str>,
-) -> bool {
-    if let Some(grp) = selected_group
-        && profile.group.as_deref() != Some(grp)
-    {
-        return false;
-    }
-    if normalized_query.is_empty() {
-        return true;
-    }
-    profile.name.to_lowercase().contains(normalized_query)
-        || profile.host.to_lowercase().contains(normalized_query)
-        || profile.username.to_lowercase().contains(normalized_query)
-        || profile
-            .group
-            .as_deref()
-            .is_some_and(|g| g.to_lowercase().contains(normalized_query))
 }
 
 /// Actions emitted by the SSH Profiles sheet.
@@ -326,11 +302,11 @@ fn render_profile_list(
     }
 
     // Filter matching profiles.
-    let q = state.search_query.trim().to_lowercase();
-    let filtered: Vec<&SshProfile> = profiles
-        .iter()
-        .filter(|p| profile_matches_filter(p, &q, state.selected_group.as_deref()))
-        .collect();
+    let filtered = filter_profiles(
+        profiles,
+        &state.search_query,
+        state.selected_group.as_deref(),
+    );
 
     if filtered.is_empty() {
         ui.column()

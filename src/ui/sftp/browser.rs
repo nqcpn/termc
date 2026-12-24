@@ -7,11 +7,11 @@ use crate::sftp::{
     SftpEntry, SftpEntryKind, SftpSortKey, format_bytes, format_mtime, format_permissions,
     parent_remote_path, sort_and_filter_entries,
 };
-use crate::ui::ChromeColors;
+use crate::ui::{ChromeColors, truncate_for_width};
 
 use super::{
     PaneSftpState, SftpSidebarAction, dialogs, horizontal_divider, open_download_dialog,
-    open_upload_dialog, sidebar_icon_button, truncate_label,
+    open_upload_dialog, sidebar_icon_button,
 };
 
 enum RowAction {
@@ -323,7 +323,7 @@ fn render_file_row(ui: &mut Ui<'_>, entry: &SftpEntry) -> Option<RowAction> {
                     let name_font = cpui::Font::ui(12.0);
                     let meta_font = cpui::Font::ui(10.0);
                     let avail = (w - 20.0).max(16.0);
-                    let name = truncate_label(&entry.name, avail, |s| p.measure(name_font, s));
+                    let name = truncate_for_width(&entry.name, avail, |s| p.measure(name_font, s));
                     p.text(name_font, (20.0, 2.0), &name, ChromeColors::TEXT_PRIMARY);
                     p.text(
                         meta_font,

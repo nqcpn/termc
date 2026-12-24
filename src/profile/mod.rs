@@ -423,29 +423,10 @@ impl ProfileStore {
 
     /// Filter profiles by an optional exact group match and a case-insensitive
     /// substring `query` matched against `name`, `host`, `username`, and `group`.
-    // Reserved for wiring profile search and group filtering in `ui/profiles`.
+    // Convenience wrapper over `filter_profiles` retained for store callers and tests.
     #[allow(dead_code)]
     pub fn filter(&self, query: &str, group: Option<&str>) -> Vec<&SshProfile> {
-        let needle = query.trim().to_lowercase();
-        self.profiles
-            .iter()
-            .filter(|profile| match group {
-                Some(wanted) => profile.group.as_deref() == Some(wanted),
-                None => true,
-            })
-            .filter(|profile| {
-                if needle.is_empty() {
-                    return true;
-                }
-                profile.name.to_lowercase().contains(&needle)
-                    || profile.host.to_lowercase().contains(&needle)
-                    || profile.username.to_lowercase().contains(&needle)
-                    || profile
-                        .group
-                        .as_deref()
-                        .is_some_and(|g| g.to_lowercase().contains(&needle))
-            })
-            .collect()
+        filter_profiles(&self.profiles, query, group)
     }
 
     /// Insert a new profile or replace an existing one with the same id.
@@ -539,6 +520,35 @@ impl ProfileStore {
         let taken: HashSet<String> = self.profiles.iter().map(|p| p.id.clone()).collect();
         unique_id_avoiding("", name, &taken)
     }
+}
+
+/// Filter `profiles` by an optional exact `group` match and a case-insensitive
+/// substring `query` matched against `name`, `host`, `username`, and `group`.
+pub(crate) fn filter_profiles<'a>(
+    profiles: &'a [SshProfile],
+    query: &str,
+    group: Option<&str>,
+) -> Vec<&'a SshProfile> {
+    let needle = query.trim().to_lowercase();
+    profiles
+        .iter()
+        .filter(|profile| match group {
+            Some(wanted) => profile.group.as_deref() == Some(wanted),
+            None => true,
+        })
+        .filter(|profile| {
+            if needle.is_empty() {
+                return true;
+            }
+            profile.name.to_lowercase().contains(&needle)
+                || profile.host.to_lowercase().contains(&needle)
+                || profile.username.to_lowercase().contains(&needle)
+                || profile
+                    .group
+                    .as_deref()
+                    .is_some_and(|g| g.to_lowercase().contains(&needle))
+        })
+        .collect()
 }
 
 /// Produce a slug id from `name` (or `preferred` when non-empty) that is not in
