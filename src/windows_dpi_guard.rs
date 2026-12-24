@@ -301,13 +301,16 @@ mod tests {
 
     #[test]
     fn zero_client_dpi_change_collapses_without_guard_and_stays_intact_with_guard() {
+        // Keep suggested rect within standard 1024x768 CI virtual displays so
+        // Windows does not clamp `rcNormalPosition` to `SM_CXMAXTRACK/CYMAXTRACK`,
+        // while staying above `min_physical_size(144)` (780x480).
         let suggested = RECT {
-            left: 200,
-            top: 120,
-            right: 200 + 1200,
-            bottom: 120 + 800,
+            left: 40,
+            top: 40,
+            right: 40 + 840,
+            bottom: 40 + 560,
         };
-        let dpi_192: WPARAM = (192 << 16) | 192;
+        let dpi_144: WPARAM = (144 << 16) | 144;
 
         // 1. Without the guard, `WM_DPICHANGED` arriving while `GetClientRect`
         //    is 0x0 (e.g. during un-minimize across a DPI switch) reproduces the
@@ -330,7 +333,7 @@ mod tests {
             SendMessageW(
                 unguarded,
                 WM_DPICHANGED,
-                dpi_192,
+                dpi_144,
                 (&raw const suggested) as LPARAM,
             );
         }
@@ -364,19 +367,19 @@ mod tests {
             SendMessageW(
                 guarded,
                 WM_DPICHANGED,
-                dpi_192,
+                dpi_144,
                 (&raw const suggested) as LPARAM,
             );
         }
         assert_eq!(
             WINIT_SAW_DPI.get(),
-            192,
+            144,
             "winit must still receive WM_DPICHANGED"
         );
         let preserved = get_placement(guarded).expect("placement");
         assert_eq!(
             rect_size(preserved.rcNormalPosition),
-            (1200, 800),
+            (840, 560),
             "rcNormalPosition should adopt valid suggested rect instead of 26x13"
         );
         assert!(!has_zero_client_area(guarded));
@@ -393,14 +396,14 @@ mod tests {
             SendMessageW(
                 minimized,
                 WM_DPICHANGED,
-                dpi_192,
+                dpi_144,
                 (&raw const suggested) as LPARAM,
             );
         }
-        assert_eq!(WINIT_SAW_DPI.get(), 192);
+        assert_eq!(WINIT_SAW_DPI.get(), 144);
         assert_ne!(unsafe { IsIconic(minimized) }, 0);
         let preserved_min = get_placement(minimized).expect("placement");
-        assert_eq!(rect_size(preserved_min.rcNormalPosition), (1200, 800));
+        assert_eq!(rect_size(preserved_min.rcNormalPosition), (840, 560));
         unsafe { ShowWindow(minimized, SW_RESTORE) };
         assert!(!has_zero_client_area(minimized));
         unsafe { DestroyWindow(minimized) };
