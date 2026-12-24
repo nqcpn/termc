@@ -7,6 +7,8 @@ mod sftp;
 mod tabs;
 mod terminal;
 mod ui;
+#[cfg(windows)]
+mod windows_dpi_guard;
 
 use cpui::{Appearance, Bitmap, FontSpec, Options};
 
