@@ -1,0 +1,460 @@
+//! Modal overlays & sheets: SSH Profiles manager, Host Key verification,
+//! runtime Password/Passphrase prompt, and Rename Tab dialog.
+
+use cpui::Ui;
+
+use crate::profile::{SshImportReport, SshProfile, load_default_ssh_config};
+use crate::tabs::{PaneId, TabId};
+use crate::ui::profiles::{
+    HOST_KEY_DIALOG_KEY, HostKeyModalDecision, PROFILES_SHEET_KEY, ProfileNotice,
+    ProfilePanelAction, ProfilePanelState, SECRET_PROMPT_DIALOG_KEY, SecretPromptDecision,
+    SecretPromptState, render_host_key_dialog, render_profiles_sheet, render_secret_prompt_dialog,
+};
+use crate::ui::titlebar::{
+    RENAME_TAB_DIALOG_KEY, RenameTabDecision, RenameTabState, render_rename_tab_dialog,
+};
+
+use super::TermcApp;
+
+/// State for all modal dialogs and sheets hosted by a window.
+#[derive(Default)]
+pub(super) struct OverlayState {
+    pub(super) profile_panel: ProfilePanelState,
+    pub(super) profiles_sheet_was_open: bool,
+    pub(super) secret_prompt: Option<SecretPromptState>,
+    pub(super) rename_tab: Option<RenameTabState>,
+    pub(super) active_host_key_pane: Option<PaneId>,
+}
+
+impl OverlayState {
+    /// True when a modal prompt is actively capturing keyboard input and should
+    /// suppress global shortcuts.
+    pub(super) fn has_modal_input_capture(&self) -> bool {
+        self.secret_prompt.is_some()
+            || self.rename_tab.is_some()
+            || self.active_host_key_pane.is_some()
+    }
+
+    /// True when any overlay or sheet should block auto-focusing the terminal.
+    pub(super) fn has_blocking_dialog(&self, ui: &Ui<'_>) -> bool {
+        self.has_modal_input_capture()
+            || ui.is_dialog_open(PROFILES_SHEET_KEY)
+            || ui.is_dialog_open(RENAME_TAB_DIALOG_KEY)
+    }
+
+    pub(super) fn open_secret_prompt(
+        &mut self,
+        profile: SshProfile,
+        is_passphrase: bool,
+        reconnect_active_tab: bool,
+        ui: &mut Ui<'_>,
+    ) {
+        self.secret_prompt = Some(SecretPromptState {
+            profile,
+            is_passphrase,
+            reconnect_active_tab,
+            secret: String::new(),
+            save_to_keyring: true,
+        });
+        ui.open_dialog(SECRET_PROMPT_DIALOG_KEY);
+    }
+
+    pub(super) fn open_rename_tab(
+        &mut self,
+        tab_id: TabId,
+        current_title: String,
+        has_custom_title: bool,
+        ui: &mut Ui<'_>,
+    ) {
+        self.rename_tab = Some(RenameTabState {
+            tab_id,
+            title: current_title,
+            has_custom_title,
+            select_all_pending: true,
+        });
+        ui.open_dialog(RENAME_TAB_DIALOG_KEY);
+    }
+}
+
+impl TermcApp {
+    pub(super) fn open_profiles_sheet(&mut self, ui: &mut Ui<'_>) {
+        self.window.overlays.profile_panel.form = None;
+        self.window.overlays.profile_panel.notice = None;
+        let groups = self.services.profile_store.groups();
+        self.window
+            .overlays
+            .profile_panel
+            .clear_stale_filters(self.services.profile_store.profiles(), &groups);
+        ui.open_dialog(PROFILES_SHEET_KEY);
+    }
+
+    pub(super) fn apply_ssh_import_result(&mut self, result: Result<Vec<SshProfile>, String>) {
+        match result {
+            Ok(imported) => {
+                let report = self
+                    .services
+                    .profile_store
+                    .import_ssh_config_report(imported);
+                let save_err = if report.imported > 0 {
+                    self.services.profile_store.save().err()
+                } else {
+                    None
+                };
+                if report.parsed > 0 {
+                    self.window.overlays.profile_panel.clear_filters();
+                }
+                self.window.overlays.profile_panel.notice =
+                    Some(format_ssh_import_notice(report, save_err.as_deref()));
+            }
+            Err(err) => {
+                self.window.overlays.profile_panel.notice = Some(ProfileNotice::error(format!(
+                    "Failed to import ~/.ssh/config: {err}"
+                )));
+            }
+        }
+    }
+
+    pub(super) fn render_overlays(&mut self, ui: &mut Ui<'_>) {
+        self.render_profiles_overlay(ui);
+        self.render_host_key_overlay(ui);
+        self.render_secret_prompt_overlay(ui);
+        self.render_rename_tab_overlay(ui);
+    }
+
+    fn render_profiles_overlay(&mut self, ui: &mut Ui<'_>) {
+        let profiles_snapshot: Vec<SshProfile> = self.services.profile_store.profiles().to_vec();
+        let groups = self.services.profile_store.groups();
+        let actions = render_profiles_sheet(
+            ui,
+            &mut self.window.overlays.profile_panel,
+            &profiles_snapshot,
+            &groups,
+        );
+        let profiles_open = ui.is_dialog_open(PROFILES_SHEET_KEY);
+        if self.window.overlays.profiles_sheet_was_open
+            && !profiles_open
+            && !self.has_blocking_modal(ui)
+        {
+            self.window.viewport.request_focus();
+        }
+        self.window.overlays.profiles_sheet_was_open = profiles_open;
+
+        for action in actions {
+            match action {
+                ProfilePanelAction::Connect(profile) => {
+                    self.begin_ssh_connect(profile, false, ui);
+                }
+                ProfilePanelAction::Save { profile, secret } => {
+                    let id = self.services.profile_store.upsert(profile);
+                    let mut notices = Vec::new();
+                    if let Err(err) = self.services.profile_store.save() {
+                        notices.push(format!("Save failed: {err}"));
+                    }
+                    if let Some(secret_val) = secret
+                        && let Err(err) = self.services.credentials.set_secret(&id, &secret_val)
+                    {
+                        notices.push(format!("Credential Manager error: {err}"));
+                    }
+                    self.window.overlays.profile_panel.notice = if notices.is_empty() {
+                        Some(ProfileNotice::success("Profile saved."))
+                    } else {
+                        Some(ProfileNotice::warning(notices.join(" · ")))
+                    };
+                }
+                ProfilePanelAction::Delete(id) => {
+                    self.services.profile_store.remove(&id);
+                    let _ = self.services.credentials.delete_secret(&id);
+                    if let Err(err) = self.services.profile_store.save() {
+                        self.window.overlays.profile_panel.notice =
+                            Some(ProfileNotice::error(format!("Failed to save: {err}")));
+                    } else {
+                        self.window.overlays.profile_panel.notice =
+                            Some(ProfileNotice::info("Profile deleted."));
+                    }
+                }
+                ProfilePanelAction::ImportSshConfig => {
+                    self.apply_ssh_import_result(load_default_ssh_config());
+                }
+            }
+        }
+    }
+
+    fn render_host_key_overlay(&mut self, ui: &mut Ui<'_>) {
+        // Auto-open when any SSH pane requests confirmation.
+        if self.window.overlays.active_host_key_pane.is_none()
+            && let Some(pane_id) = self.window.tabs.find_pending_host_key_pane()
+        {
+            self.window.overlays.active_host_key_pane = Some(pane_id);
+            ui.open_dialog(HOST_KEY_DIALOG_KEY);
+        }
+        if let Some(pane_id) = self.window.overlays.active_host_key_pane {
+            let decision = self
+                .window
+                .tabs
+                .pane(pane_id)
+                .and_then(|p| p.terminal.pending_host_key())
+                .and_then(|prompt| render_host_key_dialog(ui, prompt));
+
+            if let Some(decision) = decision {
+                if let Some(pane) = self.window.tabs.pane_mut(pane_id)
+                    && let Some(prompt) = pane.terminal.take_pending_host_key()
+                {
+                    prompt.respond(decision == HostKeyModalDecision::Trust);
+                }
+                self.window.overlays.active_host_key_pane = None;
+                self.window.viewport.request_focus();
+            } else if self
+                .window
+                .tabs
+                .pane(pane_id)
+                .and_then(|p| p.terminal.pending_host_key())
+                .is_none()
+            {
+                // Tab was closed or session exited while prompt was open.
+                ui.close_dialog(HOST_KEY_DIALOG_KEY);
+                self.window.overlays.active_host_key_pane = None;
+            }
+        }
+    }
+
+    fn render_secret_prompt_overlay(&mut self, ui: &mut Ui<'_>) {
+        if let Some(mut state) = self.window.overlays.secret_prompt.take() {
+            match render_secret_prompt_dialog(ui, &mut state) {
+                Some(SecretPromptDecision::Connect) => {
+                    if state.save_to_keyring
+                        && !state.secret.is_empty()
+                        && let Err(err) = self
+                            .services
+                            .credentials
+                            .set_secret(&state.profile.id, &state.secret)
+                    {
+                        log::warn!("Failed to save secret to Credential Manager: {err}");
+                    }
+                    let waker = ui.waker();
+                    self.launch_ssh_session(
+                        state.profile,
+                        Some(state.secret),
+                        state.reconnect_active_tab,
+                        waker,
+                    );
+                }
+                Some(SecretPromptDecision::Cancel) => {
+                    self.window.viewport.request_focus();
+                }
+                None => {
+                    self.window.overlays.secret_prompt = Some(state);
+                }
+            }
+        }
+    }
+
+    fn render_rename_tab_overlay(&mut self, ui: &mut Ui<'_>) {
+        if let Some(mut state) = self.window.overlays.rename_tab.take() {
+            if !self.window.tabs.tabs().iter().any(|t| t.id == state.tab_id) {
+                ui.close_dialog(RENAME_TAB_DIALOG_KEY);
+                self.window.viewport.request_focus();
+            } else {
+                match render_rename_tab_dialog(ui, &mut state) {
+                    Some(RenameTabDecision::Save(title)) => {
+                        self.window.tabs.set_tab_title(state.tab_id, title);
+                        self.window.viewport.request_focus();
+                    }
+                    Some(RenameTabDecision::Cancel) => {
+                        self.window.viewport.request_focus();
+                    }
+                    None => {
+                        self.window.overlays.rename_tab = Some(state);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn format_ssh_import_notice(report: SshImportReport, save_err: Option<&str>) -> ProfileNotice {
+    if report.parsed == 0 {
+        ProfileNotice::info(
+            "No concrete host entries found in ~/.ssh/config (parsed 0, imported 0, skipped 0).",
+        )
+    } else if report.imported > 0 {
+        if let Some(err) = save_err {
+            ProfileNotice::warning(format!(
+                "~/.ssh/config: parsed {}, imported {} new, skipped {}, but save failed: {err}",
+                report.parsed, report.imported, report.skipped
+            ))
+        } else {
+            ProfileNotice::success(format!(
+                "~/.ssh/config: parsed {}, imported {} new, skipped {}.",
+                report.parsed, report.imported, report.skipped
+            ))
+        }
+    } else {
+        ProfileNotice::info(format!(
+            "~/.ssh/config up to date: parsed {}, imported 0 new, skipped {}.",
+            report.parsed, report.skipped
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ProfileStore, SshAuthMethod};
+
+    #[test]
+    fn format_ssh_import_notice_covers_all_report_variants() {
+        let empty = format_ssh_import_notice(
+            SshImportReport {
+                parsed: 0,
+                imported: 0,
+                skipped: 0,
+            },
+            None,
+        );
+        assert_eq!(empty.tone, crate::ui::profiles::ProfileNoticeTone::Info);
+        assert!(empty.message.contains("parsed 0"));
+        assert!(empty.message.contains("imported 0"));
+        assert!(empty.message.contains("skipped 0"));
+
+        let added = format_ssh_import_notice(
+            SshImportReport {
+                parsed: 4,
+                imported: 3,
+                skipped: 1,
+            },
+            None,
+        );
+        assert_eq!(added.tone, crate::ui::profiles::ProfileNoticeTone::Success);
+        assert!(added.message.contains("parsed 4"));
+        assert!(added.message.contains("imported 3 new"));
+        assert!(added.message.contains("skipped 1"));
+
+        let save_failed = format_ssh_import_notice(
+            SshImportReport {
+                parsed: 2,
+                imported: 2,
+                skipped: 0,
+            },
+            Some("disk full"),
+        );
+        assert_eq!(
+            save_failed.tone,
+            crate::ui::profiles::ProfileNoticeTone::Warning
+        );
+        assert!(save_failed.message.contains("parsed 2"));
+        assert!(save_failed.message.contains("imported 2 new"));
+        assert!(save_failed.message.contains("skipped 0"));
+        assert!(save_failed.message.contains("disk full"));
+
+        let up_to_date = format_ssh_import_notice(
+            SshImportReport {
+                parsed: 3,
+                imported: 0,
+                skipped: 3,
+            },
+            None,
+        );
+        assert_eq!(
+            up_to_date.tone,
+            crate::ui::profiles::ProfileNoticeTone::Info
+        );
+        assert!(up_to_date.message.contains("parsed 3"));
+        assert!(up_to_date.message.contains("imported 0 new"));
+        assert!(up_to_date.message.contains("skipped 3"));
+    }
+
+    #[test]
+    fn apply_ssh_import_result_updates_notice_clears_filters_and_handles_reimport_and_error() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("termc_app_import_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let temp_path = temp_dir.join("profiles.toml");
+
+        let mut app = TermcApp::new();
+        app.services.profile_store = ProfileStore::load(temp_path.clone());
+        app.window.overlays.profile_panel.search_query = "stale-filter".to_string();
+        app.window.overlays.profile_panel.selected_group = Some("Old Group".to_string());
+
+        let batch = vec![
+            SshProfile {
+                id: "ip-git".to_string(),
+                name: "192.168.31.254".to_string(),
+                group: Some("SSH Config".to_string()),
+                host: "192.168.31.254".to_string(),
+                port: 2222,
+                username: "git".to_string(),
+                auth: SshAuthMethod::Password,
+                keepalive_secs: 30,
+            },
+            SshProfile {
+                id: "ip-nqcpn".to_string(),
+                name: "192.168.31.254".to_string(),
+                group: Some("SSH Config".to_string()),
+                host: "192.168.31.254".to_string(),
+                port: 49999,
+                username: "nqcpn".to_string(),
+                auth: SshAuthMethod::Password,
+                keepalive_secs: 30,
+            },
+        ];
+
+        // First import adds both, saves to temp_path, and clears stale filters.
+        app.apply_ssh_import_result(Ok(batch.clone()));
+        assert_eq!(app.services.profile_store.profiles().len(), 2);
+        assert!(app.window.overlays.profile_panel.search_query.is_empty());
+        assert_eq!(app.window.overlays.profile_panel.selected_group, None);
+        let notice = app
+            .window
+            .overlays
+            .profile_panel
+            .notice
+            .as_ref()
+            .expect("import notice");
+        assert_eq!(notice.tone, crate::ui::profiles::ProfileNoticeTone::Success);
+        assert!(notice.message.contains("parsed 2"));
+        assert!(notice.message.contains("imported 2 new"));
+        assert!(notice.message.contains("skipped 0"));
+        assert!(temp_path.exists());
+
+        // Re-import with stale filters set skips both and clears filters so entries remain visible.
+        app.window.overlays.profile_panel.search_query = "missing".to_string();
+        app.window.overlays.profile_panel.selected_group = Some("Other".to_string());
+        app.apply_ssh_import_result(Ok(batch));
+        assert_eq!(app.services.profile_store.profiles().len(), 2);
+        assert!(app.window.overlays.profile_panel.search_query.is_empty());
+        assert_eq!(app.window.overlays.profile_panel.selected_group, None);
+        let reimport_notice = app
+            .window
+            .overlays
+            .profile_panel
+            .notice
+            .as_ref()
+            .expect("reimport notice");
+        assert_eq!(
+            reimport_notice.tone,
+            crate::ui::profiles::ProfileNoticeTone::Info
+        );
+        assert!(reimport_notice.message.contains("parsed 2"));
+        assert!(reimport_notice.message.contains("imported 0 new"));
+        assert!(reimport_notice.message.contains("skipped 2"));
+
+        // Error case sets an error notice without touching existing profiles.
+        app.apply_ssh_import_result(Err("permission denied".to_string()));
+        let err_notice = app
+            .window
+            .overlays
+            .profile_panel
+            .notice
+            .as_ref()
+            .expect("error notice");
+        assert_eq!(
+            err_notice.tone,
+            crate::ui::profiles::ProfileNoticeTone::Error
+        );
+        assert!(err_notice.message.contains("permission denied"));
+        assert_eq!(app.services.profile_store.profiles().len(), 2);
+
+        app.window.tabs.close_all();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}
