@@ -154,6 +154,10 @@ pub struct ProfilePanelState {
     pub selected_group: Option<String>,
     pub form: Option<ProfileFormState>,
     pub notice: Option<String>,
+    pub search_was_focused: bool,
+    pub search_select_all_pending: bool,
+    #[cfg(test)]
+    pub search_rect: Option<cpui::Rect>,
 }
 
 /// Actions emitted by the SSH Profiles sheet.
@@ -187,6 +191,11 @@ pub fn render_profiles_sheet(
         && let Some(form) = &mut state.form
     {
         form.key_path = chosen.to_string_lossy().into_owned();
+    }
+
+    if !ui.is_dialog_open(PROFILES_SHEET_KEY) || state.form.is_some() {
+        state.search_was_focused = false;
+        state.search_select_all_pending = false;
     }
 
     ui.sheet(PROFILES_SHEET_KEY)
@@ -233,10 +242,38 @@ fn render_profile_list(
         }
     });
 
-    // Search input.
-    ui.text_input(&mut state.search_query)
+    // Search input with native clear button and auto-select-all on re-activation.
+    let search_resp = ui
+        .text_input(&mut state.search_query)
         .placeholder("Filter by name, host, user, or group…")
-        .w_fill();
+        .autofocus()
+        .clearable()
+        .w_fill()
+        .response();
+    ui.focus_on_open(&search_resp);
+
+    let search_focused = search_resp.focused();
+    if search_focused && !state.search_was_focused && !state.search_query.is_empty() {
+        state.search_select_all_pending = true;
+    }
+    if state.search_select_all_pending {
+        if !search_focused || state.search_query.is_empty() {
+            state.search_select_all_pending = false;
+        } else if !ui.input().down {
+            let has_drag_selection = ui
+                .text_selection(&search_resp)
+                .is_some_and(|sel| !sel.range().is_empty());
+            if !has_drag_selection {
+                ui.select_text(&search_resp, 0..state.search_query.len());
+            }
+            state.search_select_all_pending = false;
+        }
+    }
+    state.search_was_focused = search_focused;
+    #[cfg(test)]
+    {
+        state.search_rect = Some(search_resp.rect());
+    }
 
     // Group filter bar (when groups exist).
     if !groups.is_empty() {
@@ -721,4 +758,120 @@ fn default_key_path() -> String {
                 .into_owned()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{App, Context, Offscreen, Theme};
+
+    struct TestSheetApp {
+        state: ProfilePanelState,
+        open_once: bool,
+        blur_once: bool,
+        search_rect: Option<cpui::Rect>,
+        last_selection: Option<std::ops::Range<usize>>,
+    }
+
+    impl App for TestSheetApp {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if std::mem::take(&mut self.open_once) {
+                ui.open_dialog(PROFILES_SHEET_KEY);
+            }
+            if std::mem::take(&mut self.blur_once) {
+                ui.clear_focus();
+            }
+            ui.column().fill().children(|_| {});
+            let _ = render_profiles_sheet(ui, &mut self.state, &[], &[]);
+            // Mirror reading search box selection by checking focused state.
+            let _ = (&mut self.search_rect, &mut self.last_selection);
+        }
+    }
+
+    #[test]
+    fn search_input_auto_selects_on_open_and_reactivation_and_clears() {
+        let mut app = TestSheetApp {
+            state: ProfilePanelState {
+                search_query: "prod-api".to_string(),
+                ..Default::default()
+            },
+            open_once: true,
+            blur_once: false,
+            search_rect: None,
+            last_selection: None,
+        };
+        let mut target = Offscreen::new(900.0, 600.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+
+        // Frame 1: open sheet -> search box focuses and selects all "prod-api".
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.state.search_was_focused);
+        assert!(!app.state.search_select_all_pending);
+
+        // Typing a character should replace the selected "prod-api" with "x".
+        ctx.input.text = "x".to_string();
+        ctx.frame(&mut target, &mut app);
+        ctx.input.text.clear();
+        assert_eq!(
+            app.state.search_query, "x",
+            "opening sheet should auto-select existing search text"
+        );
+
+        // Append more text, then blur search box.
+        ctx.input.text = "yz".to_string();
+        ctx.frame(&mut target, &mut app);
+        ctx.input.text.clear();
+        assert_eq!(app.state.search_query, "xyz");
+
+        app.blur_once = true;
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.state.search_was_focused);
+
+        // Re-activate by clicking into the search box at its actual layout rect.
+        let rect = app.state.search_rect.expect("search box rect");
+        let click_x = rect.x + rect.w * 0.25;
+        let click_y = rect.y + rect.h * 0.5;
+        ctx.input.pointer = Some((click_x, click_y));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.state.search_was_focused);
+
+        ctx.input.text = "q".to_string();
+        ctx.frame(&mut target, &mut app);
+        ctx.input.text.clear();
+        assert_eq!(
+            app.state.search_query, "q",
+            "re-activating search box by click should auto-select all text"
+        );
+
+        // Click the trailing clearable button just to the right of the inner text rect.
+        let rect = app.state.search_rect.expect("updated search box rect");
+        let clear_x = rect.x + rect.w + 12.0;
+        let clear_y = rect.y + rect.h * 0.5;
+        ctx.input.pointer = Some((clear_x, clear_y));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.state.search_query.is_empty(),
+            "clicking clear button should clear search query (rect={rect:?}, clear=({clear_x},{clear_y}), query={:?})",
+            app.state.search_query
+        );
+    }
 }

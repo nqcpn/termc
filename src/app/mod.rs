@@ -34,7 +34,10 @@ use crate::ui::profiles::{
 };
 use crate::ui::sftp::{PaneSftpState, SftpSidebarAction, render_sftp_sidebar};
 use crate::ui::statusbar::{StatusbarAction, StatusbarView, render_statusbar};
-use crate::ui::titlebar::{TabItemView, TitlebarAction, render_titlebar};
+use crate::ui::titlebar::{
+    RENAME_TAB_DIALOG_KEY, RenameTabDecision, RenameTabState, TabItemView, TitlebarAction,
+    render_rename_tab_dialog, render_titlebar,
+};
 
 const TERMINAL_AREA_TAG: u32 = 1;
 const DEFAULT_FONT_SIZE: f32 = 14.0;
@@ -166,7 +169,9 @@ pub struct TermcApp {
     credentials: Arc<dyn CredentialStore>,
     host_keys: Arc<dyn HostKeyStore>,
     profile_panel: ProfilePanelState,
+    profiles_sheet_was_open: bool,
     secret_prompt: Option<SecretPromptState>,
+    rename_tab: Option<RenameTabState>,
     active_host_key_pane: Option<PaneId>,
     sftp_open: bool,
     sftp_states: HashMap<PaneId, PaneSftpState>,
@@ -216,7 +221,9 @@ impl TermcApp {
             credentials,
             host_keys,
             profile_panel: ProfilePanelState::default(),
+            profiles_sheet_was_open: false,
             secret_prompt: None,
+            rename_tab: None,
             active_host_key_pane: None,
             sftp_open: false,
             sftp_states: HashMap::new(),
@@ -451,6 +458,44 @@ impl TermcApp {
         }
     }
 
+    fn handle_close_other_tabs(&mut self, keep_id: TabId) {
+        let closed_panes = self.tabs.close_other_tabs(keep_id);
+        if closed_panes.is_empty() {
+            return;
+        }
+        for pid in closed_panes {
+            if let Some(mut sftp) = self.sftp_states.remove(&pid) {
+                sftp.close();
+            }
+        }
+        self.selecting = false;
+        self.pending_focus_terminal = true;
+        self.reset_cursor_blink();
+    }
+
+    fn handle_close_all_tabs(&mut self, ui: &mut Ui<'_>) {
+        for (_, mut sftp) in self.sftp_states.drain() {
+            sftp.close();
+        }
+        self.tabs.close_all();
+        self.selecting = false;
+        ui.request_close();
+    }
+
+    fn has_blocking_modal(&self, ui: &Ui<'_>) -> bool {
+        let sftp_modal_open = self
+            .tabs
+            .active_pane()
+            .and_then(|p| self.sftp_states.get(&p.id))
+            .is_some_and(PaneSftpState::has_open_modal);
+        self.secret_prompt.is_some()
+            || self.rename_tab.is_some()
+            || self.active_host_key_pane.is_some()
+            || sftp_modal_open
+            || ui.is_dialog_open(PROFILES_SHEET_KEY)
+            || ui.is_dialog_open(RENAME_TAB_DIALOG_KEY)
+    }
+
     /// Process global multi-tab & SSH manager keyboard shortcuts before forwarding keys to the PTY.
     fn handle_global_shortcuts(&mut self, ui: &mut Ui<'_>) -> Option<Shortcut> {
         // Don't hijack typing when a modal dialog or SFTP modal is active.
@@ -459,7 +504,11 @@ impl TermcApp {
             .active_pane()
             .and_then(|p| self.sftp_states.get(&p.id))
             .is_some_and(PaneSftpState::has_open_modal);
-        if self.secret_prompt.is_some() || self.active_host_key_pane.is_some() || sftp_modal_open {
+        if self.secret_prompt.is_some()
+            || self.rename_tab.is_some()
+            || self.active_host_key_pane.is_some()
+            || sftp_modal_open
+        {
             return None;
         }
 
@@ -475,6 +524,9 @@ impl TermcApp {
             {
                 if self.tabs.active_pane().is_some_and(|p| p.target.is_ssh()) {
                     self.sftp_open = !self.sftp_open;
+                    if !self.sftp_open {
+                        self.pending_focus_terminal = true;
+                    }
                 }
                 consumed = Some(shortcut);
                 break;
@@ -576,6 +628,7 @@ impl TermcApp {
                     id: tab.id,
                     title: self.tabs.tab_title(tab),
                     detail,
+                    color: tab.color,
                     active: idx == active_idx,
                     alive: self.tabs.tab_is_alive(tab),
                     connecting: self.tabs.tab_is_connecting(tab),
@@ -595,13 +648,41 @@ impl TermcApp {
             match action {
                 TitlebarAction::SelectTab(id) => {
                     if self.tabs.select_tab(id) {
-                        self.pending_focus_terminal = true;
                         self.selecting = false;
                         self.reset_cursor_blink();
+                    }
+                    self.pending_focus_terminal = true;
+                }
+                TitlebarAction::KeepTerminalFocus => {
+                    if self.terminal_focused && !self.has_blocking_modal(ui) {
+                        self.pending_focus_terminal = true;
+                        ui.waker().wake();
                     }
                 }
                 TitlebarAction::CloseTab(id) => {
                     self.handle_tab_close(id, ui);
+                }
+                TitlebarAction::CloseOtherTabs(id) => {
+                    self.handle_close_other_tabs(id);
+                }
+                TitlebarAction::CloseAllTabs => {
+                    self.handle_close_all_tabs(ui);
+                }
+                TitlebarAction::RequestRenameTab(id) => {
+                    if let Some(tab) = self.tabs.tabs().iter().find(|t| t.id == id) {
+                        let current_title = self.tabs.tab_title(tab);
+                        let has_custom_title = tab.custom_title.is_some();
+                        self.rename_tab = Some(RenameTabState {
+                            tab_id: id,
+                            title: current_title,
+                            has_custom_title,
+                            select_all_pending: true,
+                        });
+                        ui.open_dialog(RENAME_TAB_DIALOG_KEY);
+                    }
+                }
+                TitlebarAction::SetTabColor(id, color) => {
+                    self.tabs.set_tab_color(id, color);
                 }
                 TitlebarAction::NewDefaultTab => {
                     let shell = self.default_shell.clone();
@@ -636,6 +717,11 @@ impl TermcApp {
         let groups = self.profile_store.groups();
         let actions =
             render_profiles_sheet(ui, &mut self.profile_panel, &profiles_snapshot, &groups);
+        let profiles_open = ui.is_dialog_open(PROFILES_SHEET_KEY);
+        if self.profiles_sheet_was_open && !profiles_open && !self.has_blocking_modal(ui) {
+            self.pending_focus_terminal = true;
+        }
+        self.profiles_sheet_was_open = profiles_open;
         for action in actions {
             match action {
                 ProfilePanelAction::Connect(profile) => {
@@ -759,6 +845,26 @@ impl TermcApp {
                 }
             }
         }
+        // 4. Rename Tab modal dialog.
+        if let Some(mut state) = self.rename_tab.take() {
+            if !self.tabs.tabs().iter().any(|t| t.id == state.tab_id) {
+                ui.close_dialog(RENAME_TAB_DIALOG_KEY);
+                self.pending_focus_terminal = true;
+            } else {
+                match render_rename_tab_dialog(ui, &mut state) {
+                    Some(RenameTabDecision::Save(title)) => {
+                        self.tabs.set_tab_title(state.tab_id, title);
+                        self.pending_focus_terminal = true;
+                    }
+                    Some(RenameTabDecision::Cancel) => {
+                        self.pending_focus_terminal = true;
+                    }
+                    None => {
+                        self.rename_tab = Some(state);
+                    }
+                }
+            }
+        }
     }
 
     fn render_terminal_viewport(&mut self, ui: &mut Ui<'_>, consumed_shortcut: Option<Shortcut>) {
@@ -826,7 +932,10 @@ impl TermcApp {
             .response();
 
         ui.focus_on_open(&area);
-        if std::mem::take(&mut self.pending_focus_terminal) {
+        if !ui.input().pressed
+            && !self.has_blocking_modal(ui)
+            && std::mem::take(&mut self.pending_focus_terminal)
+        {
             ui.focus(&area);
         }
 
@@ -1473,6 +1582,118 @@ mod tests {
         let snap = target.snapshot();
         assert_eq!((snap.width, snap.height), (1100, 700));
         assert!(!snap.pixels.is_empty());
+
+        app.tabs.close_all();
+    }
+
+    #[test]
+    fn focus_policy_titlebar_keeps_focus_and_sftp_blurs_until_closed() {
+        use crate::session::{PtySize, SessionBackend, SessionEvent};
+
+        struct DummyBackend;
+        impl SessionBackend for DummyBackend {
+            fn write(&self, _data: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn resize(&self, _size: PtySize) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn try_recv(&self) -> Option<SessionEvent> {
+                None
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn close(&self) {}
+        }
+
+        let mut app = TermcApp::new();
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen target");
+        let mut ctx = Context::new(Theme::dark());
+
+        // Frame 1: initialize and focus terminal.
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.terminal_focused, "terminal should start focused");
+
+        // Click titlebar empty drag space (x=600, y=18): terminal must keep focus.
+        ctx.input.pointer = Some((600.0, 18.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.terminal_focused,
+            "clicking titlebar drag area should preserve terminal focus"
+        );
+
+        // Click already-active tab pill (x=100, y=18): terminal must keep focus.
+        ctx.input.pointer = Some((100.0, 18.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.terminal_focused,
+            "clicking already-active tab should preserve terminal focus"
+        );
+
+        // Add an SSH tab and open its SFTP sidebar.
+        let profile = SshProfile {
+            id: "test-prod".to_string(),
+            name: "prod".to_string(),
+            group: None,
+            host: "10.0.0.1".to_string(),
+            port: 22,
+            username: "root".to_string(),
+            auth: SshAuthMethod::Password,
+            keepalive_secs: 30,
+        };
+        let term = TerminalState::new(
+            "prod".to_string(),
+            GridSize::new(80, 24),
+            Box::new(DummyBackend),
+        );
+        app.tabs.add_ssh_tab(profile, term);
+        app.sftp_open = true;
+        app.pending_focus_terminal = true;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.terminal_focused, "SSH terminal should be focused");
+
+        // Click inside the right-docked SFTP sidebar (x=950, y=200): terminal must lose focus.
+        ctx.input.pointer = Some((950.0, 200.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            !app.terminal_focused,
+            "clicking SFTP sidebar should blur terminal"
+        );
+
+        // Close SFTP sidebar via Ctrl+Shift+E: focus must return to terminal.
+        ctx.input.push_shortcut(Shortcut::command('e').shift());
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.sftp_open);
+        assert!(
+            app.terminal_focused,
+            "closing SFTP sidebar should restore terminal focus"
+        );
 
         app.tabs.close_all();
     }
