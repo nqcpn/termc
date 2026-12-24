@@ -46,6 +46,8 @@ pub enum TitlebarAction {
     Minimize,
     ToggleMaximize,
     RequestClose,
+    /// Pointer press landed on a non-popup region of the titlebar; preserve terminal focus.
+    KeepTerminalFocus,
 }
 
 /// Compute `(tab_width, tab_strip_width)` so tabs shrink gracefully as more are
@@ -73,6 +75,7 @@ pub fn render_titlebar(
     ssh_profiles: &[SshProfile],
 ) -> Vec<TitlebarAction> {
     let mut actions = Vec::new();
+    let mut popup_trigger_hovered = false;
     let is_maximized = ui.window_maximized();
     let window_w = ui.window_size().0;
     let (tab_w, strip_w) = compute_tab_layout(window_w, tabs.len());
@@ -149,6 +152,7 @@ pub fn render_titlebar(
                     if ssh_btn.clicked() {
                         actions.push(TitlebarAction::OpenProfilesManager);
                     }
+                    popup_trigger_hovered = picker_resp.hovered() || ssh_btn.hovered();
                 });
 
             // Center: Flexible draggable empty space (guaranteed >= MIN_DRAG_SPACE_WIDTH).
@@ -195,6 +199,14 @@ pub fn render_titlebar(
         .h(1)
         .bg(ChromeColors::BORDER)
         .children(|_| {});
+
+    if ui.input().pressed
+        && !popup_trigger_hovered
+        && let Some((_, py)) = ui.pointer()
+        && py < TITLEBAR_HEIGHT
+    {
+        actions.push(TitlebarAction::KeepTerminalFocus);
+    }
 
     actions
 }
