@@ -34,7 +34,10 @@ use crate::ui::profiles::{
 };
 use crate::ui::sftp::{PaneSftpState, SftpSidebarAction, render_sftp_sidebar};
 use crate::ui::statusbar::{StatusbarAction, StatusbarView, render_statusbar};
-use crate::ui::titlebar::{TabItemView, TitlebarAction, render_titlebar};
+use crate::ui::titlebar::{
+    RENAME_TAB_DIALOG_KEY, RenameTabDecision, RenameTabState, TabItemView, TitlebarAction,
+    render_rename_tab_dialog, render_titlebar,
+};
 
 const TERMINAL_AREA_TAG: u32 = 1;
 const DEFAULT_FONT_SIZE: f32 = 14.0;
@@ -168,6 +171,7 @@ pub struct TermcApp {
     profile_panel: ProfilePanelState,
     profiles_sheet_was_open: bool,
     secret_prompt: Option<SecretPromptState>,
+    rename_tab: Option<RenameTabState>,
     active_host_key_pane: Option<PaneId>,
     sftp_open: bool,
     sftp_states: HashMap<PaneId, PaneSftpState>,
@@ -219,6 +223,7 @@ impl TermcApp {
             profile_panel: ProfilePanelState::default(),
             profiles_sheet_was_open: false,
             secret_prompt: None,
+            rename_tab: None,
             active_host_key_pane: None,
             sftp_open: false,
             sftp_states: HashMap::new(),
@@ -453,6 +458,30 @@ impl TermcApp {
         }
     }
 
+    fn handle_close_other_tabs(&mut self, keep_id: TabId) {
+        let closed_panes = self.tabs.close_other_tabs(keep_id);
+        if closed_panes.is_empty() {
+            return;
+        }
+        for pid in closed_panes {
+            if let Some(mut sftp) = self.sftp_states.remove(&pid) {
+                sftp.close();
+            }
+        }
+        self.selecting = false;
+        self.pending_focus_terminal = true;
+        self.reset_cursor_blink();
+    }
+
+    fn handle_close_all_tabs(&mut self, ui: &mut Ui<'_>) {
+        for (_, mut sftp) in self.sftp_states.drain() {
+            sftp.close();
+        }
+        self.tabs.close_all();
+        self.selecting = false;
+        ui.request_close();
+    }
+
     fn has_blocking_modal(&self, ui: &Ui<'_>) -> bool {
         let sftp_modal_open = self
             .tabs
@@ -460,9 +489,11 @@ impl TermcApp {
             .and_then(|p| self.sftp_states.get(&p.id))
             .is_some_and(PaneSftpState::has_open_modal);
         self.secret_prompt.is_some()
+            || self.rename_tab.is_some()
             || self.active_host_key_pane.is_some()
             || sftp_modal_open
             || ui.is_dialog_open(PROFILES_SHEET_KEY)
+            || ui.is_dialog_open(RENAME_TAB_DIALOG_KEY)
     }
 
     /// Process global multi-tab & SSH manager keyboard shortcuts before forwarding keys to the PTY.
@@ -473,7 +504,11 @@ impl TermcApp {
             .active_pane()
             .and_then(|p| self.sftp_states.get(&p.id))
             .is_some_and(PaneSftpState::has_open_modal);
-        if self.secret_prompt.is_some() || self.active_host_key_pane.is_some() || sftp_modal_open {
+        if self.secret_prompt.is_some()
+            || self.rename_tab.is_some()
+            || self.active_host_key_pane.is_some()
+            || sftp_modal_open
+        {
             return None;
         }
 
@@ -593,6 +628,7 @@ impl TermcApp {
                     id: tab.id,
                     title: self.tabs.tab_title(tab),
                     detail,
+                    color: tab.color,
                     active: idx == active_idx,
                     alive: self.tabs.tab_is_alive(tab),
                     connecting: self.tabs.tab_is_connecting(tab),
@@ -625,6 +661,28 @@ impl TermcApp {
                 }
                 TitlebarAction::CloseTab(id) => {
                     self.handle_tab_close(id, ui);
+                }
+                TitlebarAction::CloseOtherTabs(id) => {
+                    self.handle_close_other_tabs(id);
+                }
+                TitlebarAction::CloseAllTabs => {
+                    self.handle_close_all_tabs(ui);
+                }
+                TitlebarAction::RequestRenameTab(id) => {
+                    if let Some(tab) = self.tabs.tabs().iter().find(|t| t.id == id) {
+                        let current_title = self.tabs.tab_title(tab);
+                        let has_custom_title = tab.custom_title.is_some();
+                        self.rename_tab = Some(RenameTabState {
+                            tab_id: id,
+                            title: current_title,
+                            has_custom_title,
+                            select_all_pending: true,
+                        });
+                        ui.open_dialog(RENAME_TAB_DIALOG_KEY);
+                    }
+                }
+                TitlebarAction::SetTabColor(id, color) => {
+                    self.tabs.set_tab_color(id, color);
                 }
                 TitlebarAction::NewDefaultTab => {
                     let shell = self.default_shell.clone();
@@ -784,6 +842,26 @@ impl TermcApp {
                 }
                 None => {
                     self.secret_prompt = Some(state);
+                }
+            }
+        }
+        // 4. Rename Tab modal dialog.
+        if let Some(mut state) = self.rename_tab.take() {
+            if !self.tabs.tabs().iter().any(|t| t.id == state.tab_id) {
+                ui.close_dialog(RENAME_TAB_DIALOG_KEY);
+                self.pending_focus_terminal = true;
+            } else {
+                match render_rename_tab_dialog(ui, &mut state) {
+                    Some(RenameTabDecision::Save(title)) => {
+                        self.tabs.set_tab_title(state.tab_id, title);
+                        self.pending_focus_terminal = true;
+                    }
+                    Some(RenameTabDecision::Cancel) => {
+                        self.pending_focus_terminal = true;
+                    }
+                    None => {
+                        self.rename_tab = Some(state);
+                    }
                 }
             }
         }

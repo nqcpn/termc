@@ -2,15 +2,17 @@
 //! and Windows caption buttons.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
-use cpui::{Color, IconName, Rect, Scrollbar, Shortcut, Sizing, Ui};
+use cpui::{Bitmap, Color, IconName, Rect, Scrollbar, Shortcut, Sizing, Ui};
 
 use crate::profile::SshProfile;
 use crate::session::ShellProfile;
-use crate::tabs::TabId;
+use crate::tabs::{TabColor, TabId};
 use crate::ui::ChromeColors;
 
 pub const TITLEBAR_HEIGHT: f32 = 38.0;
+pub const RENAME_TAB_DIALOG_KEY: &str = "rename-tab";
 
 const BRAND_WIDTH: f32 = 36.0;
 const LAUNCHER_WIDTH: f32 = 88.0;
@@ -29,6 +31,7 @@ pub struct TabItemView {
     pub id: TabId,
     pub title: String,
     pub detail: String,
+    pub color: Option<TabColor>,
     pub active: bool,
     pub alive: bool,
     pub connecting: bool,
@@ -39,6 +42,10 @@ pub struct TabItemView {
 pub enum TitlebarAction {
     SelectTab(TabId),
     CloseTab(TabId),
+    CloseOtherTabs(TabId),
+    CloseAllTabs,
+    RequestRenameTab(TabId),
+    SetTabColor(TabId, Option<TabColor>),
     NewDefaultTab,
     NewShellTab(ShellProfile),
     ConnectSshProfile(SshProfile),
@@ -48,6 +55,22 @@ pub enum TitlebarAction {
     RequestClose,
     /// Pointer press landed on a non-popup region of the titlebar; preserve terminal focus.
     KeepTerminalFocus,
+}
+
+/// Pending state for the Rename Tab modal dialog.
+#[derive(Debug, Clone)]
+pub struct RenameTabState {
+    pub tab_id: TabId,
+    pub title: String,
+    pub has_custom_title: bool,
+    pub select_all_pending: bool,
+}
+
+/// Decision returned by [`render_rename_tab_dialog`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameTabDecision {
+    Save(Option<String>),
+    Cancel,
 }
 
 /// Compute `(tab_width, tab_strip_width)` so tabs shrink gracefully as more are
@@ -101,6 +124,7 @@ pub fn render_titlebar(
 
             // Bounded, horizontally scrollable tab strip (scrolls by wheel when > max_strip_w).
             if strip_w > 0.0 {
+                let tab_count = tabs.len();
                 ui.scroll()
                     .flex_row()
                     .w(strip_w)
@@ -111,7 +135,7 @@ pub fn render_titlebar(
                     .children(|ui| {
                         for tab in tabs {
                             ui.key(tab.id, |ui| {
-                                render_tab_pill(ui, tab, tab_w, &mut actions);
+                                render_tab_pill(ui, tab, tab_w, tab_count, &mut actions);
                             });
                         }
                     });
@@ -215,17 +239,25 @@ fn render_tab_pill(
     ui: &mut Ui<'_>,
     tab: &TabItemView,
     tab_w: f32,
+    tab_count: usize,
     actions: &mut Vec<TitlebarAction>,
 ) {
-    let bg = if tab.active {
-        ChromeColors::TAB_ACTIVE_BG
-    } else {
-        ChromeColors::TAB_INACTIVE_BG
+    let tag_color = tab.color.map(|c| Color::hex(c.hex()));
+    let bg = match (tab.active, tag_color) {
+        (true, Some(tag)) => ChromeColors::TAB_ACTIVE_BG.mix(tag, 0.16),
+        (true, None) => ChromeColors::TAB_ACTIVE_BG,
+        (false, Some(tag)) => ChromeColors::TAB_INACTIVE_BG.mix(tag, 0.08),
+        (false, None) => ChromeColors::TAB_INACTIVE_BG,
     };
-    let border_color = if tab.active {
-        ChromeColors::TAB_BORDER
-    } else {
-        ChromeColors::TITLEBAR_BG
+    let inactive_hover_bg = match tag_color {
+        Some(tag) => ChromeColors::TAB_INACTIVE_HOVER.mix(tag, 0.14),
+        None => ChromeColors::TAB_INACTIVE_HOVER,
+    };
+    let border_color = match (tab.active, tag_color) {
+        (true, Some(tag)) => ChromeColors::TAB_BORDER.mix(tag, 0.42),
+        (true, None) => ChromeColors::TAB_BORDER,
+        (false, Some(tag)) => ChromeColors::TITLEBAR_BG.mix(tag, 0.22),
+        (false, None) => ChromeColors::TITLEBAR_BG,
     };
     let text_color = if tab.active {
         ChromeColors::TEXT_PRIMARY
@@ -244,7 +276,8 @@ fn render_tab_pill(
     let mut tab_clicked = false;
     let mut middle_clicked = false;
 
-    ui.column()
+    let (_, pill_resp) = ui
+        .column()
         .w(tab_w)
         .h(30)
         .bg(bg)
@@ -255,15 +288,16 @@ fn render_tab_pill(
             if tab.active {
                 s
             } else {
-                s.bg(ChromeColors::TAB_INACTIVE_HOVER)
+                s.bg(inactive_hover_bg)
             }
         })
-        .children(|ui| {
-            // Crisp full-width 2px top accent bar for the active tab (no canvas clipping).
-            let accent_bg = if tab.active {
-                ChromeColors::TAB_ACCENT
-            } else {
-                Color::hex(0x000000).alpha(0.0)
+        .children_with_response(|ui| {
+            // Crisp full-width 2px top accent bar (shows assigned TabColor even when inactive).
+            let accent_bg = match (tab.active, tag_color) {
+                (true, Some(tag)) => tag,
+                (false, Some(tag)) => tag.alpha(0.75),
+                (true, None) => ChromeColors::TAB_ACCENT,
+                (false, None) => Color::hex(0x000000).alpha(0.0),
             };
             ui.row().w_fill().h(2).bg(accent_bg).children(|_| {});
 
@@ -328,11 +362,173 @@ fn render_tab_pill(
                 });
         });
 
+    // Right-click context menu for the tab pill.
+    ui.context_menu(&pill_resp).children(|ui| {
+        if ui.menu_item("Rename…").icon(IconName::Edit).clicked() {
+            actions.push(TitlebarAction::RequestRenameTab(tab.id));
+        }
+        ui.submenu("Color").icon(IconName::Palette).children(|ui| {
+            if ui
+                .menu_item("Default")
+                .icon(IconName::Ban)
+                .checked(tab.color.is_none())
+                .clicked()
+            {
+                actions.push(TitlebarAction::SetTabColor(tab.id, None));
+            }
+            ui.menu_separator();
+            for &color in TabColor::ALL {
+                if ui
+                    .menu_item(color.label())
+                    .icon(tab_color_swatch(color))
+                    .checked(tab.color == Some(color))
+                    .clicked()
+                {
+                    actions.push(TitlebarAction::SetTabColor(tab.id, Some(color)));
+                }
+            }
+        });
+        ui.menu_separator();
+        if ui
+            .menu_item("Close")
+            .icon(IconName::Close)
+            .shortcut(Shortcut::new('w').ctrl().shift())
+            .clicked()
+        {
+            actions.push(TitlebarAction::CloseTab(tab.id));
+        }
+        if ui
+            .menu_item("Close Others")
+            .disabled(tab_count <= 1)
+            .clicked()
+        {
+            actions.push(TitlebarAction::CloseOtherTabs(tab.id));
+        }
+        if ui.menu_item("Close All").danger().clicked() {
+            actions.push(TitlebarAction::CloseAllTabs);
+        }
+    });
+
     if close_clicked || middle_clicked {
         actions.push(TitlebarAction::CloseTab(tab.id));
     } else if tab_clicked {
         actions.push(TitlebarAction::SelectTab(tab.id));
     }
+}
+
+/// Render the Rename Tab modal dialog.
+pub fn render_rename_tab_dialog(
+    ui: &mut Ui<'_>,
+    state: &mut RenameTabState,
+) -> Option<RenameTabDecision> {
+    let mut decision = None;
+
+    ui.dialog(RENAME_TAB_DIALOG_KEY)
+        .title("Rename Tab")
+        .children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                let input = ui
+                    .text_input(&mut state.title)
+                    .placeholder("Tab title")
+                    .autofocus()
+                    .clearable()
+                    .w_fill()
+                    .response();
+                ui.focus_on_open(&input);
+
+                if state.select_all_pending && input.focused() {
+                    if !state.title.is_empty() {
+                        ui.select_text(&input, 0..state.title.len());
+                    }
+                    state.select_all_pending = false;
+                }
+
+                ui.text("Leave empty to restore the automatic terminal title.")
+                    .text_size(12)
+                    .muted();
+
+                ui.row()
+                    .w_fill()
+                    .gap(8)
+                    .items_center()
+                    .pt(4)
+                    .children(|ui| {
+                        if state.has_custom_title && ui.button("Reset").ghost().clicked() {
+                            decision = Some(RenameTabDecision::Save(None));
+                            ui.close_dialog(RENAME_TAB_DIALOG_KEY);
+                        }
+                        ui.spacer();
+                        if ui.button("Cancel").outline().clicked() {
+                            decision = Some(RenameTabDecision::Cancel);
+                            ui.close_dialog(RENAME_TAB_DIALOG_KEY);
+                        }
+                        if ui.button("Save").primary().clicked() || input.submitted() {
+                            decision = Some(RenameTabDecision::Save(Some(state.title.clone())));
+                            ui.close_dialog(RENAME_TAB_DIALOG_KEY);
+                        }
+                    });
+            });
+        });
+
+    if ui.dialog_dismissed(RENAME_TAB_DIALOG_KEY) && decision.is_none() {
+        decision = Some(RenameTabDecision::Cancel);
+    }
+
+    decision
+}
+
+/// Return a cached 16×16 anti-aliased circular swatch [`Bitmap`] for `color`.
+fn tab_color_swatch(color: TabColor) -> &'static Bitmap {
+    static SWATCHES: OnceLock<[Bitmap; 8]> = OnceLock::new();
+    let swatches = SWATCHES.get_or_init(|| {
+        [
+            build_swatch_bitmap(TabColor::Blue.hex()),
+            build_swatch_bitmap(TabColor::Cyan.hex()),
+            build_swatch_bitmap(TabColor::Green.hex()),
+            build_swatch_bitmap(TabColor::Yellow.hex()),
+            build_swatch_bitmap(TabColor::Orange.hex()),
+            build_swatch_bitmap(TabColor::Red.hex()),
+            build_swatch_bitmap(TabColor::Purple.hex()),
+            build_swatch_bitmap(TabColor::Pink.hex()),
+        ]
+    });
+    let idx = match color {
+        TabColor::Blue => 0,
+        TabColor::Cyan => 1,
+        TabColor::Green => 2,
+        TabColor::Yellow => 3,
+        TabColor::Orange => 4,
+        TabColor::Red => 5,
+        TabColor::Purple => 6,
+        TabColor::Pink => 7,
+    };
+    &swatches[idx]
+}
+
+fn build_swatch_bitmap(hex: u32) -> Bitmap {
+    const SIZE: u32 = 16;
+    let r = ((hex >> 16) & 0xff) as u8;
+    let g = ((hex >> 8) & 0xff) as u8;
+    let b = (hex & 0xff) as u8;
+    let center = (SIZE as f32 - 1.0) * 0.5;
+    let radius = 5.2_f32;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let alpha = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            let idx = ((y * SIZE + x) * 4) as usize;
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+
+    Bitmap::from_rgba(SIZE, SIZE, rgba).expect("swatch RGBA buffer size matches 16x16")
 }
 
 fn titlebar_icon_button(
@@ -677,5 +873,23 @@ mod tests {
         let label = format_ssh_menu_label(&long);
         assert_eq!(label.chars().count(), MAX_MENU_LABEL_CHARS);
         assert!(label.ends_with('…'));
+    }
+
+    #[test]
+    fn tab_color_swatches_are_valid_16x16_circles() {
+        for &color in TabColor::ALL {
+            let bmp = tab_color_swatch(color);
+            assert_eq!(bmp.size(), (16, 16));
+            let rgba = bmp.rgba();
+            // Center pixel (8, 8) must be opaque with the exact RGB color.
+            let center = (8 * 16 + 8) * 4;
+            let hex = color.hex();
+            assert_eq!(rgba[center], ((hex >> 16) & 0xff) as u8);
+            assert_eq!(rgba[center + 1], ((hex >> 8) & 0xff) as u8);
+            assert_eq!(rgba[center + 2], (hex & 0xff) as u8);
+            assert_eq!(rgba[center + 3], 255);
+            // Corner pixel (0, 0) must be fully transparent.
+            assert_eq!(rgba[3], 0);
+        }
     }
 }

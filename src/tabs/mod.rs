@@ -113,6 +113,61 @@ pub struct Pane {
     pub terminal: TerminalState,
 }
 
+/// Preset Tabby-style color tags that can be assigned to a tab for visual grouping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TabColor {
+    Blue,
+    Cyan,
+    Green,
+    Yellow,
+    Orange,
+    Red,
+    Purple,
+    Pink,
+}
+
+impl TabColor {
+    /// All preset color tags in menu display order.
+    pub const ALL: &'static [TabColor] = &[
+        TabColor::Blue,
+        TabColor::Cyan,
+        TabColor::Green,
+        TabColor::Yellow,
+        TabColor::Orange,
+        TabColor::Red,
+        TabColor::Purple,
+        TabColor::Pink,
+    ];
+
+    /// Human-readable color name shown in the context menu.
+    pub const fn label(self) -> &'static str {
+        match self {
+            TabColor::Blue => "Blue",
+            TabColor::Cyan => "Cyan",
+            TabColor::Green => "Green",
+            TabColor::Yellow => "Yellow",
+            TabColor::Orange => "Orange",
+            TabColor::Red => "Red",
+            TabColor::Purple => "Purple",
+            TabColor::Pink => "Pink",
+        }
+    }
+
+    /// 24-bit RGB hex value tuned for dark terminal chrome.
+    pub const fn hex(self) -> u32 {
+        match self {
+            TabColor::Blue => 0x3b82f6,
+            TabColor::Cyan => 0x06b6d4,
+            TabColor::Green => 0x22c55e,
+            TabColor::Yellow => 0xeab308,
+            TabColor::Orange => 0xf97316,
+            TabColor::Red => 0xef4444,
+            TabColor::Purple => 0xa855f7,
+            TabColor::Pink => 0xec4899,
+        }
+    }
+}
+
 /// A tab: one layout tree of panes plus the pane that currently has focus.
 pub struct Tab {
     pub id: TabId,
@@ -121,6 +176,8 @@ pub struct Tab {
     /// User-assigned title that overrides the pane's terminal title when set
     /// and non-empty.
     pub custom_title: Option<String>,
+    /// Optional Tabby-style color tag assigned via the tab context menu.
+    pub color: Option<TabColor>,
 }
 
 /// Owns every tab and pane in the window and tracks the active selection.
@@ -205,6 +262,7 @@ impl TabManager {
             root: PaneNode::Leaf(pane_id),
             active_pane: pane_id,
             custom_title: None,
+            color: None,
         });
         self.active_index = self.tabs.len() - 1;
         tab_id
@@ -407,6 +465,63 @@ impl TabManager {
         self.panes
             .values()
             .any(|pane| pane.terminal.has_pending_output())
+    }
+
+    /// Close every tab except `keep_id`, returning the closed [`PaneId`]s.
+    ///
+    /// Returns an empty list if `keep_id` does not exist or is already the only tab.
+    pub fn close_other_tabs(&mut self, keep_id: TabId) -> Vec<PaneId> {
+        if !self.tabs.iter().any(|tab| tab.id == keep_id) || self.tabs.len() <= 1 {
+            return Vec::new();
+        }
+        let mut closed_panes = Vec::new();
+        let mut kept_tab = None;
+        for tab in self.tabs.drain(..) {
+            if tab.id == keep_id {
+                kept_tab = Some(tab);
+            } else {
+                for pane_id in tab.root.pane_ids() {
+                    closed_panes.push(pane_id);
+                    if let Some(mut pane) = self.panes.remove(&pane_id) {
+                        pane.terminal.close();
+                    }
+                }
+            }
+        }
+        if let Some(tab) = kept_tab {
+            self.tabs.push(tab);
+        }
+        self.active_index = 0;
+        closed_panes
+    }
+
+    /// Set or clear a tab's user-assigned custom title.
+    ///
+    /// Whitespace-only titles are normalized to `None` so the tab reverts to
+    /// its automatic terminal title. Returns `false` if no tab with `id` exists.
+    pub fn set_tab_title(&mut self, id: TabId, title: Option<String>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return false;
+        };
+        tab.custom_title = title.and_then(|t| {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        true
+    }
+
+    /// Assign or clear a Tabby-style color tag on the tab with `id`.
+    /// Returns `false` if no tab with `id` exists.
+    pub fn set_tab_color(&mut self, id: TabId, color: Option<TabColor>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return false;
+        };
+        tab.color = color;
+        true
     }
 
     /// Close every pane's terminal and clear all tabs.
@@ -1033,6 +1148,64 @@ mod tests {
         assert_eq!(c2.close_calls(), 0);
         assert_eq!(mgr.len(), 1);
         assert_eq!(mgr.active_tab().unwrap().id, t2);
+    }
+
+    #[test]
+    fn close_other_tabs_keeps_target_and_closes_rest() {
+        let mut mgr = TabManager::new();
+        let (t1, c1) = add_plain_tab(&mut mgr, "a");
+        let (t2, c2) = add_plain_tab(&mut mgr, "b");
+        let (t3, c3) = add_plain_tab(&mut mgr, "c");
+        let p1 = mgr.tabs()[0].active_pane;
+        let p2 = mgr.tabs()[1].active_pane;
+        let p3 = mgr.tabs()[2].active_pane;
+
+        // Unknown tab id is a no-op.
+        assert!(mgr.close_other_tabs(TabId(999)).is_empty());
+        assert_eq!(mgr.len(), 3);
+
+        // Close others keeping the middle tab (t2).
+        let closed = mgr.close_other_tabs(t2);
+        assert_eq!(closed, vec![p1, p3]);
+        assert_eq!(mgr.len(), 1);
+        assert_eq!(mgr.active_index(), 0);
+        assert_eq!(mgr.active_tab().unwrap().id, t2);
+        assert!(mgr.pane(p1).is_none());
+        assert!(mgr.pane(p2).is_some());
+        assert!(mgr.pane(p3).is_none());
+        assert_eq!(c1.close_calls(), 1);
+        assert_eq!(c2.close_calls(), 0);
+        assert_eq!(c3.close_calls(), 1);
+
+        // Calling again when only one tab remains is a no-op.
+        assert!(mgr.close_other_tabs(t2).is_empty());
+        assert_eq!(mgr.len(), 1);
+        let _ = (t1, t3);
+    }
+
+    #[test]
+    fn set_tab_title_and_color_update_tab_metadata() {
+        let mut mgr = TabManager::new();
+        let (t1, _) = add_plain_tab(&mut mgr, "a");
+
+        assert!(mgr.set_tab_title(t1, Some("  Prod Server  ".to_string())));
+        assert_eq!(mgr.tab_title(&mgr.tabs()[0]), "Prod Server");
+
+        // Whitespace-only or None restores automatic terminal title.
+        assert!(mgr.set_tab_title(t1, Some("   ".to_string())));
+        assert_eq!(mgr.tabs()[0].custom_title, None);
+        assert_eq!(mgr.tab_title(&mgr.tabs()[0]), "Title a");
+
+        // Color tag can be set and cleared.
+        assert_eq!(mgr.tabs()[0].color, None);
+        assert!(mgr.set_tab_color(t1, Some(TabColor::Green)));
+        assert_eq!(mgr.tabs()[0].color, Some(TabColor::Green));
+        assert!(mgr.set_tab_color(t1, None));
+        assert_eq!(mgr.tabs()[0].color, None);
+
+        // Unknown tab returns false.
+        assert!(!mgr.set_tab_title(TabId(999), Some("X".to_string())));
+        assert!(!mgr.set_tab_color(TabId(999), Some(TabColor::Red)));
     }
 
     /// Test-only helpers for constructing multi-pane tabs, which the public
