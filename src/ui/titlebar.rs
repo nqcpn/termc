@@ -275,9 +275,9 @@ fn render_tab_pill(
     let mut close_clicked = false;
     let mut tab_clicked = false;
     let mut middle_clicked = false;
+    let mut body_resp_out = None;
 
-    let (_, pill_resp) = ui
-        .column()
+    ui.column()
         .w(tab_w)
         .h(30)
         .bg(bg)
@@ -291,7 +291,7 @@ fn render_tab_pill(
                 s.bg(inactive_hover_bg)
             }
         })
-        .children_with_response(|ui| {
+        .children(|ui| {
             // Crisp full-width 2px top accent bar (shows assigned TabColor even when inactive).
             let accent_bg = match (tab.active, tag_color) {
                 (true, Some(tag)) => tag,
@@ -305,23 +305,23 @@ fn render_tab_pill(
                 .w_fill()
                 .h(26)
                 .items_center()
-                .pl(10)
                 .pr(6)
-                .gap(6)
+                .gap(4)
                 .children(|ui| {
-                    // Status dot + clickable title region.
+                    // Status dot + clickable/right-clickable title region covering the tab body.
                     let body_resp = ui
                         .canvas(cpui::Sizing::FILL, 26)
                         .aria_label(&tab.title)
                         .paint(|p| {
                             let (w, h) = p.size();
                             // Live / exited status indicator dot.
+                            let dot_x = 10.0;
                             let dot_y = (h - 7.0) * 0.5;
-                            p.rounded(Rect::new(0.0, dot_y, 7.0, 7.0), 3.5, dot_color);
+                            p.rounded(Rect::new(dot_x, dot_y, 7.0, 7.0), 3.5, dot_color);
 
                             // Truncate title cleanly inside available width.
                             let font = cpui::Font::ui(12.0);
-                            let text_x = 14.0;
+                            let text_x = dot_x + 14.0;
                             let avail = (w - text_x).max(12.0);
                             let label =
                                 truncate_for_width(&tab.title, avail, |s| p.measure(font, s));
@@ -336,6 +336,7 @@ fn render_tab_pill(
                     if body_resp.middle_clicked() {
                         middle_clicked = true;
                     }
+                    body_resp_out = Some(body_resp);
 
                     // Tab close button (`×`).
                     let close_resp = ui.canvas(18, 18).aria_label("Close Tab").paint(|p| {
@@ -362,52 +363,55 @@ fn render_tab_pill(
                 });
         });
 
-    // Right-click context menu for the tab pill.
-    ui.context_menu(&pill_resp).children(|ui| {
-        if ui.menu_item("Rename…").icon(IconName::Edit).clicked() {
-            actions.push(TitlebarAction::RequestRenameTab(tab.id));
-        }
-        ui.submenu("Color").icon(IconName::Palette).children(|ui| {
-            if ui
-                .menu_item("Default")
-                .icon(IconName::Ban)
-                .checked(tab.color.is_none())
-                .clicked()
-            {
-                actions.push(TitlebarAction::SetTabColor(tab.id, None));
+    // Right-click context menu attached directly to the interactive tab body canvas
+    // (Container::children_with_response does not bubble secondary_clicked from child widgets).
+    if let Some(body_resp) = body_resp_out {
+        ui.context_menu(&body_resp).children(|ui| {
+            if ui.menu_item("Rename…").icon(IconName::Edit).clicked() {
+                actions.push(TitlebarAction::RequestRenameTab(tab.id));
             }
-            ui.menu_separator();
-            for &color in TabColor::ALL {
+            ui.submenu("Color").icon(IconName::Palette).children(|ui| {
                 if ui
-                    .menu_item(color.label())
-                    .icon(tab_color_swatch(color))
-                    .checked(tab.color == Some(color))
+                    .menu_item("Default")
+                    .icon(IconName::Ban)
+                    .checked(tab.color.is_none())
                     .clicked()
                 {
-                    actions.push(TitlebarAction::SetTabColor(tab.id, Some(color)));
+                    actions.push(TitlebarAction::SetTabColor(tab.id, None));
                 }
+                ui.menu_separator();
+                for &color in TabColor::ALL {
+                    if ui
+                        .menu_item(color.label())
+                        .icon(tab_color_swatch(color))
+                        .checked(tab.color == Some(color))
+                        .clicked()
+                    {
+                        actions.push(TitlebarAction::SetTabColor(tab.id, Some(color)));
+                    }
+                }
+            });
+            ui.menu_separator();
+            if ui
+                .menu_item("Close")
+                .icon(IconName::Close)
+                .shortcut(Shortcut::new('w').ctrl().shift())
+                .clicked()
+            {
+                actions.push(TitlebarAction::CloseTab(tab.id));
+            }
+            if ui
+                .menu_item("Close Others")
+                .disabled(tab_count <= 1)
+                .clicked()
+            {
+                actions.push(TitlebarAction::CloseOtherTabs(tab.id));
+            }
+            if ui.menu_item("Close All").danger().clicked() {
+                actions.push(TitlebarAction::CloseAllTabs);
             }
         });
-        ui.menu_separator();
-        if ui
-            .menu_item("Close")
-            .icon(IconName::Close)
-            .shortcut(Shortcut::new('w').ctrl().shift())
-            .clicked()
-        {
-            actions.push(TitlebarAction::CloseTab(tab.id));
-        }
-        if ui
-            .menu_item("Close Others")
-            .disabled(tab_count <= 1)
-            .clicked()
-        {
-            actions.push(TitlebarAction::CloseOtherTabs(tab.id));
-        }
-        if ui.menu_item("Close All").danger().clicked() {
-            actions.push(TitlebarAction::CloseAllTabs);
-        }
-    });
+    }
 
     if close_clicked || middle_clicked {
         actions.push(TitlebarAction::CloseTab(tab.id));
@@ -891,5 +895,99 @@ mod tests {
             // Corner pixel (0, 0) must be fully transparent.
             assert_eq!(rgba[3], 0);
         }
+    }
+
+    #[test]
+    fn tab_right_click_opens_context_menu_and_triggers_rename() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        struct TitlebarHarness {
+            tabs: Vec<TabItemView>,
+            shell: ShellProfile,
+            actions: Vec<TitlebarAction>,
+        }
+
+        impl App for TitlebarHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    let actions = render_titlebar(
+                        ui,
+                        &self.tabs,
+                        std::slice::from_ref(&self.shell),
+                        &self.shell,
+                        &[],
+                    );
+                    self.actions.extend(actions);
+                });
+            }
+        }
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let mut app = TitlebarHarness {
+            tabs: vec![
+                TabItemView {
+                    id: TabId(1),
+                    title: "PowerShell".to_string(),
+                    detail: "PowerShell".to_string(),
+                    color: None,
+                    active: true,
+                    alive: true,
+                    connecting: false,
+                },
+                TabItemView {
+                    id: TabId(2),
+                    title: "Bash".to_string(),
+                    detail: "Bash".to_string(),
+                    color: Some(TabColor::Green),
+                    active: false,
+                    alive: true,
+                    connecting: false,
+                },
+            ],
+            shell,
+            actions: Vec::new(),
+        };
+
+        let mut target = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+
+        // Frame 1: initial layout so hit-testing rects exist.
+        ctx.frame(&mut target, &mut app);
+
+        // Frame 2: right-click inside tab 1's body (BRAND_WIDTH = 36, tab 1 spans ~36..226).
+        ctx.input.pointer = Some((100.0, 19.0));
+        ctx.input.secondary = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.secondary = false;
+
+        // Frame 3: context menu is now open anchored at (100, 19); first item ("Rename…")
+        // sits just below (100, 19) around (140, 36).
+        ctx.frame(&mut target, &mut app);
+
+        // Click the first menu item ("Rename…").
+        ctx.input.pointer = Some((140.0, 36.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, TitlebarAction::RequestRenameTab(TabId(1)))),
+            "right-clicking tab 1 and clicking Rename… should emit RequestRenameTab(TabId(1)), got {:?}",
+            app.actions
+        );
     }
 }
