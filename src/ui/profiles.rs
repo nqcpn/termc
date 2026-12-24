@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use cpui::{Color, FileDialog, IconName, Ui};
+use cpui::{Color, FileDialog, IconName, Rect, Ui};
 
 use crate::profile::{SshAuthMethod, SshProfile};
 use crate::session::HostKeyPrompt;
@@ -147,17 +147,119 @@ impl ProfileFormState {
     }
 }
 
+/// Visual tone for inline status notices in the SSH Profiles sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileNoticeTone {
+    Success,
+    Info,
+    Warning,
+    Error,
+}
+
+/// Status banner shown at the top of the SSH Profiles list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileNotice {
+    pub tone: ProfileNoticeTone,
+    pub message: String,
+}
+
+impl ProfileNotice {
+    pub fn success(message: impl Into<String>) -> Self {
+        Self {
+            tone: ProfileNoticeTone::Success,
+            message: message.into(),
+        }
+    }
+
+    pub fn info(message: impl Into<String>) -> Self {
+        Self {
+            tone: ProfileNoticeTone::Info,
+            message: message.into(),
+        }
+    }
+
+    pub fn warning(message: impl Into<String>) -> Self {
+        Self {
+            tone: ProfileNoticeTone::Warning,
+            message: message.into(),
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            tone: ProfileNoticeTone::Error,
+            message: message.into(),
+        }
+    }
+}
+
 /// UI state owned by `TermcApp` for the SSH Profiles manager sheet.
 #[derive(Debug, Default)]
 pub struct ProfilePanelState {
     pub search_query: String,
     pub selected_group: Option<String>,
     pub form: Option<ProfileFormState>,
-    pub notice: Option<String>,
+    pub notice: Option<ProfileNotice>,
     pub search_was_focused: bool,
     pub search_select_all_pending: bool,
     #[cfg(test)]
     pub search_rect: Option<cpui::Rect>,
+}
+
+impl ProfilePanelState {
+    /// Reset both the text search query and group filter.
+    pub fn clear_filters(&mut self) {
+        self.search_query.clear();
+        self.selected_group = None;
+        self.search_select_all_pending = false;
+    }
+
+    /// Clear `selected_group` if that group no longer exists, and clear active
+    /// filters if they would hide all existing profiles.
+    pub fn clear_stale_filters(&mut self, profiles: &[SshProfile], groups: &[String]) {
+        if let Some(grp) = &self.selected_group
+            && !groups.iter().any(|g| g == grp)
+        {
+            self.selected_group = None;
+        }
+        if profiles.is_empty() {
+            return;
+        }
+        let has_active_filter =
+            !self.search_query.trim().is_empty() || self.selected_group.is_some();
+        if !has_active_filter {
+            return;
+        }
+        let q = self.search_query.trim().to_lowercase();
+        let any_match = profiles
+            .iter()
+            .any(|p| profile_matches_filter(p, &q, self.selected_group.as_deref()));
+        if !any_match {
+            self.clear_filters();
+        }
+    }
+}
+
+fn profile_matches_filter(
+    profile: &SshProfile,
+    normalized_query: &str,
+    selected_group: Option<&str>,
+) -> bool {
+    if let Some(grp) = selected_group
+        && profile.group.as_deref() != Some(grp)
+    {
+        return false;
+    }
+    if normalized_query.is_empty() {
+        return true;
+    }
+    profile.name.to_lowercase().contains(normalized_query)
+        || profile.host.to_lowercase().contains(normalized_query)
+        || profile.username.to_lowercase().contains(normalized_query)
+        || profile
+            .group
+            .as_deref()
+            .is_some_and(|g| g.to_lowercase().contains(normalized_query))
 }
 
 /// Actions emitted by the SSH Profiles sheet.
@@ -221,6 +323,12 @@ fn render_profile_list(
     groups: &[String],
     actions: &mut Vec<ProfilePanelAction>,
 ) {
+    if let Some(grp) = &state.selected_group
+        && !groups.iter().any(|g| g == grp)
+    {
+        state.selected_group = None;
+    }
+
     // Top toolbar: New Profile + Import ~/.ssh/config.
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         if ui
@@ -301,41 +409,56 @@ fn render_profile_list(
         });
     }
 
-    if let Some(notice) = &state.notice {
+    if let Some(notice) = state.notice.clone() {
+        let (bg, border, dot) = match notice.tone {
+            ProfileNoticeTone::Success => (
+                Color::hex(0x13261d),
+                Color::hex(0x234d37),
+                ChromeColors::STATUS_ONLINE,
+            ),
+            ProfileNoticeTone::Info => (
+                Color::hex(0x1b2434),
+                ChromeColors::TAB_BORDER,
+                ChromeColors::TAB_ACCENT,
+            ),
+            ProfileNoticeTone::Warning => (
+                Color::hex(0x2d2212),
+                Color::hex(0x5c421c),
+                ChromeColors::STATUS_CONNECTING,
+            ),
+            ProfileNoticeTone::Error => (
+                Color::hex(0x3a181c),
+                Color::hex(0x6b2830),
+                ChromeColors::STATUS_EXITED,
+            ),
+        };
         ui.row()
             .w_fill()
             .px(10)
             .py(6)
+            .gap(8)
             .rounded(6)
-            .bg(Color::hex(0x1b2434))
-            .border(1, ChromeColors::TAB_BORDER)
+            .bg(bg)
+            .border(1, border)
+            .items_center()
             .children(|ui| {
-                ui.text(notice)
-                    .text_size(12)
-                    .text_color(ChromeColors::TEXT_PRIMARY);
+                ui.column().w(6).h(6).rounded(3).bg(dot).children(|_| {});
+                ui.column().w_fill().children(|ui| {
+                    ui.text(&notice.message)
+                        .text_size(12)
+                        .text_color(ChromeColors::TEXT_PRIMARY);
+                });
+                if notice_dismiss_button(ui) {
+                    state.notice = None;
+                }
             });
     }
 
     // Filter matching profiles.
-    let q = state.search_query.trim().to_ascii_lowercase();
+    let q = state.search_query.trim().to_lowercase();
     let filtered: Vec<&SshProfile> = profiles
         .iter()
-        .filter(|p| {
-            if let Some(grp) = &state.selected_group
-                && p.group.as_deref() != Some(grp.as_str())
-            {
-                return false;
-            }
-            if q.is_empty() {
-                return true;
-            }
-            p.name.to_ascii_lowercase().contains(&q)
-                || p.host.to_ascii_lowercase().contains(&q)
-                || p.username.to_ascii_lowercase().contains(&q)
-                || p.group
-                    .as_deref()
-                    .is_some_and(|g| g.to_ascii_lowercase().contains(&q))
-        })
+        .filter(|p| profile_matches_filter(p, &q, state.selected_group.as_deref()))
         .collect();
 
     if filtered.is_empty() {
@@ -351,6 +474,9 @@ fn render_profile_list(
                     "No SSH profiles match the current filter."
                 };
                 ui.text(msg).muted();
+                if !profiles.is_empty() && ui.button("Clear Filter").small().outline().clicked() {
+                    state.clear_filters();
+                }
             });
         return;
     }
@@ -563,6 +689,27 @@ fn render_profile_form(
     });
 
     close_form
+}
+
+fn notice_dismiss_button(ui: &mut Ui<'_>) -> bool {
+    let resp = ui.canvas(20, 20).aria_label("Dismiss notice").paint(|p| {
+        let hovered = p.response().hovered();
+        if hovered {
+            p.rounded(
+                Rect::new(0.0, 0.0, 20.0, 20.0),
+                4.0,
+                ChromeColors::WINDOW_BTN_HOVER,
+            );
+        }
+        let color = if hovered {
+            ChromeColors::TEXT_PRIMARY
+        } else {
+            ChromeColors::TEXT_MUTED
+        };
+        p.icon(IconName::Close, Rect::new(4.0, 4.0, 12.0, 12.0), color);
+    });
+    ui.tooltip(&resp, "Dismiss");
+    resp.clicked()
 }
 
 fn labeled_input(ui: &mut Ui<'_>, label: &str, value: &mut String, placeholder: &str) {
@@ -873,5 +1020,102 @@ mod tests {
             "clicking clear button should clear search query (rect={rect:?}, clear=({clear_x},{clear_y}), query={:?})",
             app.state.search_query
         );
+    }
+
+    fn test_profile(id: &str, name: &str, group: Option<&str>, host: &str) -> SshProfile {
+        SshProfile {
+            id: id.to_string(),
+            name: name.to_string(),
+            group: group.map(str::to_owned),
+            host: host.to_string(),
+            port: 22,
+            username: "alice".to_string(),
+            auth: SshAuthMethod::Password,
+            keepalive_secs: 30,
+        }
+    }
+
+    #[test]
+    fn clear_filters_and_clear_stale_filters_behave_correctly() {
+        let profiles = vec![
+            test_profile("p1", "Prod API", Some("SSH Config"), "prod.example.com"),
+            test_profile("p2", "Home Lab", Some("Lab"), "192.168.1.2"),
+        ];
+        let groups = vec!["Lab".to_string(), "SSH Config".to_string()];
+
+        let mut state = ProfilePanelState {
+            search_query: "prod".to_string(),
+            selected_group: Some("SSH Config".to_string()),
+            search_select_all_pending: true,
+            ..Default::default()
+        };
+        // Matching query + valid group are preserved.
+        state.clear_stale_filters(&profiles, &groups);
+        assert_eq!(state.search_query, "prod");
+        assert_eq!(state.selected_group.as_deref(), Some("SSH Config"));
+
+        // Missing group alone is dropped while matching query stays.
+        state.selected_group = Some("Deleted".to_string());
+        state.clear_stale_filters(&profiles, &groups);
+        assert_eq!(state.selected_group, None);
+        assert_eq!(state.search_query, "prod");
+
+        // Zero-match query clears both query and group filter.
+        state.search_query = "no-such-host".to_string();
+        state.selected_group = Some("Lab".to_string());
+        state.search_select_all_pending = true;
+        state.clear_stale_filters(&profiles, &groups);
+        assert!(state.search_query.is_empty());
+        assert_eq!(state.selected_group, None);
+        assert!(!state.search_select_all_pending);
+
+        // Explicit clear_filters resets everything unconditionally.
+        state.search_query = "prod".to_string();
+        state.selected_group = Some("Lab".to_string());
+        state.search_select_all_pending = true;
+        state.clear_filters();
+        assert!(state.search_query.is_empty());
+        assert_eq!(state.selected_group, None);
+        assert!(!state.search_select_all_pending);
+    }
+
+    #[test]
+    fn render_profiles_sheet_shows_notice_and_clears_stale_selected_group() {
+        struct NoticeSheetApp {
+            state: ProfilePanelState,
+            profiles: Vec<SshProfile>,
+            groups: Vec<String>,
+            open_once: bool,
+        }
+
+        impl App for NoticeSheetApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if std::mem::take(&mut self.open_once) {
+                    ui.open_dialog(PROFILES_SHEET_KEY);
+                }
+                ui.column().fill().children(|_| {});
+                let _ = render_profiles_sheet(ui, &mut self.state, &self.profiles, &self.groups);
+            }
+        }
+
+        let mut app = NoticeSheetApp {
+            state: ProfilePanelState {
+                selected_group: Some("RemovedGroup".to_string()),
+                notice: Some(ProfileNotice::success(
+                    "~/.ssh/config: parsed 3, imported 2 new, skipped 1.",
+                )),
+                ..Default::default()
+            },
+            profiles: vec![test_profile("p1", "Prod", Some("SSH Config"), "10.0.0.1")],
+            groups: vec!["SSH Config".to_string()],
+            open_once: true,
+        };
+        let mut target = Offscreen::new(900.0, 600.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.state.selected_group, None);
+        assert!(app.state.notice.is_some());
     }
 }

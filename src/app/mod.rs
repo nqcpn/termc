@@ -16,8 +16,9 @@ use cpui::{
 };
 
 use crate::profile::{
-    CredentialStore, HostKeyCheck, KeyringCredentialStore, ProfileStore, SshAuthMethod, SshProfile,
-    check_known_host, default_known_hosts_path, load_default_ssh_config, trust_known_host,
+    CredentialStore, HostKeyCheck, KeyringCredentialStore, ProfileStore, SshAuthMethod,
+    SshImportReport, SshProfile, check_known_host, default_known_hosts_path,
+    load_default_ssh_config, trust_known_host,
 };
 use crate::session::ssh::{HostKeyDecision, HostKeyStore, SshAuth, SshConnectParams, SshSession};
 use crate::session::{LocalPtySession, ShellProfile, default_local_shell, detect_local_shells};
@@ -28,9 +29,9 @@ use crate::terminal::palette::TerminalPalette;
 use crate::terminal::renderer::{CellMetrics, render_terminal};
 use crate::terminal::state::{GridSize, TerminalState, cursor_viewport_point};
 use crate::ui::profiles::{
-    HOST_KEY_DIALOG_KEY, HostKeyModalDecision, PROFILES_SHEET_KEY, ProfilePanelAction,
-    ProfilePanelState, SECRET_PROMPT_DIALOG_KEY, SecretPromptDecision, SecretPromptState,
-    render_host_key_dialog, render_profiles_sheet, render_secret_prompt_dialog,
+    HOST_KEY_DIALOG_KEY, HostKeyModalDecision, PROFILES_SHEET_KEY, ProfileNotice,
+    ProfilePanelAction, ProfilePanelState, SECRET_PROMPT_DIALOG_KEY, SecretPromptDecision,
+    SecretPromptState, render_host_key_dialog, render_profiles_sheet, render_secret_prompt_dialog,
 };
 use crate::ui::sftp::{PaneSftpState, SftpSidebarAction, render_sftp_sidebar};
 use crate::ui::statusbar::{StatusbarAction, StatusbarView, render_statusbar};
@@ -435,6 +436,38 @@ impl TermcApp {
         }
     }
 
+    fn open_profiles_sheet(&mut self, ui: &mut Ui<'_>) {
+        self.profile_panel.form = None;
+        self.profile_panel.notice = None;
+        let groups = self.profile_store.groups();
+        self.profile_panel
+            .clear_stale_filters(self.profile_store.profiles(), &groups);
+        ui.open_dialog(PROFILES_SHEET_KEY);
+    }
+
+    fn apply_ssh_import_result(&mut self, result: Result<Vec<SshProfile>, String>) {
+        match result {
+            Ok(imported) => {
+                let report = self.profile_store.import_ssh_config_report(imported);
+                let save_err = if report.imported > 0 {
+                    self.profile_store.save().err()
+                } else {
+                    None
+                };
+                if report.parsed > 0 {
+                    self.profile_panel.clear_filters();
+                }
+                self.profile_panel.notice =
+                    Some(format_ssh_import_notice(report, save_err.as_deref()));
+            }
+            Err(err) => {
+                self.profile_panel.notice = Some(ProfileNotice::error(format!(
+                    "Failed to import ~/.ssh/config: {err}"
+                )));
+            }
+        }
+    }
+
     fn handle_tab_close(&mut self, id: TabId, ui: &mut Ui<'_>) {
         let pane_ids: Vec<PaneId> = self
             .tabs
@@ -538,9 +571,7 @@ impl TermcApp {
                 && !shortcut.mods.alt
                 && shortcut.key == KeyCode::Char('p')
             {
-                self.profile_panel.form = None;
-                self.profile_panel.notice = None;
-                ui.open_dialog(PROFILES_SHEET_KEY);
+                self.open_profiles_sheet(ui);
                 consumed = Some(shortcut);
                 break;
             }
@@ -697,9 +728,7 @@ impl TermcApp {
                     self.begin_ssh_connect(profile, false, ui);
                 }
                 TitlebarAction::OpenProfilesManager => {
-                    self.profile_panel.form = None;
-                    self.profile_panel.notice = None;
-                    ui.open_dialog(PROFILES_SHEET_KEY);
+                    self.open_profiles_sheet(ui);
                 }
                 TitlebarAction::Minimize => ui.minimize_window(),
                 TitlebarAction::ToggleMaximize => {
@@ -739,47 +768,24 @@ impl TermcApp {
                         notices.push(format!("Credential Manager error: {err}"));
                     }
                     self.profile_panel.notice = if notices.is_empty() {
-                        Some("Profile saved.".to_string())
+                        Some(ProfileNotice::success("Profile saved."))
                     } else {
-                        Some(notices.join(" · "))
+                        Some(ProfileNotice::warning(notices.join(" · ")))
                     };
                 }
                 ProfilePanelAction::Delete(id) => {
                     self.profile_store.remove(&id);
                     let _ = self.credentials.delete_secret(&id);
                     if let Err(err) = self.profile_store.save() {
-                        self.profile_panel.notice = Some(format!("Failed to save: {err}"));
+                        self.profile_panel.notice =
+                            Some(ProfileNotice::error(format!("Failed to save: {err}")));
                     } else {
-                        self.profile_panel.notice = Some("Profile deleted.".to_string());
+                        self.profile_panel.notice = Some(ProfileNotice::info("Profile deleted."));
                     }
                 }
-                ProfilePanelAction::ImportSshConfig => match load_default_ssh_config() {
-                    Ok(imported) => {
-                        let total = imported.len();
-                        let added = self.profile_store.import_ssh_config(imported);
-                        if added > 0
-                            && let Err(err) = self.profile_store.save()
-                        {
-                            self.profile_panel.notice =
-                                Some(format!("Imported {added}, but save failed: {err}"));
-                        } else if added > 0 {
-                            self.profile_panel.notice = Some(format!(
-                                "Imported {added} new SSH profile(s) from ~/.ssh/config."
-                            ));
-                        } else if total > 0 {
-                            self.profile_panel.notice = Some(
-                                "All entries from ~/.ssh/config are already imported.".to_string(),
-                            );
-                        } else {
-                            self.profile_panel.notice = Some(
-                                "No concrete host entries found in ~/.ssh/config.".to_string(),
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        self.profile_panel.notice = Some(format!("Import failed: {err}"));
-                    }
-                },
+                ProfilePanelAction::ImportSshConfig => {
+                    self.apply_ssh_import_result(load_default_ssh_config());
+                }
             }
         }
 
@@ -1406,6 +1412,31 @@ impl App for TermcApp {
     }
 }
 
+fn format_ssh_import_notice(report: SshImportReport, save_err: Option<&str>) -> ProfileNotice {
+    if report.parsed == 0 {
+        ProfileNotice::info(
+            "No concrete host entries found in ~/.ssh/config (parsed 0, imported 0, skipped 0).",
+        )
+    } else if report.imported > 0 {
+        if let Some(err) = save_err {
+            ProfileNotice::warning(format!(
+                "~/.ssh/config: parsed {}, imported {} new, skipped {}, but save failed: {err}",
+                report.parsed, report.imported, report.skipped
+            ))
+        } else {
+            ProfileNotice::success(format!(
+                "~/.ssh/config: parsed {}, imported {} new, skipped {}.",
+                report.parsed, report.imported, report.skipped
+            ))
+        }
+    } else {
+        ProfileNotice::info(format!(
+            "~/.ssh/config up to date: parsed {}, imported 0 new, skipped {}.",
+            report.parsed, report.skipped
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FontZoomAction {
     In,
@@ -1696,5 +1727,144 @@ mod tests {
         );
 
         app.tabs.close_all();
+    }
+
+    #[test]
+    fn format_ssh_import_notice_covers_all_report_variants() {
+        let empty = format_ssh_import_notice(
+            SshImportReport {
+                parsed: 0,
+                imported: 0,
+                skipped: 0,
+            },
+            None,
+        );
+        assert_eq!(empty.tone, crate::ui::profiles::ProfileNoticeTone::Info);
+        assert!(empty.message.contains("parsed 0"));
+        assert!(empty.message.contains("imported 0"));
+        assert!(empty.message.contains("skipped 0"));
+
+        let added = format_ssh_import_notice(
+            SshImportReport {
+                parsed: 4,
+                imported: 3,
+                skipped: 1,
+            },
+            None,
+        );
+        assert_eq!(added.tone, crate::ui::profiles::ProfileNoticeTone::Success);
+        assert!(added.message.contains("parsed 4"));
+        assert!(added.message.contains("imported 3 new"));
+        assert!(added.message.contains("skipped 1"));
+
+        let save_failed = format_ssh_import_notice(
+            SshImportReport {
+                parsed: 2,
+                imported: 2,
+                skipped: 0,
+            },
+            Some("disk full"),
+        );
+        assert_eq!(
+            save_failed.tone,
+            crate::ui::profiles::ProfileNoticeTone::Warning
+        );
+        assert!(save_failed.message.contains("parsed 2"));
+        assert!(save_failed.message.contains("imported 2 new"));
+        assert!(save_failed.message.contains("skipped 0"));
+        assert!(save_failed.message.contains("disk full"));
+
+        let up_to_date = format_ssh_import_notice(
+            SshImportReport {
+                parsed: 3,
+                imported: 0,
+                skipped: 3,
+            },
+            None,
+        );
+        assert_eq!(
+            up_to_date.tone,
+            crate::ui::profiles::ProfileNoticeTone::Info
+        );
+        assert!(up_to_date.message.contains("parsed 3"));
+        assert!(up_to_date.message.contains("imported 0 new"));
+        assert!(up_to_date.message.contains("skipped 3"));
+    }
+
+    #[test]
+    fn apply_ssh_import_result_updates_notice_clears_filters_and_handles_reimport_and_error() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("termc_app_import_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let temp_path = temp_dir.join("profiles.toml");
+
+        let mut app = TermcApp::new();
+        app.profile_store = ProfileStore::load(temp_path.clone());
+        app.profile_panel.search_query = "stale-filter".to_string();
+        app.profile_panel.selected_group = Some("Old Group".to_string());
+
+        let batch = vec![
+            SshProfile {
+                id: "ip-git".to_string(),
+                name: "192.168.31.254".to_string(),
+                group: Some("SSH Config".to_string()),
+                host: "192.168.31.254".to_string(),
+                port: 2222,
+                username: "git".to_string(),
+                auth: SshAuthMethod::Password,
+                keepalive_secs: 30,
+            },
+            SshProfile {
+                id: "ip-nqcpn".to_string(),
+                name: "192.168.31.254".to_string(),
+                group: Some("SSH Config".to_string()),
+                host: "192.168.31.254".to_string(),
+                port: 49999,
+                username: "nqcpn".to_string(),
+                auth: SshAuthMethod::Password,
+                keepalive_secs: 30,
+            },
+        ];
+
+        // First import adds both, saves to temp_path, and clears stale filters.
+        app.apply_ssh_import_result(Ok(batch.clone()));
+        assert_eq!(app.profile_store.profiles().len(), 2);
+        assert!(app.profile_panel.search_query.is_empty());
+        assert_eq!(app.profile_panel.selected_group, None);
+        let notice = app.profile_panel.notice.as_ref().expect("import notice");
+        assert_eq!(notice.tone, crate::ui::profiles::ProfileNoticeTone::Success);
+        assert!(notice.message.contains("parsed 2"));
+        assert!(notice.message.contains("imported 2 new"));
+        assert!(notice.message.contains("skipped 0"));
+        assert!(temp_path.exists());
+
+        // Re-import with stale filters set skips both and clears filters so entries remain visible.
+        app.profile_panel.search_query = "missing".to_string();
+        app.profile_panel.selected_group = Some("Other".to_string());
+        app.apply_ssh_import_result(Ok(batch));
+        assert_eq!(app.profile_store.profiles().len(), 2);
+        assert!(app.profile_panel.search_query.is_empty());
+        assert_eq!(app.profile_panel.selected_group, None);
+        let reimport_notice = app.profile_panel.notice.as_ref().expect("reimport notice");
+        assert_eq!(
+            reimport_notice.tone,
+            crate::ui::profiles::ProfileNoticeTone::Info
+        );
+        assert!(reimport_notice.message.contains("parsed 2"));
+        assert!(reimport_notice.message.contains("imported 0 new"));
+        assert!(reimport_notice.message.contains("skipped 2"));
+
+        // Error case sets an error notice without touching existing profiles.
+        app.apply_ssh_import_result(Err("permission denied".to_string()));
+        let err_notice = app.profile_panel.notice.as_ref().expect("error notice");
+        assert_eq!(
+            err_notice.tone,
+            crate::ui::profiles::ProfileNoticeTone::Error
+        );
+        assert!(err_notice.message.contains("permission denied"));
+        assert_eq!(app.profile_store.profiles().len(), 2);
+
+        app.tabs.close_all();
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

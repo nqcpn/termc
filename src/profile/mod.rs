@@ -19,6 +19,7 @@ pub use known_hosts::{
 #[allow(unused_imports)]
 pub use ssh_config::{default_ssh_config_path, load_default_ssh_config, parse_ssh_config_str};
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -71,6 +72,225 @@ pub struct SshProfile {
     /// Keepalive interval in seconds.
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u64,
+}
+
+/// Summary counts returned by importing entries from `~/.ssh/config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SshImportReport {
+    /// Total concrete entries parsed from the SSH config input.
+    pub parsed: usize,
+    /// Newly added profiles inserted into the store.
+    pub imported: usize,
+    /// Entries skipped because an equivalent profile already existed.
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum NormalizedAuth {
+    Password,
+    PrivateKey(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NormalizedTarget {
+    host: String,
+    port: u16,
+    username: String,
+    auth: NormalizedAuth,
+}
+
+impl NormalizedTarget {
+    fn from_profile(profile: &SshProfile) -> Self {
+        Self {
+            host: profile.host.trim().to_ascii_lowercase(),
+            port: profile.port,
+            username: profile.username.trim().to_string(),
+            auth: normalize_auth(&profile.auth),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EquivalenceKey {
+    name: String,
+    target: NormalizedTarget,
+}
+
+impl EquivalenceKey {
+    fn from_profile(profile: &SshProfile) -> Self {
+        Self {
+            name: normalize_name(&profile.name),
+            target: NormalizedTarget::from_profile(profile),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TargetSample {
+    host: String,
+    port: u16,
+    username: String,
+    auth: SshAuthMethod,
+}
+
+impl TargetSample {
+    fn from_profile(profile: &SshProfile) -> Self {
+        Self {
+            host: profile.host.trim().to_string(),
+            port: profile.port,
+            username: profile.username.trim().to_string(),
+            auth: profile.auth.clone(),
+        }
+    }
+}
+
+fn normalize_name(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+fn normalize_auth(auth: &SshAuthMethod) -> NormalizedAuth {
+    match auth {
+        SshAuthMethod::Password => NormalizedAuth::Password,
+        SshAuthMethod::PrivateKey { key_path } => {
+            NormalizedAuth::PrivateKey(normalize_key_path(key_path))
+        }
+    }
+}
+
+fn normalize_key_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let unified = trimmed.replace('\\', "/");
+    let prefix = if unified.starts_with("//") {
+        "//"
+    } else if unified.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let segments: Vec<&str> = unified
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    let normalized = if prefix.is_empty() {
+        segments.join("/")
+    } else {
+        format!("{prefix}{}", segments.join("/"))
+    };
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn auth_short_label(auth: &SshAuthMethod) -> String {
+    match auth {
+        SshAuthMethod::Password => "password".to_string(),
+        SshAuthMethod::PrivateKey { key_path } => key_path
+            .to_string_lossy()
+            .trim()
+            .split(['/', '\\'])
+            .rev()
+            .find(|seg| !seg.is_empty())
+            .unwrap_or("private_key")
+            .to_string(),
+    }
+}
+
+fn auth_full_label(auth: &SshAuthMethod) -> String {
+    match auth {
+        SshAuthMethod::Password => "password".to_string(),
+        SshAuthMethod::PrivateKey { key_path } => {
+            let unified = key_path.to_string_lossy().trim().replace('\\', "/");
+            if unified.is_empty() {
+                "private_key".to_string()
+            } else {
+                unified
+            }
+        }
+    }
+}
+
+/// Build deterministic display-name suffixes for aliases shared by multiple
+/// distinct connection targets across `existing` and `imported`.
+fn build_disambiguation_suffixes(
+    existing: &[SshProfile],
+    imported: &[SshProfile],
+) -> HashMap<(String, NormalizedTarget), String> {
+    let mut alias_targets: HashMap<String, HashMap<NormalizedTarget, TargetSample>> =
+        HashMap::new();
+
+    for profile in imported {
+        let alias_key = normalize_name(&profile.name);
+        let target = NormalizedTarget::from_profile(profile);
+        alias_targets
+            .entry(alias_key)
+            .or_default()
+            .entry(target)
+            .or_insert_with(|| TargetSample::from_profile(profile));
+    }
+
+    for profile in existing {
+        let alias_key = normalize_name(&profile.name);
+        if let Some(targets) = alias_targets.get_mut(&alias_key) {
+            let target = NormalizedTarget::from_profile(profile);
+            targets
+                .entry(target)
+                .or_insert_with(|| TargetSample::from_profile(profile));
+        }
+    }
+
+    let mut suffixes = HashMap::new();
+    for (alias_key, targets) in alias_targets {
+        if targets.len() <= 1 {
+            continue;
+        }
+
+        let entries: Vec<(NormalizedTarget, TargetSample)> = targets.into_iter().collect();
+        let first_host = &entries[0].0.host;
+        let all_same_host = entries.iter().all(|(target, _)| &target.host == first_host);
+
+        let level1_labels: Vec<String> = entries
+            .iter()
+            .map(|(_, sample)| {
+                if all_same_host {
+                    format!("{}:{}", sample.username, sample.port)
+                } else {
+                    format!("{}@{}:{}", sample.username, sample.host, sample.port)
+                }
+            })
+            .collect();
+
+        let mut level1_counts: HashMap<String, usize> = HashMap::new();
+        for label in &level1_labels {
+            *level1_counts.entry(label.to_lowercase()).or_insert(0) += 1;
+        }
+
+        let mut level2_labels: Vec<Option<String>> = vec![None; entries.len()];
+        let mut level2_counts: HashMap<String, usize> = HashMap::new();
+        for (idx, (_, sample)) in entries.iter().enumerate() {
+            if level1_counts[&level1_labels[idx].to_lowercase()] > 1 {
+                let label = format!("{}, {}", level1_labels[idx], auth_short_label(&sample.auth));
+                *level2_counts.entry(label.to_lowercase()).or_insert(0) += 1;
+                level2_labels[idx] = Some(label);
+            }
+        }
+
+        for (idx, (target, sample)) in entries.into_iter().enumerate() {
+            let suffix = match &level2_labels[idx] {
+                None => level1_labels[idx].clone(),
+                Some(level2) if level2_counts[&level2.to_lowercase()] == 1 => level2.clone(),
+                Some(_) => format!("{}, {}", level1_labels[idx], auth_full_label(&sample.auth)),
+            };
+            suffixes.insert((alias_key.clone(), target), suffix);
+        }
+    }
+
+    suffixes
 }
 
 /// On-disk representation of `profiles.toml`.
@@ -242,50 +462,72 @@ impl ProfileStore {
 
     /// Merge imported profiles (e.g. from `~/.ssh/config`) into the store.
     ///
-    /// An imported profile is skipped when an existing profile already matches
-    /// it by `(host, port, username)` (host compared case-insensitively) or by
-    /// `name` (case-insensitive). Newly added profiles receive an id guaranteed
-    /// not to collide with any existing id. Returns the number added.
+    /// Returns the number of newly added profiles. See
+    /// [`Self::import_ssh_config_report`] for full deduplication and
+    /// disambiguation details.
     pub fn import_ssh_config(&mut self, imported: Vec<SshProfile>) -> usize {
+        self.import_ssh_config_report(imported).imported
+    }
+
+    /// Merge imported profiles (e.g. from `~/.ssh/config`) into the store and
+    /// return parsed, imported, and skipped counts.
+    ///
+    /// An imported profile is skipped only when an existing profile matches it
+    /// by `name` AND normalized `(host, port, username)` AND authentication
+    /// method. When multiple distinct targets share the same `Host` alias,
+    /// their display names are disambiguated (e.g. `192.168.31.254 (git:2222)`)
+    /// while unique aliases remain unchanged.
+    pub fn import_ssh_config_report(&mut self, imported: Vec<SshProfile>) -> SshImportReport {
+        let parsed = imported.len();
+        let existing_count = self.profiles.len();
+        let suffixes = build_disambiguation_suffixes(&self.profiles[..existing_count], &imported);
+        let mut taken_ids: HashSet<String> = self.profiles.iter().map(|p| p.id.clone()).collect();
         let mut added = 0;
+        let mut skipped = 0;
+
         for mut profile in imported {
             if self.contains_equivalent(&profile) {
+                skipped += 1;
                 continue;
             }
-            let taken: std::collections::HashSet<String> =
-                self.profiles.iter().map(|p| p.id.clone()).collect();
-            profile.id = unique_id_avoiding(&profile.id, &profile.name, &taken);
+            let alias_key = normalize_name(&profile.name);
+            let target_key = NormalizedTarget::from_profile(&profile);
+            if let Some(suffix) = suffixes.get(&(alias_key, target_key)) {
+                profile.name = format!("{} ({suffix})", profile.name.trim());
+            }
+            if self.contains_equivalent(&profile) {
+                skipped += 1;
+                continue;
+            }
+            profile.id = unique_id_avoiding(&profile.id, &profile.name, &taken_ids);
+            taken_ids.insert(profile.id.clone());
             self.profiles.push(profile);
             added += 1;
         }
-        added
+
+        SshImportReport {
+            parsed,
+            imported: added,
+            skipped,
+        }
     }
 
     fn contains_equivalent(&self, candidate: &SshProfile) -> bool {
-        let candidate_name = candidate.name.to_ascii_lowercase();
-        let candidate_host = candidate.host.to_ascii_lowercase();
-        self.profiles.iter().any(|existing| {
-            (existing.host.eq_ignore_ascii_case(&candidate_host)
-                && existing.port == candidate.port
-                && existing.username == candidate.username)
-                || existing.name.eq_ignore_ascii_case(&candidate_name)
-        })
+        let candidate_key = EquivalenceKey::from_profile(candidate);
+        self.profiles
+            .iter()
+            .any(|existing| EquivalenceKey::from_profile(existing) == candidate_key)
     }
 
     fn generate_unique_id(&self, name: &str) -> String {
-        let taken: std::collections::HashSet<String> =
-            self.profiles.iter().map(|p| p.id.clone()).collect();
+        let taken: HashSet<String> = self.profiles.iter().map(|p| p.id.clone()).collect();
         unique_id_avoiding("", name, &taken)
     }
 }
 
 /// Produce a slug id from `name` (or `preferred` when non-empty) that is not in
 /// `taken`, appending `-2`, `-3`, ... on collision.
-fn unique_id_avoiding(
-    preferred: &str,
-    name: &str,
-    taken: &std::collections::HashSet<String>,
-) -> String {
+fn unique_id_avoiding(preferred: &str, name: &str, taken: &HashSet<String>) -> String {
     let seed = if preferred.trim().is_empty() {
         name
     } else {
@@ -644,17 +886,21 @@ auth = { type = "password" }
     }
 
     #[test]
-    fn import_dedupes_by_host_port_username_case_insensitively() {
+    fn import_keeps_different_alias_same_endpoint_and_skips_exact_duplicate() {
         let dir = TempDir::new("import_dedupe");
         let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
-        let mut existing = sample_profile("existing", "Existing", "Example.COM");
+        let mut existing = sample_profile("existing", "raspihub", "Example.COM");
         existing.username = "alice".into();
         existing.port = 22;
         store.upsert(existing);
 
-        let mut same_endpoint = sample_profile("imp1", "Different Name", "example.com");
-        same_endpoint.username = "alice".into();
-        same_endpoint.port = 22;
+        let mut same_name_and_endpoint = sample_profile("imp0", "RASPIHUB", "example.com");
+        same_name_and_endpoint.username = "alice".into();
+        same_name_and_endpoint.port = 22;
+
+        let mut diff_alias_same_endpoint = sample_profile("imp1", "192.168.31.254", "example.com");
+        diff_alias_same_endpoint.username = "alice".into();
+        diff_alias_same_endpoint.port = 22;
 
         let mut different_port = sample_profile("imp2", "Diff Port", "example.com");
         different_port.username = "alice".into();
@@ -664,16 +910,29 @@ auth = { type = "password" }
         different_user.username = "bob".into();
         different_user.port = 22;
 
-        let added = store.import_ssh_config(vec![same_endpoint, different_port, different_user]);
-        assert_eq!(added, 2);
-        assert_eq!(store.profiles().len(), 3);
-        assert!(store.get("imp1").is_none());
-        assert!(store.get("imp2").is_some());
-        assert!(store.get("imp3").is_some());
+        let report = store.import_ssh_config_report(vec![
+            same_name_and_endpoint,
+            diff_alias_same_endpoint,
+            different_port,
+            different_user,
+        ]);
+        assert_eq!(
+            report,
+            SshImportReport {
+                parsed: 4,
+                imported: 3,
+                skipped: 1,
+            }
+        );
+        assert_eq!(store.profiles().len(), 4);
+        assert!(store.get("imp0").is_none());
+        assert_eq!(store.get("imp1").unwrap().name, "192.168.31.254");
+        assert_eq!(store.get("imp2").unwrap().name, "Diff Port");
+        assert_eq!(store.get("imp3").unwrap().name, "Diff User");
     }
 
     #[test]
-    fn import_dedupes_by_name_case_insensitively() {
+    fn import_keeps_same_alias_with_different_host_and_disambiguates() {
         let dir = TempDir::new("import_name");
         let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
         store.upsert(sample_profile("existing", "Production", "old.example.com"));
@@ -682,9 +941,443 @@ auth = { type = "password" }
         same_name.username = "other".into();
         same_name.port = 2200;
 
-        let added = store.import_ssh_config(vec![same_name]);
-        assert_eq!(added, 0);
+        let report = store.import_ssh_config_report(vec![same_name.clone()]);
+        assert_eq!(
+            report,
+            SshImportReport {
+                parsed: 1,
+                imported: 1,
+                skipped: 0,
+            }
+        );
+        assert_eq!(store.profiles().len(), 2);
+        assert_eq!(store.get("existing").unwrap().name, "Production");
+        assert_eq!(
+            store.get("imp1").unwrap().name,
+            "PRODUCTION (other@new.example.com:2200)"
+        );
+
+        let reimport = store.import_ssh_config_report(vec![same_name]);
+        assert_eq!(
+            reimport,
+            SshImportReport {
+                parsed: 1,
+                imported: 0,
+                skipped: 1,
+            }
+        );
+        assert_eq!(store.profiles().len(), 2);
+    }
+
+    #[test]
+    fn import_skips_exact_duplicate_with_normalized_host_name_and_key_path() {
+        let dir = TempDir::new("import_exact_norm");
+        let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
+        let mut existing = sample_profile("existing", "  Lab Box ", "Example.COM");
+        existing.auth = SshAuthMethod::PrivateKey {
+            key_path: PathBuf::from(r"C:\Users\alice\.ssh\id_ed25519"),
+        };
+        store.upsert(existing);
+
+        let mut dup = sample_profile("dup", "lab box", " example.com ");
+        dup.auth = SshAuthMethod::PrivateKey {
+            key_path: PathBuf::from("C:/Users/alice/.ssh/./id_ed25519/"),
+        };
+
+        let report = store.import_ssh_config_report(vec![dup]);
+        assert_eq!(
+            report,
+            SshImportReport {
+                parsed: 1,
+                imported: 0,
+                skipped: 1,
+            }
+        );
         assert_eq!(store.profiles().len(), 1);
+    }
+
+    #[test]
+    fn import_keeps_and_disambiguates_same_alias_different_user_and_port() {
+        let dir = TempDir::new("import_same_alias_endpoint");
+        let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
+
+        let mut git = sample_profile("p1", "192.168.31.254", "192.168.31.254");
+        git.username = "git".into();
+        git.port = 2222;
+        let mut nqcpn = sample_profile("p2", "192.168.31.254", "192.168.31.254");
+        nqcpn.username = "nqcpn".into();
+        nqcpn.port = 49999;
+
+        let report = store.import_ssh_config_report(vec![git.clone(), nqcpn.clone()]);
+        assert_eq!(
+            report,
+            SshImportReport {
+                parsed: 2,
+                imported: 2,
+                skipped: 0,
+            }
+        );
+        let names: Vec<&str> = store.profiles().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["192.168.31.254 (git:2222)", "192.168.31.254 (nqcpn:49999)"]
+        );
+
+        let reimport = store.import_ssh_config_report(vec![git, nqcpn]);
+        assert_eq!(
+            reimport,
+            SshImportReport {
+                parsed: 2,
+                imported: 0,
+                skipped: 2,
+            }
+        );
+        assert_eq!(store.profiles().len(), 2);
+    }
+
+    #[test]
+    fn import_keeps_raspihub_and_disambiguated_ip_aliases_and_is_idempotent() {
+        let dir = TempDir::new("import_combined");
+        let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
+
+        let mut raspihub = sample_profile("r", "raspihub", "192.168.31.254");
+        raspihub.username = "nqcpn".into();
+        raspihub.port = 49999;
+        let mut ip_git = sample_profile("g", "192.168.31.254", "192.168.31.254");
+        ip_git.username = "git".into();
+        ip_git.port = 2222;
+        let mut ip_nqcpn = sample_profile("n", "192.168.31.254", "192.168.31.254");
+        ip_nqcpn.username = "nqcpn".into();
+        ip_nqcpn.port = 49999;
+
+        let batch = vec![raspihub, ip_git, ip_nqcpn];
+        let first = store.import_ssh_config_report(batch.clone());
+        assert_eq!(
+            first,
+            SshImportReport {
+                parsed: 3,
+                imported: 3,
+                skipped: 0,
+            }
+        );
+        let names: Vec<&str> = store.profiles().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "raspihub",
+                "192.168.31.254 (git:2222)",
+                "192.168.31.254 (nqcpn:49999)",
+            ]
+        );
+
+        let second = store.import_ssh_config_report(batch);
+        assert_eq!(
+            second,
+            SshImportReport {
+                parsed: 3,
+                imported: 0,
+                skipped: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn import_disambiguates_same_alias_and_endpoint_with_different_auth() {
+        let dir = TempDir::new("import_auth_pw_vs_key");
+        let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
+
+        let pw = sample_profile("a", "box", "box.local");
+        let mut key = sample_profile("b", "box", "box.local");
+        key.auth = SshAuthMethod::PrivateKey {
+            key_path: PathBuf::from("/home/alice/.ssh/id_ed25519"),
+        };
+
+        let batch = vec![pw, key];
+        assert_eq!(
+            store.import_ssh_config_report(batch.clone()),
+            SshImportReport {
+                parsed: 2,
+                imported: 2,
+                skipped: 0,
+            }
+        );
+        let names: Vec<&str> = store.profiles().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["box (alice:22, password)", "box (alice:22, id_ed25519)"]
+        );
+        assert_eq!(
+            store.import_ssh_config_report(batch),
+            SshImportReport {
+                parsed: 2,
+                imported: 0,
+                skipped: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn import_disambiguates_different_identity_file_basenames_and_same_basename_paths() {
+        let dir = TempDir::new("import_auth_keys");
+        let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
+
+        let mut work_key = sample_profile("w", "gitbox", "git.local");
+        work_key.auth = SshAuthMethod::PrivateKey {
+            key_path: PathBuf::from("/home/alice/.ssh/id_work"),
+        };
+        let mut personal_key = sample_profile("p", "gitbox", "git.local");
+        personal_key.auth = SshAuthMethod::PrivateKey {
+            key_path: PathBuf::from("/home/alice/.ssh/id_personal"),
+        };
+
+        let batch1 = vec![work_key, personal_key];
+        assert_eq!(
+            store.import_ssh_config_report(batch1.clone()),
+            SshImportReport {
+                parsed: 2,
+                imported: 2,
+                skipped: 0,
+            }
+        );
+        let names1: Vec<&str> = store.profiles().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names1,
+            vec![
+                "gitbox (alice:22, id_work)",
+                "gitbox (alice:22, id_personal)",
+            ]
+        );
+        assert_eq!(
+            store.import_ssh_config_report(batch1),
+            SshImportReport {
+                parsed: 2,
+                imported: 0,
+                skipped: 2,
+            }
+        );
+
+        let mut dir_a = sample_profile("da", "mirror", "mirror.local");
+        dir_a.auth = SshAuthMethod::PrivateKey {
+            key_path: PathBuf::from("/work/id_ed25519"),
+        };
+        let mut dir_b = sample_profile("db", "mirror", "mirror.local");
+        dir_b.auth = SshAuthMethod::PrivateKey {
+            key_path: PathBuf::from("/personal/id_ed25519"),
+        };
+
+        let batch2 = vec![dir_a, dir_b];
+        assert_eq!(
+            store.import_ssh_config_report(batch2.clone()),
+            SshImportReport {
+                parsed: 2,
+                imported: 2,
+                skipped: 0,
+            }
+        );
+        let names2: Vec<&str> = store.profiles()[2..]
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(
+            names2,
+            vec![
+                "mirror (alice:22, /work/id_ed25519)",
+                "mirror (alice:22, /personal/id_ed25519)",
+            ]
+        );
+        assert_eq!(
+            store.import_ssh_config_report(batch2),
+            SshImportReport {
+                parsed: 2,
+                imported: 0,
+                skipped: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn import_keeps_different_aliases_with_same_endpoint_and_different_identity_file() {
+        let dir = TempDir::new("import_diff_alias_diff_key");
+        let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
+
+        let mut a = sample_profile("a", "gh-work", "github.com");
+        a.username = "git".into();
+        a.auth = SshAuthMethod::PrivateKey {
+            key_path: PathBuf::from("/home/alice/.ssh/id_work"),
+        };
+        let mut b = sample_profile("b", "gh-personal", "github.com");
+        b.username = "git".into();
+        b.auth = SshAuthMethod::PrivateKey {
+            key_path: PathBuf::from("/home/alice/.ssh/id_personal"),
+        };
+
+        assert_eq!(
+            store.import_ssh_config_report(vec![a, b]),
+            SshImportReport {
+                parsed: 2,
+                imported: 2,
+                skipped: 0,
+            }
+        );
+        let names: Vec<&str> = store.profiles().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["gh-work", "gh-personal"]);
+    }
+
+    #[test]
+    fn import_dedupes_intra_batch_exact_duplicates_without_disambiguating() {
+        let dir = TempDir::new("import_intrabatch_dup");
+        let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
+
+        let p1 = sample_profile("a", "unique", "unique.example.com");
+        let p2 = sample_profile("b", "UNIQUE", "UNIQUE.EXAMPLE.COM");
+
+        assert_eq!(
+            store.import_ssh_config_report(vec![p1, p2]),
+            SshImportReport {
+                parsed: 2,
+                imported: 1,
+                skipped: 1,
+            }
+        );
+        assert_eq!(store.profiles().len(), 1);
+        assert_eq!(store.profiles()[0].name, "unique");
+    }
+
+    #[test]
+    fn import_with_existing_raw_alias_skips_matching_and_disambiguates_new() {
+        let dir = TempDir::new("import_existing_raw");
+        let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
+
+        let mut raw = sample_profile("raw", "192.168.31.254", "192.168.31.254");
+        raw.username = "git".into();
+        raw.port = 2222;
+        store.upsert(raw.clone());
+
+        let mut second = sample_profile("second", "192.168.31.254", "192.168.31.254");
+        second.username = "nqcpn".into();
+        second.port = 49999;
+
+        let batch = vec![raw, second];
+        assert_eq!(
+            store.import_ssh_config_report(batch.clone()),
+            SshImportReport {
+                parsed: 2,
+                imported: 1,
+                skipped: 1,
+            }
+        );
+        let names: Vec<&str> = store.profiles().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["192.168.31.254", "192.168.31.254 (nqcpn:49999)"]
+        );
+
+        assert_eq!(
+            store.import_ssh_config_report(batch),
+            SshImportReport {
+                parsed: 2,
+                imported: 0,
+                skipped: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn import_adding_third_entry_to_disambiguated_alias_skips_first_two() {
+        let dir = TempDir::new("import_third_entry");
+        let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
+
+        let mut git = sample_profile("p1", "192.168.31.254", "192.168.31.254");
+        git.username = "git".into();
+        git.port = 2222;
+        let mut nqcpn = sample_profile("p2", "192.168.31.254", "192.168.31.254");
+        nqcpn.username = "nqcpn".into();
+        nqcpn.port = 49999;
+        let mut root = sample_profile("p3", "192.168.31.254", "192.168.31.254");
+        root.username = "root".into();
+        root.port = 22;
+
+        assert_eq!(
+            store.import_ssh_config_report(vec![git.clone(), nqcpn.clone()]),
+            SshImportReport {
+                parsed: 2,
+                imported: 2,
+                skipped: 0,
+            }
+        );
+        assert_eq!(
+            store.import_ssh_config_report(vec![git, nqcpn, root]),
+            SshImportReport {
+                parsed: 3,
+                imported: 1,
+                skipped: 2,
+            }
+        );
+        let names: Vec<&str> = store.profiles().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "192.168.31.254 (git:2222)",
+                "192.168.31.254 (nqcpn:49999)",
+                "192.168.31.254 (root:22)",
+            ]
+        );
+    }
+
+    #[test]
+    fn import_end_to_end_from_parse_ssh_config_str_and_reimport() {
+        let dir = TempDir::new("import_e2e");
+        let mut store = ProfileStore::load(dir.path.join("profiles.toml"));
+        let config = "\
+Host raspihub
+  HostName 192.168.31.254
+  User nqcpn
+  Port 49999
+
+Host 192.168.31.254
+  HostName 192.168.31.254
+  User git
+  Port 2222
+
+Host 192.168.31.254
+  HostName 192.168.31.254
+  User nqcpn
+  Port 49999
+
+Host standalone
+  HostName standalone.example.com
+  User deploy
+  Port 22
+";
+        let first_parsed = parse_ssh_config_str(config, None);
+        assert_eq!(
+            store.import_ssh_config_report(first_parsed),
+            SshImportReport {
+                parsed: 4,
+                imported: 4,
+                skipped: 0,
+            }
+        );
+        let names: Vec<&str> = store.profiles().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "raspihub",
+                "192.168.31.254 (git:2222)",
+                "192.168.31.254 (nqcpn:49999)",
+                "standalone",
+            ]
+        );
+
+        let second_parsed = parse_ssh_config_str(config, None);
+        assert_eq!(
+            store.import_ssh_config_report(second_parsed),
+            SshImportReport {
+                parsed: 4,
+                imported: 0,
+                skipped: 4,
+            }
+        );
     }
 
     #[test]
