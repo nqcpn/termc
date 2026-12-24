@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use super::{SshAuthMethod, SshProfile};
+use super::{SshAuthMethod, SshProfile, slugify};
 
 /// Safety limit on nested `Include` recursion depth.
 const MAX_INCLUDE_DEPTH: usize = 64;
@@ -432,27 +432,6 @@ fn fallback_username() -> String {
     "root".to_string()
 }
 
-/// Produce a lowercase slug suitable as a profile id from `alias`.
-fn slugify(alias: &str) -> String {
-    let mut slug = String::new();
-    let mut last_dash = false;
-    for ch in alias.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash && !slug.is_empty() {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "profile".to_string()
-    } else {
-        trimmed
-    }
-}
-
 /// Parse OpenSSH config lines into `blocks`, resolving `Include` directives
 /// recursively when `include_ctx` is provided.
 fn parse_config_lines(
@@ -637,6 +616,8 @@ fn blocks_to_profiles(blocks: &[RawBlock], home_dir: Option<&Path>) -> Vec<SshPr
 /// top-level directives, `Host *` (including `!negation`), and matching
 /// wildcard `Host` blocks are inherited using first-match-wins semantics
 /// without overriding explicit values on concrete hosts.
+// Public string-based parser API retained for tests and in-memory SSH config parsing.
+#[allow(dead_code)]
 pub fn parse_ssh_config_str(content: &str, home_dir: Option<&Path>) -> Vec<SshProfile> {
     let mut blocks = vec![RawBlock::top_level()];
     parse_config_lines(content, &mut blocks, Section::TopLevel(0), None, 0);
