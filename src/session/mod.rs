@@ -4,16 +4,11 @@
 //! [`SessionBackend`] and push output/status/exit events that the UI drains via
 //! [`SessionBackend::try_recv`].
 
-// Public building blocks consumed across the app layer.
-#![allow(dead_code)]
-
 pub mod local_pty;
 pub mod shell;
 pub mod ssh;
 
-#[allow(unused_imports)]
 pub use local_pty::LocalPtySession;
-#[allow(unused_imports)]
 pub use shell::{ShellProfile, default_local_shell, detect_local_shells};
 
 use std::sync::Arc;

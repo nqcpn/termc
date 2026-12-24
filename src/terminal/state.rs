@@ -141,34 +141,28 @@ impl TerminalState {
         self.alive
     }
 
-    #[allow(dead_code)]
     pub fn is_connected(&self) -> bool {
         self.connected
     }
 
-    #[allow(dead_code)]
     pub fn set_connecting(&mut self, msg: impl Into<String>) {
         self.connected = false;
         self.status_message = Some(msg.into());
         self.bump_revision();
     }
 
-    #[allow(dead_code)]
     pub fn status_message(&self) -> Option<&str> {
         self.status_message.as_deref()
     }
 
-    #[allow(dead_code)]
     pub fn pending_host_key(&self) -> Option<&HostKeyPrompt> {
         self.pending_host_key.as_ref()
     }
 
-    #[allow(dead_code)]
     pub fn take_pending_host_key(&mut self) -> Option<HostKeyPrompt> {
         self.pending_host_key.take()
     }
 
-    #[allow(dead_code)]
     pub fn ssh_client_handle(
         &self,
     ) -> Option<Arc<russh::client::Handle<crate::session::ssh::SshClientHandler>>> {
@@ -468,7 +462,7 @@ impl TerminalState {
     }
 }
 
-/// Convert a viewport cell `(col, row)` back to an `alacritty_terminal` grid `Point`.
+/// Return the cursor's viewport `(col, row)` position when visible in the current viewport.
 pub fn cursor_viewport_point(term: &Term<TermEventProxy>) -> Option<(usize, usize)> {
     let content = term.renderable_content();
     let display_offset = content.display_offset;

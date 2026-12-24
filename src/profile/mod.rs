@@ -4,20 +4,28 @@
 //! Secrets (passwords, private-key passphrases) are **never** stored in
 //! [`SshProfile`] or the `profiles.toml` file. They live in a
 //! [`CredentialStore`] keyed by the profile `id`.
-#![allow(dead_code)]
 
+// Narrow allowance for sibling module: `MemoryCredentialStore` and
+// `KeyringCredentialStore::service` are public test/diagnostic APIs.
+#[allow(dead_code)]
 pub mod credentials;
 pub mod known_hosts;
 pub mod ssh_config;
 
+pub use credentials::{CredentialStore, KeyringCredentialStore};
+// Re-exported as part of the public `profile` facade (used by tests).
 #[allow(unused_imports)]
-pub use credentials::{CredentialStore, KeyringCredentialStore, MemoryCredentialStore};
+pub use credentials::MemoryCredentialStore;
+
+pub use known_hosts::{HostKeyCheck, check_known_host, default_known_hosts_path, trust_known_host};
+// Re-exported as part of the public `profile` facade (used by tests).
 #[allow(unused_imports)]
-pub use known_hosts::{
-    HostKeyCheck, check_known_host, default_known_hosts_path, format_host_pattern, trust_known_host,
-};
+pub use known_hosts::format_host_pattern;
+
+pub use ssh_config::load_default_ssh_config;
+// Re-exported as part of the public `profile` facade (used by tests and in-memory config parsing).
 #[allow(unused_imports)]
-pub use ssh_config::{default_ssh_config_path, load_default_ssh_config, parse_ssh_config_str};
+pub use ssh_config::{default_ssh_config_path, parse_ssh_config_str};
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -381,6 +389,8 @@ impl ProfileStore {
     }
 
     /// The file this store is (or would be) persisted to.
+    // Reserved public store accessor for diagnostics/settings UI and tests.
+    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -391,6 +401,8 @@ impl ProfileStore {
     }
 
     /// Find a profile by its id.
+    // Reserved public lookup API for profile editing/connection flows and tests.
+    #[allow(dead_code)]
     pub fn get(&self, id: &str) -> Option<&SshProfile> {
         self.profiles.iter().find(|profile| profile.id == id)
     }
@@ -411,27 +423,10 @@ impl ProfileStore {
 
     /// Filter profiles by an optional exact group match and a case-insensitive
     /// substring `query` matched against `name`, `host`, `username`, and `group`.
+    // Convenience wrapper over `filter_profiles` retained for store callers and tests.
+    #[allow(dead_code)]
     pub fn filter(&self, query: &str, group: Option<&str>) -> Vec<&SshProfile> {
-        let needle = query.trim().to_lowercase();
-        self.profiles
-            .iter()
-            .filter(|profile| match group {
-                Some(wanted) => profile.group.as_deref() == Some(wanted),
-                None => true,
-            })
-            .filter(|profile| {
-                if needle.is_empty() {
-                    return true;
-                }
-                profile.name.to_lowercase().contains(&needle)
-                    || profile.host.to_lowercase().contains(&needle)
-                    || profile.username.to_lowercase().contains(&needle)
-                    || profile
-                        .group
-                        .as_deref()
-                        .is_some_and(|g| g.to_lowercase().contains(&needle))
-            })
-            .collect()
+        filter_profiles(&self.profiles, query, group)
     }
 
     /// Insert a new profile or replace an existing one with the same id.
@@ -465,6 +460,8 @@ impl ProfileStore {
     /// Returns the number of newly added profiles. See
     /// [`Self::import_ssh_config_report`] for full deduplication and
     /// disambiguation details.
+    // Public convenience wrapper over `import_ssh_config_report` retained for API completeness and tests.
+    #[allow(dead_code)]
     pub fn import_ssh_config(&mut self, imported: Vec<SshProfile>) -> usize {
         self.import_ssh_config_report(imported).imported
     }
@@ -525,6 +522,35 @@ impl ProfileStore {
     }
 }
 
+/// Filter `profiles` by an optional exact `group` match and a case-insensitive
+/// substring `query` matched against `name`, `host`, `username`, and `group`.
+pub(crate) fn filter_profiles<'a>(
+    profiles: &'a [SshProfile],
+    query: &str,
+    group: Option<&str>,
+) -> Vec<&'a SshProfile> {
+    let needle = query.trim().to_lowercase();
+    profiles
+        .iter()
+        .filter(|profile| match group {
+            Some(wanted) => profile.group.as_deref() == Some(wanted),
+            None => true,
+        })
+        .filter(|profile| {
+            if needle.is_empty() {
+                return true;
+            }
+            profile.name.to_lowercase().contains(&needle)
+                || profile.host.to_lowercase().contains(&needle)
+                || profile.username.to_lowercase().contains(&needle)
+                || profile
+                    .group
+                    .as_deref()
+                    .is_some_and(|g| g.to_lowercase().contains(&needle))
+        })
+        .collect()
+}
+
 /// Produce a slug id from `name` (or `preferred` when non-empty) that is not in
 /// `taken`, appending `-2`, `-3`, ... on collision.
 fn unique_id_avoiding(preferred: &str, name: &str, taken: &HashSet<String>) -> String {
@@ -547,8 +573,9 @@ fn unique_id_avoiding(preferred: &str, name: &str, taken: &HashSet<String>) -> S
     }
 }
 
-/// Lowercase ASCII slug; non-alphanumeric runs collapse to a single `-`.
-fn slugify(input: &str) -> String {
+/// Lowercase ASCII slug suitable as a profile id; non-alphanumeric runs collapse
+/// to a single `-`, falling back to `"profile"` when empty.
+pub(crate) fn slugify(input: &str) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
     for ch in input.chars() {

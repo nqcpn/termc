@@ -14,8 +14,6 @@
 //!   in `panes`.
 //! - Each tab's `active_pane` is one of the leaves of its own `root` tree.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 use crate::profile::SshProfile;
@@ -30,6 +28,8 @@ pub enum SessionTarget {
 }
 
 impl SessionTarget {
+    // Public target label helper retained for future tab/pane UI and tests.
+    #[allow(dead_code)]
     pub fn display_name(&self) -> String {
         match self {
             Self::Local(shell) => shell.name.clone(),
@@ -63,6 +63,8 @@ pub struct TabId(pub u64);
 pub struct PaneId(pub u64);
 
 /// Axis along which a split divides its parent rectangle.
+// Reserved for upcoming multi-pane split-tree layouts.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitAxis {
     /// Panes are laid out left and right.
@@ -78,6 +80,8 @@ pub enum PaneNode {
     Leaf(PaneId),
     /// A region split into two sub-regions, `first` taking `ratio` of the
     /// available extent and `second` taking the remainder.
+    // Reserved for upcoming multi-pane split-tree layouts.
+    #[allow(dead_code)]
     Split {
         axis: SplitAxis,
         ratio: f32,
@@ -295,6 +299,8 @@ impl TabManager {
     }
 
     /// Close the currently active tab. Returns `false` when there is no tab.
+    // Public convenience API retained for future shortcut/tab-management flows and tests.
+    #[allow(dead_code)]
     pub fn close_active_tab(&mut self) -> bool {
         if self.tabs.is_empty() {
             return false;

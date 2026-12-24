@@ -9,10 +9,6 @@
 //! Host-key trust is delegated to a [`HostKeyStore`] so this module stays
 //! decoupled from any particular `known_hosts` persistence layer.
 
-// Not every public item is wired into the app layer yet (e.g. `client_handle`
-// is reserved for a future SFTP integration).
-#![allow(dead_code)]
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -298,7 +294,7 @@ impl SshSession {
     /// The authenticated russh client handle once the connection and shell
     /// channel are up; `None` while connecting, after exiting, or on error.
     ///
-    /// Reserved for reusing the connection (e.g. an SFTP subsystem).
+    /// Used to reuse the authenticated connection (e.g. for SFTP channels).
     pub fn client_handle(&self) -> Option<Arc<Handle<SshClientHandler>>> {
         self.client_handle.lock().clone()
     }

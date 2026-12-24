@@ -1,8 +1,5 @@
 //! Local PTY-backed session backed by `portable-pty` (ConPTY on Windows).
 
-// This module is the public building block consumed by the app layer.
-#![allow(dead_code)]
-
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -1,0 +1,359 @@
+//! Tabby-style SFTP sidebar panel: breadcrumb/path navigation, sortable directory
+//! listing, native Windows upload/download dialogs, concurrent transfer progress
+//! queue with cancel, mkdir/rename/delete modals, and one-click terminal `cd`.
+
+mod browser;
+mod dialogs;
+mod transfers;
+
+use cpui::{FileDialog, IconName, Rect, Ui};
+
+use crate::sftp::{SftpClient, SftpEntry, SftpEvent, SftpSortKey, TransferItem};
+use crate::ui::ChromeColors;
+
+pub const SFTP_SIDEBAR_WIDTH: f32 = 360.0;
+const UPLOAD_FILE_DIALOG_KEY: &str = "sftp-upload-file";
+const DOWNLOAD_FILE_DIALOG_KEY: &str = "sftp-download-file";
+
+/// Per-SSH-pane SFTP browser and transfer queue state.
+pub struct PaneSftpState {
+    pub client: Option<SftpClient>,
+    pub current_dir: String,
+    pub path_input: String,
+    pub entries: Vec<SftpEntry>,
+    pub loading: bool,
+    pub show_hidden: bool,
+    pub sort_key: SftpSortKey,
+    pub sort_asc: bool,
+    pub transfers: Vec<TransferItem>,
+    pub notice: Option<String>,
+    pub error: Option<String>,
+    pub pending_download: Option<(String, Option<u64>)>,
+    pub mkdir_name: Option<String>,
+    pub rename_target: Option<(String, String)>,
+    pub delete_target: Option<SftpEntry>,
+}
+
+impl Default for PaneSftpState {
+    fn default() -> Self {
+        Self {
+            client: None,
+            current_dir: "/".to_string(),
+            path_input: "/".to_string(),
+            entries: Vec::new(),
+            loading: false,
+            show_hidden: false,
+            sort_key: SftpSortKey::Name,
+            sort_asc: true,
+            transfers: Vec::new(),
+            notice: None,
+            error: None,
+            pending_download: None,
+            mkdir_name: None,
+            rename_target: None,
+            delete_target: None,
+        }
+    }
+}
+
+impl PaneSftpState {
+    /// Drain all pending [`SftpEvent`]s from the background SFTP client.
+    pub fn poll_events(&mut self) -> bool {
+        let Some(client) = &self.client else {
+            return false;
+        };
+        let mut changed = false;
+        while let Some(event) = client.try_recv() {
+            changed = true;
+            match event {
+                SftpEvent::Connected { initial_dir } => {
+                    self.current_dir = initial_dir.clone();
+                    self.path_input = initial_dir;
+                    self.loading = true;
+                    self.error = None;
+                }
+                SftpEvent::DirLoaded { path, entries } => {
+                    self.current_dir = path.clone();
+                    self.path_input = path;
+                    self.entries = entries;
+                    self.loading = false;
+                    self.error = None;
+                }
+                SftpEvent::MutationDone { message, .. } => {
+                    self.notice = Some(message);
+                    self.error = None;
+                }
+                SftpEvent::TransferUpdated(item) => {
+                    if let Some(existing) = self.transfers.iter_mut().find(|t| t.id == item.id) {
+                        *existing = item;
+                    } else {
+                        self.transfers.push(item);
+                    }
+                }
+                SftpEvent::Error(err) => {
+                    self.loading = false;
+                    self.error = Some(err);
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn has_open_modal(&self) -> bool {
+        self.mkdir_name.is_some() || self.rename_target.is_some() || self.delete_target.is_some()
+    }
+
+    pub fn close(&mut self) {
+        if let Some(client) = self.client.take() {
+            client.close();
+        }
+    }
+
+    pub(super) fn navigate_to(&mut self, path: String) {
+        let target = if path.trim().is_empty() {
+            "/".to_string()
+        } else {
+            path.trim().to_string()
+        };
+        self.path_input = target.clone();
+        self.loading = true;
+        self.error = None;
+        self.notice = None;
+        if let Some(client) = &self.client {
+            client.list_dir(target);
+        }
+    }
+}
+
+/// High-level actions returned by the SFTP sidebar to `TermcApp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SftpSidebarAction {
+    Close,
+    TerminalCd(String),
+    ReconnectSftp,
+}
+
+/// Render the right-docked SFTP sidebar panel and its companion dialogs.
+pub fn render_sftp_sidebar(
+    ui: &mut Ui<'_>,
+    state: &mut PaneSftpState,
+    ssh_connected: bool,
+) -> Option<SftpSidebarAction> {
+    let mut action = None;
+
+    // 1. Handle native Windows upload/download file dialog outcomes.
+    handle_file_dialog_results(ui, state);
+
+    // 2. Main docked sidebar container (1px left border + panel body).
+    ui.row().w(SFTP_SIDEBAR_WIDTH).h_fill().children(|ui| {
+        ui.row()
+            .w(1)
+            .h_fill()
+            .bg(ChromeColors::BORDER)
+            .children(|_| {});
+
+        ui.column()
+            .fill()
+            .bg(ChromeColors::TAB_INACTIVE_BG)
+            .children(|ui| {
+                browser::render_header(ui, state, ssh_connected, &mut action);
+
+                if !ssh_connected {
+                    ui.column()
+                        .fill()
+                        .p(20)
+                        .gap(8)
+                        .items_center()
+                        .justify_center()
+                        .children(|ui| {
+                            ui.text("Waiting for SSH connection…").text_size(12).muted();
+                        });
+                    return;
+                }
+
+                if state.client.is_none() {
+                    ui.column()
+                        .fill()
+                        .p(20)
+                        .gap(10)
+                        .items_center()
+                        .justify_center()
+                        .children(|ui| {
+                            ui.text("SFTP channel is not connected.")
+                                .text_size(12)
+                                .muted();
+                            if ui.button("Connect SFTP").small().primary().clicked() {
+                                action = Some(SftpSidebarAction::ReconnectSftp);
+                            }
+                        });
+                    return;
+                }
+
+                browser::render_path_bar(ui, state);
+                browser::render_breadcrumbs(ui, state);
+                browser::render_banners(ui, state, &mut action);
+                browser::render_sort_bar(ui, state);
+                browser::render_file_list(ui, state);
+                transfers::render_transfers(ui, state);
+            });
+    });
+
+    // 3. Companion modals (New Folder / Rename / Delete confirmation).
+    dialogs::render_dialogs(ui, state);
+
+    action
+}
+
+fn handle_file_dialog_results(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
+    if let Some([local_path]) = ui.file_dialog_result(UPLOAD_FILE_DIALOG_KEY) {
+        let local_path = local_path.clone();
+        let remote_dir = state.current_dir.clone();
+        if let Some(client) = &state.client {
+            client.upload(local_path, remote_dir);
+        }
+    }
+    if let Some([save_path]) = ui.file_dialog_result(DOWNLOAD_FILE_DIALOG_KEY) {
+        let save_path = save_path.clone();
+        if let Some((remote_path, total_bytes)) = state.pending_download.take()
+            && let Some(client) = &state.client
+        {
+            client.download(remote_path, save_path, total_bytes);
+        }
+    }
+}
+
+pub(super) fn open_upload_dialog(ui: &mut Ui<'_>) {
+    ui.show_file_dialog(
+        UPLOAD_FILE_DIALOG_KEY,
+        FileDialog::open_file().title("Upload File via SFTP"),
+    );
+}
+
+pub(super) fn open_download_dialog(ui: &mut Ui<'_>, state: &mut PaneSftpState, entry: SftpEntry) {
+    let name = entry.name.clone();
+    state.pending_download = Some((entry.full_path, Some(entry.size)));
+    ui.show_file_dialog(
+        DOWNLOAD_FILE_DIALOG_KEY,
+        FileDialog::save_file()
+            .title("Download File via SFTP")
+            .file_name(name),
+    );
+}
+
+pub(super) fn horizontal_divider(ui: &mut Ui<'_>) {
+    ui.row()
+        .w_fill()
+        .h(1)
+        .bg(ChromeColors::BORDER)
+        .children(|_| {});
+}
+
+pub(super) fn sidebar_icon_button(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    label: &str,
+    disabled: bool,
+) -> bool {
+    let resp = ui.canvas(24, 24).aria_label(label).paint(|p| {
+        let hovered = !disabled && p.response().hovered();
+        if hovered {
+            p.rounded(
+                Rect::new(0.0, 0.0, 24.0, 24.0),
+                4.0,
+                ChromeColors::WINDOW_BTN_HOVER,
+            );
+        }
+        let color = if disabled {
+            ChromeColors::TEXT_MUTED.alpha(0.35)
+        } else if hovered {
+            ChromeColors::TEXT_PRIMARY
+        } else {
+            ChromeColors::TEXT_MUTED
+        };
+        p.icon(icon, Rect::new(5.0, 5.0, 14.0, 14.0), color);
+    });
+    ui.tooltip(&resp, label);
+    !disabled && resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sftp::{SftpEntryKind, TransferDirection, TransferStatus};
+    use cpui::{App, Context, Offscreen, Theme};
+    use std::path::PathBuf;
+
+    #[test]
+    fn offscreen_sftp_sidebar_renders_entries_and_transfers() {
+        struct SftpHarness {
+            state: PaneSftpState,
+        }
+
+        impl App for SftpHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().w(SFTP_SIDEBAR_WIDTH).h_fill().children(|ui| {
+                    browser::render_file_list(ui, &mut self.state);
+                    transfers::render_transfers(ui, &mut self.state);
+                });
+            }
+        }
+
+        let mut harness = SftpHarness {
+            state: PaneSftpState {
+                current_dir: "/home/dev/project".to_string(),
+                path_input: "/home/dev/project".to_string(),
+                entries: vec![
+                    SftpEntry {
+                        name: "src".to_string(),
+                        full_path: "/home/dev/project/src".to_string(),
+                        kind: SftpEntryKind::Dir,
+                        size: 4096,
+                        mtime: Some(1_700_000_000),
+                        permissions: Some(0o040755),
+                    },
+                    SftpEntry {
+                        name: "Cargo.toml".to_string(),
+                        full_path: "/home/dev/project/Cargo.toml".to_string(),
+                        kind: SftpEntryKind::File,
+                        size: 1234,
+                        mtime: Some(1_700_000_123),
+                        permissions: Some(0o100644),
+                    },
+                ],
+                transfers: vec![TransferItem {
+                    id: 1,
+                    direction: TransferDirection::Download,
+                    file_name: "Cargo.toml".to_string(),
+                    local_path: PathBuf::from("Cargo.toml"),
+                    remote_path: "/home/dev/project/Cargo.toml".to_string(),
+                    bytes_done: 600,
+                    total_bytes: Some(1234),
+                    status: TransferStatus::Running,
+                }],
+                ..PaneSftpState::default()
+            },
+        };
+
+        let mut target = Offscreen::new(360.0, 600.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        // Two frames so the canvas receives its laid-out width and draws the progress bar.
+        ctx.frame(&mut target, &mut harness);
+        ctx.frame(&mut target, &mut harness);
+        let snap = target.snapshot();
+        assert_eq!((snap.width, snap.height), (360, 600));
+
+        // Verify the accent progress bar (#61afef -> R~0x61, G~0xaf, B~0xef) is actually painted
+        // in the bottom transfer strip (non-zero height!).
+        let bottom_start = (500 * snap.width as usize).min(snap.pixels.len());
+        let has_accent_bar = snap.pixels[bottom_start..].iter().any(|&px| {
+            let r = ((px >> 16) & 0xff) as i32;
+            let g = ((px >> 8) & 0xff) as i32;
+            let b = (px & 0xff) as i32;
+            (r - 0x61).abs() <= 4 && (g - 0xaf).abs() <= 4 && (b - 0xef).abs() <= 4
+        });
+        assert!(
+            has_accent_bar,
+            "transfer progress bar must be visibly rendered in the bottom transfer queue"
+        );
+    }
+}

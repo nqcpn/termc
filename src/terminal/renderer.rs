@@ -1,9 +1,11 @@
 //! CPU cell-grid terminal renderer built on `cpui::Frame::cell_ascii_run` & `cell_char_in`.
 
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Grid, Row};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::selection::SelectionRange;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::RenderableCursor;
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor};
 use cpui::{CellSpan, Color, Font, Frame, Metrics, Rect};
 
@@ -67,6 +69,69 @@ impl CellMetrics {
             self.cell_h,
         )
     }
+
+    /// Vertical padding above and below the glyph line box inside a cell row.
+    #[inline]
+    fn vertical_pad(&self) -> f32 {
+        ((self.cell_h - (self.ascent + self.descent)) * 0.5).max(0.0)
+    }
+}
+
+/// Shared per-frame layout, palette, and cursor state passed to row and cursor render helpers.
+struct RenderContext<'a> {
+    cm: CellMetrics,
+    origin_x: f32,
+    origin_y: f32,
+    vertical_pad: f32,
+    clip: Rect,
+    cols: usize,
+    rows: usize,
+    display_offset: i32,
+    palette: &'a TerminalPalette,
+    colors: &'a Colors,
+    selection: Option<SelectionRange>,
+    cursor: RenderableCursor,
+    is_focused: bool,
+    cursor_visible: bool,
+    font_size: f32,
+    base_font: Font,
+}
+
+impl RenderContext<'_> {
+    #[inline]
+    fn cell_x(&self, col: usize) -> f32 {
+        self.origin_x + col as f32 * self.cm.cell_w
+    }
+
+    #[inline]
+    fn row_y(&self, row: usize) -> f32 {
+        self.origin_y + row as f32 * self.cm.cell_h
+    }
+
+    #[inline]
+    fn baseline_for_y(&self, y: f32) -> f32 {
+        y + self.vertical_pad + self.cm.ascent
+    }
+
+    #[inline]
+    fn is_block_cursor_cell(&self, point: Point, flags: Flags) -> bool {
+        self.cursor_visible
+            && is_cell_cursor_block(
+                self.is_focused,
+                self.cursor.shape,
+                self.cursor.point,
+                point,
+                flags,
+            )
+    }
+
+    #[inline]
+    fn is_block_cursor_origin(&self, point: Point) -> bool {
+        self.is_focused
+            && self.cursor_visible
+            && self.cursor.shape == CursorShape::Block
+            && self.cursor.point == point
+    }
 }
 
 /// Render the active terminal grid, selection, cursor, and IME preedit directly into `frame`.
@@ -85,284 +150,364 @@ pub fn render_terminal(
     let scale = frame.scale();
     let cm = CellMetrics::from_metrics(frame.metrics(base_font), scale);
 
-    let origin_x = rect.x + TERMINAL_PADDING_X;
-    let origin_y = rect.y + TERMINAL_PADDING_Y;
-    let vertical_pad = ((cm.cell_h - (cm.ascent + cm.descent)) * 0.5).max(0.0);
-
     let content = state.term.renderable_content();
-    let display_offset = content.display_offset as i32;
-    let cols = state.term.columns();
-    let rows = state.term.screen_lines();
-    let colors = content.colors;
-    let selection = content.selection;
-    let cursor = content.cursor;
-    let is_focused = state.term.is_focused;
-
-    let clip = rect;
+    let ctx = RenderContext {
+        cm,
+        origin_x: rect.x + TERMINAL_PADDING_X,
+        origin_y: rect.y + TERMINAL_PADDING_Y,
+        vertical_pad: cm.vertical_pad(),
+        clip: rect,
+        cols: state.term.columns(),
+        rows: state.term.screen_lines(),
+        display_offset: content.display_offset as i32,
+        palette,
+        colors: content.colors,
+        selection: content.selection,
+        cursor: content.cursor,
+        is_focused: state.term.is_focused,
+        cursor_visible,
+        font_size,
+        base_font,
+    };
 
     // 2. Render row by row directly from the grid so we can batch background spans
     //    and contiguous ASCII text runs cleanly.
     let grid = state.term.grid();
-    let mut ascii_buf = String::with_capacity(cols);
+    let mut ascii_buf = String::with_capacity(ctx.cols);
 
-    for row in 0..rows {
-        let line = Line(row as i32 - display_offset);
-        let y = origin_y + row as f32 * cm.cell_h;
-        let baseline = y + vertical_pad + cm.ascent;
+    for row in 0..ctx.rows {
+        let line = Line(row as i32 - ctx.display_offset);
+        let y = ctx.row_y(row);
         let grid_row = &grid[line];
 
-        // --- Pass A: Batched cell backgrounds + selection highlights ---
-        let mut bg_run_start = 0usize;
-        let mut bg_run_color: Option<Color> = None;
+        render_row_backgrounds(frame, &ctx, grid_row, line, y);
+        render_row_glyphs(frame, &ctx, grid_row, line, y, &mut ascii_buf);
+    }
 
-        for col in 0..cols {
-            let cell = &grid_row[Column(col)];
-            let point = Point::new(line, Column(col));
-            let is_selected =
-                selection.is_some_and(|sel| is_cell_selected(sel, point, cell.flags, cols));
-            let is_cursor_block = cursor_visible
-                && is_cell_cursor_block(is_focused, cursor.shape, cursor.point, point, cell.flags);
+    // 3. Non-block cursor (Beam / Underline / HollowBlock) and inline IME preedit overlay.
+    render_cursor_and_preedit(frame, &ctx, grid, state.preedit());
+}
 
-            let (_, resolved_bg) = resolve_cell_colors(cell, palette, colors);
-            let final_bg = if is_cursor_block {
-                Some(palette.cursor)
-            } else if is_selected {
-                Some(blend_over(palette.selection_bg, resolved_bg))
-            } else if resolved_bg != palette.background {
-                Some(resolved_bg)
-            } else {
-                None
-            };
+/// Pass A: Render batched cell backgrounds, selection highlights, and focused block cursor fill.
+fn render_row_backgrounds(
+    frame: &mut Frame<'_>,
+    ctx: &RenderContext<'_>,
+    grid_row: &Row<Cell>,
+    line: Line,
+    y: f32,
+) {
+    let mut bg_run_start = 0usize;
+    let mut bg_run_color: Option<Color> = None;
 
-            if final_bg != bg_run_color {
-                if let Some(bg) = bg_run_color {
-                    let bx = origin_x + bg_run_start as f32 * cm.cell_w;
-                    let bw = (col - bg_run_start) as f32 * cm.cell_w;
-                    frame.rect_clipped(Rect::new(bx, y, bw, cm.cell_h), 0.0, bg, clip);
-                }
-                bg_run_start = col;
-                bg_run_color = final_bg;
+    for col in 0..ctx.cols {
+        let cell = &grid_row[Column(col)];
+        let point = Point::new(line, Column(col));
+        let is_selected = ctx
+            .selection
+            .is_some_and(|sel| is_cell_selected(sel, point, cell.flags, ctx.cols));
+        let is_cursor_block = ctx.is_block_cursor_cell(point, cell.flags);
+
+        let (_, resolved_bg) = resolve_cell_colors(cell, ctx.palette, ctx.colors);
+        let final_bg = if is_cursor_block {
+            Some(ctx.palette.cursor)
+        } else if is_selected {
+            Some(blend_over(ctx.palette.selection_bg, resolved_bg))
+        } else if resolved_bg != ctx.palette.background {
+            Some(resolved_bg)
+        } else {
+            None
+        };
+
+        if final_bg != bg_run_color {
+            if let Some(bg) = bg_run_color {
+                let bx = ctx.cell_x(bg_run_start);
+                let bw = (col - bg_run_start) as f32 * ctx.cm.cell_w;
+                frame.rect_clipped(Rect::new(bx, y, bw, ctx.cm.cell_h), 0.0, bg, ctx.clip);
             }
-        }
-        if let Some(bg) = bg_run_color {
-            let bx = origin_x + bg_run_start as f32 * cm.cell_w;
-            let bw = (cols - bg_run_start) as f32 * cm.cell_w;
-            frame.rect_clipped(Rect::new(bx, y, bw, cm.cell_h), 0.0, bg, clip);
-        }
-
-        // --- Pass B: Glyphs (fast ASCII runs + cell_char_in for CJK/symbols/icons) ---
-        let mut col = 0usize;
-        while col < cols {
-            let cell = &grid_row[Column(col)];
-            let flags = cell.flags;
-
-            // Skip trailing spacer of a 2-cell wide glyph.
-            if flags.contains(Flags::WIDE_CHAR_SPACER)
-                || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
-            {
-                col += 1;
-                continue;
-            }
-
-            if flags.contains(Flags::HIDDEN) || (cell.c == ' ' && !has_line_decor(flags)) {
-                col += 1;
-                continue;
-            }
-
-            let point = Point::new(line, Column(col));
-            let is_cursor_block = is_focused
-                && cursor_visible
-                && cursor.shape == CursorShape::Block
-                && cursor.point == point;
-
-            let (mut fg, _) = resolve_cell_colors(cell, palette, colors);
-            if is_cursor_block {
-                fg = palette.cursor_text;
-            }
-
-            let font = styled_mono_font(font_size, flags);
-
-            // Fast path: batch consecutive single-cell printable ASCII characters
-            // sharing identical style & foreground color.
-            if cell.c.is_ascii()
-                && !cell.c.is_ascii_control()
-                && !flags.contains(Flags::WIDE_CHAR)
-                && !has_line_decor(flags)
-                && !is_cursor_block
-            {
-                ascii_buf.clear();
-                let run_start = col;
-                let run_fg = fg;
-                let run_style = flags & (Flags::BOLD | Flags::ITALIC | Flags::DIM | Flags::INVERSE);
-
-                while col < cols {
-                    let c_cell = &grid_row[Column(col)];
-                    let c_flags = c_cell.flags;
-                    let c_point = Point::new(line, Column(col));
-                    let c_is_cursor = is_focused
-                        && cursor_visible
-                        && cursor.shape == CursorShape::Block
-                        && cursor.point == c_point;
-
-                    if c_is_cursor
-                        || !c_cell.c.is_ascii()
-                        || c_cell.c.is_ascii_control()
-                        || c_flags.contains(Flags::WIDE_CHAR)
-                        || c_flags.contains(Flags::WIDE_CHAR_SPACER)
-                        || c_flags.contains(Flags::HIDDEN)
-                        || has_line_decor(c_flags)
-                    {
-                        break;
-                    }
-
-                    let c_style =
-                        c_flags & (Flags::BOLD | Flags::ITALIC | Flags::DIM | Flags::INVERSE);
-                    let (c_fg, _) = resolve_cell_colors(c_cell, palette, colors);
-                    if c_style != run_style || c_fg != run_fg {
-                        break;
-                    }
-
-                    ascii_buf.push(c_cell.c);
-                    col += 1;
-                }
-
-                if !ascii_buf.is_empty() {
-                    let x = origin_x + run_start as f32 * cm.cell_w;
-                    frame.cell_ascii_run(font, (x, baseline), cm.cell_w, &ascii_buf, run_fg, clip);
-                }
-                continue;
-            }
-
-            // General single-cell or 2-cell wide character (CJK, Nerd Font icons, box drawing, decorated).
-            let span_cells = if flags.contains(Flags::WIDE_CHAR) {
-                2
-            } else {
-                1
-            };
-            let spare = if span_cells == 1
-                && !cell.c.is_ascii()
-                && col + 1 < cols
-                && grid_row[Column(col + 1)].c == ' '
-            {
-                1
-            } else {
-                0
-            };
-
-            let x = origin_x + col as f32 * cm.cell_w;
-            if cell.c != ' ' {
-                frame.cell_char_in(
-                    font,
-                    (x, baseline),
-                    cm.cell_w,
-                    CellSpan::new(span_cells).with_spare(spare),
-                    cell.c,
-                    fg,
-                    clip,
-                );
-            }
-
-            // Underline & strikeout decorations.
-            let decor_w = span_cells as f32 * cm.cell_w;
-            if flags.intersects(Flags::ALL_UNDERLINES) {
-                let uy = (baseline + 2.0).min(y + cm.cell_h - 1.0);
-                frame.rect_clipped(Rect::new(x, uy, decor_w, 1.0), 0.0, fg, clip);
-            }
-            if flags.contains(Flags::STRIKEOUT) {
-                let sy = y + cm.cell_h * 0.5;
-                frame.rect_clipped(Rect::new(x, sy, decor_w, 1.0), 0.0, fg, clip);
-            }
-
-            col += span_cells;
+            bg_run_start = col;
+            bg_run_color = final_bg;
         }
     }
 
-    // 3. Non-block cursor (Beam / Underline / HollowBlock when unfocused).
-    let cursor_row_i32 = cursor.point.line.0 + display_offset;
-    if cursor_row_i32 >= 0
-        && (cursor_row_i32 as usize) < rows
-        && cursor.shape != CursorShape::Hidden
-    {
-        let cx = origin_x + cursor.point.column.0 as f32 * cm.cell_w;
-        let cy = origin_y + cursor_row_i32 as usize as f32 * cm.cell_h;
-        let cursor_cell = &grid[cursor.point.line][cursor.point.column];
-        let cw = if cursor_cell.flags.contains(Flags::WIDE_CHAR) {
-            cm.cell_w * 2.0
+    if let Some(bg) = bg_run_color {
+        let bx = ctx.cell_x(bg_run_start);
+        let bw = (ctx.cols - bg_run_start) as f32 * ctx.cm.cell_w;
+        frame.rect_clipped(Rect::new(bx, y, bw, ctx.cm.cell_h), 0.0, bg, ctx.clip);
+    }
+}
+
+/// Pass B: Render glyphs for one row using batched ASCII runs and per-cell rendering for wide/decorated cells.
+fn render_row_glyphs(
+    frame: &mut Frame<'_>,
+    ctx: &RenderContext<'_>,
+    grid_row: &Row<Cell>,
+    line: Line,
+    y: f32,
+    ascii_buf: &mut String,
+) {
+    let baseline = ctx.baseline_for_y(y);
+    let mut col = 0usize;
+
+    while col < ctx.cols {
+        let cell = &grid_row[Column(col)];
+        let flags = cell.flags;
+
+        // Skip trailing spacer of a 2-cell wide glyph.
+        if flags.contains(Flags::WIDE_CHAR_SPACER)
+            || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            col += 1;
+            continue;
+        }
+
+        if flags.contains(Flags::HIDDEN) || (cell.c == ' ' && !has_line_decor(flags)) {
+            col += 1;
+            continue;
+        }
+
+        let point = Point::new(line, Column(col));
+        let is_cursor_block = ctx.is_block_cursor_origin(point);
+
+        let (mut fg, _) = resolve_cell_colors(cell, ctx.palette, ctx.colors);
+        if is_cursor_block {
+            fg = ctx.palette.cursor_text;
+        }
+
+        let font = styled_mono_font(ctx.font_size, flags);
+
+        // Fast path: batch consecutive single-cell printable ASCII characters
+        // sharing identical style & foreground color.
+        if cell.c.is_ascii()
+            && !cell.c.is_ascii_control()
+            && !flags.contains(Flags::WIDE_CHAR)
+            && !has_line_decor(flags)
+            && !is_cursor_block
+        {
+            let run_start = col;
+            col = collect_ascii_run(ctx, grid_row, line, col, flags, fg, ascii_buf);
+            if !ascii_buf.is_empty() {
+                let x = ctx.cell_x(run_start);
+                frame.cell_ascii_run(font, (x, baseline), ctx.cm.cell_w, ascii_buf, fg, ctx.clip);
+            }
+            continue;
+        }
+
+        // General single-cell or 2-cell wide character (CJK, Nerd Font icons, box drawing, decorated).
+        let span_cells = if flags.contains(Flags::WIDE_CHAR) {
+            2
         } else {
-            cm.cell_w
+            1
+        };
+        let spare = if span_cells == 1
+            && !cell.c.is_ascii()
+            && col + 1 < ctx.cols
+            && grid_row[Column(col + 1)].c == ' '
+        {
+            1
+        } else {
+            0
         };
 
-        if !is_focused {
-            // Steady hollow rectangle cursor when window/terminal is unfocused.
-            draw_hollow_rect(
-                frame,
-                Rect::new(cx, cy, cw, cm.cell_h),
-                1.0,
-                palette.cursor,
-                clip,
+        let x = ctx.cell_x(col);
+        if cell.c != ' ' {
+            frame.cell_char_in(
+                font,
+                (x, baseline),
+                ctx.cm.cell_w,
+                CellSpan::new(span_cells).with_spare(spare),
+                cell.c,
+                fg,
+                ctx.clip,
             );
-        } else if cursor_visible {
-            match cursor.shape {
-                CursorShape::Block => {
-                    // Already drawn in background/glyph pass.
-                }
-                CursorShape::Beam => {
-                    frame.rect_clipped(
-                        Rect::new(cx, cy, 2.0, cm.cell_h),
-                        0.0,
-                        palette.cursor,
-                        clip,
-                    );
-                }
-                CursorShape::Underline => {
-                    frame.rect_clipped(
-                        Rect::new(cx, cy + cm.cell_h - 2.0, cw, 2.0),
-                        0.0,
-                        palette.cursor,
-                        clip,
-                    );
-                }
-                CursorShape::HollowBlock => {
-                    draw_hollow_rect(
-                        frame,
-                        Rect::new(cx, cy, cw, cm.cell_h),
-                        1.0,
-                        palette.cursor,
-                        clip,
-                    );
-                }
-                CursorShape::Hidden => {}
-            }
         }
 
-        // 4. Inline IME preedit composition overlay right at the cursor.
-        let preedit = state.preedit();
-        if is_focused && !preedit.is_empty() {
-            let preedit_w = estimate_preedit_width(preedit, cm.cell_w);
-            let box_rect = Rect::new(cx, cy, preedit_w.max(cm.cell_w), cm.cell_h);
-            frame.rect_clipped(box_rect, 0.0, Color::hex(0x283142), clip);
-            frame.rect_clipped(
-                Rect::new(box_rect.x, box_rect.y + box_rect.h - 2.0, box_rect.w, 2.0),
-                0.0,
-                palette.cursor,
-                clip,
-            );
-            let baseline = cy + vertical_pad + cm.ascent;
-            let mut px = cx;
-            for ch in preedit.chars() {
-                let cells = if ch.is_ascii() { 1 } else { 2 };
-                frame.cell_char(
-                    base_font,
-                    (px, baseline),
-                    cm.cell_w,
-                    cells,
-                    ch,
-                    palette.foreground,
-                    clip,
-                );
-                px += cells as f32 * cm.cell_w;
-            }
+        if has_line_decor(flags) {
+            let cell_rect = Rect::new(x, y, span_cells as f32 * ctx.cm.cell_w, ctx.cm.cell_h);
+            render_cell_decorations(frame, ctx, cell_rect, baseline, flags, fg);
         }
+        col += span_cells;
+    }
+}
+
+/// Collect a contiguous run of single-cell printable ASCII glyphs sharing `start_flags` style and `run_fg`.
+fn collect_ascii_run(
+    ctx: &RenderContext<'_>,
+    grid_row: &Row<Cell>,
+    line: Line,
+    mut col: usize,
+    start_flags: Flags,
+    run_fg: Color,
+    ascii_buf: &mut String,
+) -> usize {
+    const STYLE_MASK: Flags = Flags::BOLD
+        .union(Flags::ITALIC)
+        .union(Flags::DIM)
+        .union(Flags::INVERSE);
+
+    ascii_buf.clear();
+    let run_style = start_flags & STYLE_MASK;
+
+    while col < ctx.cols {
+        let cell = &grid_row[Column(col)];
+        let flags = cell.flags;
+        let point = Point::new(line, Column(col));
+
+        if ctx.is_block_cursor_origin(point)
+            || !cell.c.is_ascii()
+            || cell.c.is_ascii_control()
+            || flags.contains(Flags::WIDE_CHAR)
+            || flags.contains(Flags::WIDE_CHAR_SPACER)
+            || flags.contains(Flags::HIDDEN)
+            || has_line_decor(flags)
+        {
+            break;
+        }
+
+        let style = flags & STYLE_MASK;
+        let (fg, _) = resolve_cell_colors(cell, ctx.palette, ctx.colors);
+        if style != run_style || fg != run_fg {
+            break;
+        }
+
+        ascii_buf.push(cell.c);
+        col += 1;
+    }
+
+    col
+}
+
+/// Render underline and strikeout line decorations for a single glyph span.
+fn render_cell_decorations(
+    frame: &mut Frame<'_>,
+    ctx: &RenderContext<'_>,
+    cell_rect: Rect,
+    baseline: f32,
+    flags: Flags,
+    fg: Color,
+) {
+    if flags.intersects(Flags::ALL_UNDERLINES) {
+        let uy = (baseline + 2.0).min(cell_rect.y + cell_rect.h - 1.0);
+        frame.rect_clipped(
+            Rect::new(cell_rect.x, uy, cell_rect.w, 1.0),
+            0.0,
+            fg,
+            ctx.clip,
+        );
+    }
+    if flags.contains(Flags::STRIKEOUT) {
+        let sy = cell_rect.y + cell_rect.h * 0.5;
+        frame.rect_clipped(
+            Rect::new(cell_rect.x, sy, cell_rect.w, 1.0),
+            0.0,
+            fg,
+            ctx.clip,
+        );
+    }
+}
+
+/// Pass C: Render non-block cursor shapes and any active inline IME preedit overlay.
+fn render_cursor_and_preedit(
+    frame: &mut Frame<'_>,
+    ctx: &RenderContext<'_>,
+    grid: &Grid<Cell>,
+    preedit: &str,
+) {
+    let cursor_row_i32 = ctx.cursor.point.line.0 + ctx.display_offset;
+    if cursor_row_i32 < 0
+        || (cursor_row_i32 as usize) >= ctx.rows
+        || ctx.cursor.shape == CursorShape::Hidden
+    {
+        return;
+    }
+
+    let cx = ctx.cell_x(ctx.cursor.point.column.0);
+    let cy = ctx.row_y(cursor_row_i32 as usize);
+    let cursor_cell = &grid[ctx.cursor.point.line][ctx.cursor.point.column];
+    let cw = if cursor_cell.flags.contains(Flags::WIDE_CHAR) {
+        ctx.cm.cell_w * 2.0
+    } else {
+        ctx.cm.cell_w
+    };
+
+    if !ctx.is_focused {
+        // Steady hollow rectangle cursor when window/terminal is unfocused.
+        draw_hollow_rect(
+            frame,
+            Rect::new(cx, cy, cw, ctx.cm.cell_h),
+            1.0,
+            ctx.palette.cursor,
+            ctx.clip,
+        );
+    } else if ctx.cursor_visible {
+        match ctx.cursor.shape {
+            CursorShape::Block => {
+                // Already drawn in background/glyph pass.
+            }
+            CursorShape::Beam => {
+                frame.rect_clipped(
+                    Rect::new(cx, cy, 2.0, ctx.cm.cell_h),
+                    0.0,
+                    ctx.palette.cursor,
+                    ctx.clip,
+                );
+            }
+            CursorShape::Underline => {
+                frame.rect_clipped(
+                    Rect::new(cx, cy + ctx.cm.cell_h - 2.0, cw, 2.0),
+                    0.0,
+                    ctx.palette.cursor,
+                    ctx.clip,
+                );
+            }
+            CursorShape::HollowBlock => {
+                draw_hollow_rect(
+                    frame,
+                    Rect::new(cx, cy, cw, ctx.cm.cell_h),
+                    1.0,
+                    ctx.palette.cursor,
+                    ctx.clip,
+                );
+            }
+            CursorShape::Hidden => {}
+        }
+    }
+
+    if ctx.is_focused && !preedit.is_empty() {
+        render_ime_preedit(frame, ctx, cx, cy, preedit);
+    }
+}
+
+/// Render the inline IME composition preedit overlay anchored at cursor position `(cx, cy)`.
+fn render_ime_preedit(
+    frame: &mut Frame<'_>,
+    ctx: &RenderContext<'_>,
+    cx: f32,
+    cy: f32,
+    preedit: &str,
+) {
+    let preedit_w = estimate_preedit_width(preedit, ctx.cm.cell_w);
+    let box_rect = Rect::new(cx, cy, preedit_w.max(ctx.cm.cell_w), ctx.cm.cell_h);
+    frame.rect_clipped(box_rect, 0.0, Color::hex(0x283142), ctx.clip);
+    frame.rect_clipped(
+        Rect::new(box_rect.x, box_rect.y + box_rect.h - 2.0, box_rect.w, 2.0),
+        0.0,
+        ctx.palette.cursor,
+        ctx.clip,
+    );
+    let baseline = ctx.baseline_for_y(cy);
+    let mut px = cx;
+    for ch in preedit.chars() {
+        let cells = if ch.is_ascii() { 1 } else { 2 };
+        frame.cell_char(
+            ctx.base_font,
+            (px, baseline),
+            ctx.cm.cell_w,
+            cells,
+            ch,
+            ctx.palette.foreground,
+            ctx.clip,
+        );
+        px += cells as f32 * ctx.cm.cell_w;
     }
 }
 
@@ -385,9 +530,9 @@ fn styled_mono_font(size: f32, flags: Flags) -> Font {
 
 #[inline]
 fn resolve_cell_colors(
-    cell: &alacritty_terminal::term::cell::Cell,
+    cell: &Cell,
     palette: &TerminalPalette,
-    overrides: &alacritty_terminal::term::color::Colors,
+    overrides: &Colors,
 ) -> (Color, Color) {
     let mut fg_ansi = cell.fg;
     let bg_ansi = cell.bg;
@@ -515,6 +660,40 @@ fn is_cell_selected(selection: SelectionRange, point: Point, flags: Flags, cols:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cell_metrics_grid_dimensions_hit_test_and_rect_align() {
+        let cm = CellMetrics {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            ascent: 14.0,
+            descent: 3.0,
+        };
+
+        // Viewport of 820x500 minus 2*10 horizontal and 2*8 vertical padding -> 80x24 cells.
+        assert_eq!(cm.grid_dimensions(820.0, 496.0), (80, 24));
+        // Tiny viewports clamp safely to minimum 2x1 grid.
+        assert_eq!(cm.grid_dimensions(0.0, 0.0), (2, 1));
+
+        // Every cell's local rect maps back to the same (col, row) on left and right halves.
+        let r = cm.cell_rect_local(5, 3);
+        assert_eq!(
+            r,
+            Rect::new(
+                TERMINAL_PADDING_X + 50.0,
+                TERMINAL_PADDING_Y + 60.0,
+                10.0,
+                20.0
+            )
+        );
+        assert_eq!(cm.hit_test(r.x + 2.0, r.y + 5.0, 80, 24), (5, 3, false));
+        assert_eq!(cm.hit_test(r.x + 7.5, r.y + 5.0, 80, 24), (5, 3, true));
+
+        // Coordinates outside the grid clamp to grid bounds.
+        assert_eq!(cm.hit_test(-5.0, -5.0, 80, 24), (0, 0, false));
+        assert_eq!(cm.hit_test(10_000.0, 10_000.0, 80, 24).0, 79);
+        assert_eq!(cm.hit_test(10_000.0, 10_000.0, 80, 24).1, 23);
+    }
 
     #[test]
     fn block_cursor_covers_both_cells_of_wide_cjk_char() {

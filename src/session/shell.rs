@@ -3,9 +3,6 @@
 //! Detects the shells available on the current machine in priority order so
 //! the app can populate its shell picker and pick a sensible default.
 
-// This module is the public building block consumed by the app layer.
-#![allow(dead_code)]
-
 use std::path::PathBuf;
 
 /// A description of a shell that can be launched in a terminal session.
