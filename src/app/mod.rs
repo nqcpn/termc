@@ -1245,6 +1245,9 @@ impl App for TermcApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(windows)]
+        crate::windows_dpi_guard::ensure_installed();
+
         let waker = ui.waker();
         self.ensure_initial_tab(waker);
 
