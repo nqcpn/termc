@@ -14,9 +14,12 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use cpui::{CursorIcon, Font, Frame, Key, KeyCode, Rect, Response, Shortcut, Sizing, Ui};
 
-use crate::terminal::input::{encode_paste, encode_shortcut};
+use crate::terminal::input::{
+    MouseButton, MouseEvent, MouseEventKind, MouseModifiers, MouseWheel, encode_mouse_event,
+    encode_paste, encode_shortcut,
+};
 use crate::terminal::renderer::{CellMetrics, render_terminal};
-use crate::terminal::state::{GridSize, TerminalState, cursor_viewport_point};
+use crate::terminal::state::{GridSize, MouseReportingState, TerminalState, cursor_viewport_point};
 
 use super::TermcApp;
 use super::shortcuts::TERMINAL_CLAIMED_KEYS;
@@ -70,10 +73,259 @@ impl ClickTracker {
     }
 }
 
+/// Tracks in-flight button presses and the last reported 1-based terminal cell
+/// so VT drag/motion events are deduplicated by cell and releases are always
+/// cleaned up if the pointer leaves, focus cancels the drag, or mouse mode
+/// turns off mid-drag.
+#[derive(Debug, Default)]
+struct MouseReportingTracker {
+    pressed_button: Option<MouseButton>,
+    last_cell: Option<(usize, usize)>,
+}
+
+/// Per-frame pointer state mapped onto the terminal grid.
+#[derive(Debug, Clone, Copy, Default)]
+struct PointerSnapshot {
+    /// 1-based `(col, row)` clamped to the terminal grid, or `None` when pointer is absent.
+    cell: Option<(usize, usize)>,
+    hovered: bool,
+    left_pressed_on_area: bool,
+    left_down: bool,
+    left_released: bool,
+    middle_pressed_on_area: bool,
+    middle_down: bool,
+    middle_released: bool,
+    right_pressed_on_area: bool,
+    cancel: bool,
+    shift: bool,
+    mods: MouseModifiers,
+    /// Truncated vertical scroll delta in lines (negative = wheel up, positive = wheel down).
+    wheel_lines: i32,
+}
+
+#[derive(Debug, Default)]
+struct MouseStepOutcome {
+    events: Vec<MouseEvent>,
+    request_focus: bool,
+    clear_local_selection: bool,
+    suppress_local_selection: bool,
+    suppress_local_secondary: bool,
+    suppress_local_wheel: bool,
+}
+
+impl MouseReportingTracker {
+    fn reset(&mut self) {
+        self.pressed_button = None;
+        self.last_cell = None;
+    }
+
+    fn process(
+        &mut self,
+        snapshot: PointerSnapshot,
+        mode: TermMode,
+        alive: bool,
+        selecting: bool,
+    ) -> MouseStepOutcome {
+        let mut outcome = MouseStepOutcome::default();
+        let mouse_state = MouseReportingState::from_term_mode(mode);
+
+        // If the session exited or the application disabled mouse reporting,
+        // drop any in-flight drag state without emitting a stray release.
+        if !alive || !mouse_state.is_active() {
+            self.reset();
+            return outcome;
+        }
+
+        // An in-flight local Shift-selection stays local until released, even if
+        // the user lets go of Shift mid-drag.
+        if selecting {
+            self.reset();
+            return outcome;
+        }
+
+        // Continue or finish an in-flight mouse-reported button drag first so
+        // the terminal application always receives its matching release even if
+        // Shift is pressed mid-drag, the pointer leaves, or focus cancels it.
+        let mut released_drag = false;
+        if let Some(btn) = self.pressed_button {
+            let (pressed_again, down, released) = match btn {
+                MouseButton::Left => (
+                    snapshot.left_pressed_on_area,
+                    snapshot.left_down,
+                    snapshot.left_released,
+                ),
+                MouseButton::Middle => (
+                    snapshot.middle_pressed_on_area,
+                    snapshot.middle_down,
+                    snapshot.middle_released,
+                ),
+                MouseButton::Right => (false, false, true),
+            };
+
+            let release_cell = snapshot.cell.or(self.last_cell).unwrap_or((1, 1));
+            if released && pressed_again && down {
+                outcome.events.push(MouseEvent::new(
+                    MouseEventKind::Release(btn),
+                    release_cell.0,
+                    release_cell.1,
+                    snapshot.mods,
+                ));
+                self.pressed_button = None;
+                released_drag = true;
+            } else if released || snapshot.cancel || !down {
+                outcome.events.push(MouseEvent::new(
+                    MouseEventKind::Release(btn),
+                    release_cell.0,
+                    release_cell.1,
+                    snapshot.mods,
+                ));
+                self.pressed_button = None;
+                self.last_cell = snapshot.hovered.then_some(snapshot.cell).flatten();
+                released_drag = true;
+            } else if mouse_state.tracks_drag()
+                && let Some(cell) = snapshot.cell
+                && self.last_cell != Some(cell)
+            {
+                outcome.events.push(MouseEvent::new(
+                    MouseEventKind::Drag(btn),
+                    cell.0,
+                    cell.1,
+                    snapshot.mods,
+                ));
+                self.last_cell = Some(cell);
+            }
+        }
+
+        // Shift bypasses mouse reporting so the user can still select text or
+        // copy/paste inside htop, tmux, vim, etc.
+        if snapshot.shift {
+            if self.pressed_button.is_none() {
+                self.last_cell = None;
+            }
+            if self.pressed_button.is_some() || released_drag {
+                outcome.suppress_local_selection = true;
+            }
+            return outcome;
+        }
+
+        // Mouse reporting owns pointer interactions while active and Shift is not held.
+        outcome.suppress_local_selection = true;
+        outcome.suppress_local_secondary = true;
+        outcome.suppress_local_wheel = true;
+
+        if self.pressed_button.is_none() && snapshot.left_pressed_on_area {
+            let cell = snapshot.cell.unwrap_or((1, 1));
+            outcome.request_focus = true;
+            outcome.clear_local_selection = true;
+            outcome.events.push(MouseEvent::new(
+                MouseEventKind::Press(MouseButton::Left),
+                cell.0,
+                cell.1,
+                snapshot.mods,
+            ));
+            self.last_cell = Some(cell);
+            if snapshot.left_released && !snapshot.left_down {
+                outcome.events.push(MouseEvent::new(
+                    MouseEventKind::Release(MouseButton::Left),
+                    cell.0,
+                    cell.1,
+                    snapshot.mods,
+                ));
+            } else if snapshot.left_down {
+                self.pressed_button = Some(MouseButton::Left);
+            }
+        } else if self.pressed_button.is_none() && snapshot.middle_pressed_on_area {
+            let cell = snapshot.cell.unwrap_or((1, 1));
+            outcome.request_focus = true;
+            outcome.clear_local_selection = true;
+            outcome.events.push(MouseEvent::new(
+                MouseEventKind::Press(MouseButton::Middle),
+                cell.0,
+                cell.1,
+                snapshot.mods,
+            ));
+            self.last_cell = Some(cell);
+            if snapshot.middle_released && !snapshot.middle_down {
+                outcome.events.push(MouseEvent::new(
+                    MouseEventKind::Release(MouseButton::Middle),
+                    cell.0,
+                    cell.1,
+                    snapshot.mods,
+                ));
+            } else if snapshot.middle_down {
+                self.pressed_button = Some(MouseButton::Middle);
+            }
+        }
+
+        // `cpui` exposes secondary (right) mouse button as a press edge without a
+        // separate release event, so emit Press + Release cleanly so TUI apps never
+        // observe a stuck right button.
+        if snapshot.right_pressed_on_area {
+            let cell = snapshot.cell.unwrap_or((1, 1));
+            outcome.request_focus = true;
+            outcome.clear_local_selection = true;
+            outcome.events.push(MouseEvent::new(
+                MouseEventKind::Press(MouseButton::Right),
+                cell.0,
+                cell.1,
+                snapshot.mods,
+            ));
+            outcome.events.push(MouseEvent::new(
+                MouseEventKind::Release(MouseButton::Right),
+                cell.0,
+                cell.1,
+                snapshot.mods,
+            ));
+            self.last_cell = Some(cell);
+        }
+
+        if self.pressed_button.is_none() {
+            if mouse_state.tracks_motion()
+                && snapshot.hovered
+                && !snapshot.left_down
+                && !snapshot.middle_down
+                && let Some(cell) = snapshot.cell
+            {
+                if self.last_cell != Some(cell) {
+                    outcome.events.push(MouseEvent::new(
+                        MouseEventKind::Motion,
+                        cell.0,
+                        cell.1,
+                        snapshot.mods,
+                    ));
+                    self.last_cell = Some(cell);
+                }
+            } else if !snapshot.hovered {
+                self.last_cell = None;
+            }
+        }
+
+        if snapshot.wheel_lines != 0 {
+            let cell = snapshot.cell.unwrap_or((1, 1));
+            let wheel = if snapshot.wheel_lines < 0 {
+                MouseWheel::Up
+            } else {
+                MouseWheel::Down
+            };
+            for _ in 0..snapshot.wheel_lines.unsigned_abs().min(10) {
+                outcome.events.push(MouseEvent::new(
+                    MouseEventKind::Wheel(wheel),
+                    cell.0,
+                    cell.1,
+                    snapshot.mods,
+                ));
+            }
+        }
+
+        outcome
+    }
+}
+
 /// Per-window terminal viewport interaction, resize, focus, and cursor blink state.
 pub(super) struct ViewportState {
     selecting: bool,
     click_tracker: ClickTracker,
+    mouse_tracker: MouseReportingTracker,
     scroll_accum: f32,
     pub(super) last_grid_size: GridSize,
     pub(super) pending_focus_terminal: bool,
@@ -87,6 +339,7 @@ impl ViewportState {
         Self {
             selecting: false,
             click_tracker: ClickTracker::default(),
+            mouse_tracker: MouseReportingTracker::default(),
             scroll_accum: 0.0,
             last_grid_size: GridSize::new(100, 30),
             pending_focus_terminal: true,
@@ -107,18 +360,23 @@ impl ViewportState {
 
     pub(super) fn clear_selection_drag(&mut self) {
         self.selecting = false;
+        self.mouse_tracker.reset();
     }
 
     pub(super) fn on_session_started(&mut self) {
         self.pending_focus_terminal = true;
         self.selecting = false;
+        self.scroll_accum = 0.0;
         self.click_tracker.reset();
+        self.mouse_tracker.reset();
         self.reset_cursor_blink();
     }
 
     pub(super) fn on_tab_switched(&mut self) {
         self.pending_focus_terminal = true;
         self.selecting = false;
+        self.scroll_accum = 0.0;
+        self.mouse_tracker.reset();
         self.reset_cursor_blink();
     }
 
@@ -188,11 +446,9 @@ fn sync_terminal_grid_size(
 }
 
 /// Handle all pointer/mouse interactions for the terminal viewport:
-/// wheel scrollback, click/drag selection, and right-click smart copy/paste.
-///
-/// This function is the seam where terminal mouse-event reporting (e.g. X10 /
-/// Normal / SGR modes) will intercept pointer events before falling back to
-/// local scrollback and selection.
+/// VT mouse-event reporting (X10 / Normal / UTF-8 / SGR), alternate-screen
+/// wheel fallback, local scrollback, click/drag selection, and right-click
+/// smart copy/paste.
 fn handle_pointer_input(
     ui: &mut Ui<'_>,
     area: &Response,
@@ -201,30 +457,102 @@ fn handle_pointer_input(
     term: &mut TerminalState,
     viewport: &mut ViewportState,
 ) -> PointerOutcome {
-    handle_mouse_wheel(ui, area, cm, term, viewport);
-    handle_mouse_selection(ui, area, rect, cm, term, viewport);
-    let copy_text = handle_secondary_click(ui, area, term);
+    let grid_size = term.size();
+    let wheel_lines = accumulate_wheel_lines(ui, area, cm, viewport);
+
+    let snapshot = {
+        let input = ui.input();
+        let cell = input.pointer.map(|(px, py)| {
+            cm.hit_test_1based(px - rect.x, py - rect.y, grid_size.cols, grid_size.rows)
+        });
+        PointerSnapshot {
+            cell,
+            hovered: area.hovered(),
+            left_pressed_on_area: input.pressed && (area.pressed() || area.released()),
+            left_down: input.down,
+            left_released: input.released,
+            middle_pressed_on_area: input.middle_pressed && area.hovered(),
+            middle_down: input.middle_down,
+            middle_released: input.middle_released,
+            right_pressed_on_area: area.secondary_clicked(),
+            cancel: input.cancel,
+            shift: input.shift,
+            mods: mouse_modifiers_from_input(input),
+            wheel_lines,
+        }
+    };
+
+    let mode = term.mode();
+    let mouse_outcome =
+        viewport
+            .mouse_tracker
+            .process(snapshot, mode, term.is_alive(), viewport.selecting);
+
+    if mouse_outcome.request_focus {
+        ui.focus(area);
+    }
+    if mouse_outcome.clear_local_selection {
+        term.clear_selection();
+    }
+    for event in mouse_outcome.events {
+        if let Some(bytes) = encode_mouse_event(event, mode) {
+            term.write_mouse_input(&bytes);
+        }
+    }
+
+    if !mouse_outcome.suppress_local_wheel && wheel_lines != 0 {
+        term.scroll_lines(-wheel_lines);
+    }
+    if !mouse_outcome.suppress_local_selection {
+        handle_mouse_selection(ui, area, rect, cm, term, viewport);
+    }
+    let copy_text = if mouse_outcome.suppress_local_secondary {
+        None
+    } else {
+        handle_secondary_click(ui, area, term)
+    };
     PointerOutcome { copy_text }
 }
 
-fn handle_mouse_wheel(
+fn mouse_modifiers_from_input(input: &cpui::Input) -> MouseModifiers {
+    MouseModifiers {
+        shift: input.shift,
+        alt: false,
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        ctrl: false,
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        ctrl: input.command,
+    }
+}
+
+fn accumulate_wheel_lines(
     ui: &Ui<'_>,
     area: &Response,
     cm: &CellMetrics,
-    term: &mut TerminalState,
     viewport: &mut ViewportState,
-) {
-    if area.hovered() {
-        let scroll_px = ui.input().scroll;
-        if scroll_px != 0.0 {
-            viewport.scroll_accum += scroll_px;
-            let lines = (viewport.scroll_accum / cm.cell_h).trunc() as i32;
-            if lines != 0 {
-                viewport.scroll_accum -= lines as f32 * cm.cell_h;
-                term.scroll_lines(-lines);
-            }
-        }
+) -> i32 {
+    if !area.hovered() {
+        return 0;
     }
+    let input = ui.input();
+    // `cpui` maps Shift+vertical-wheel to `scroll_x`; accept it as vertical
+    // scroll so Shift+wheel still scrolls locally when bypassing mouse mode.
+    let scroll_px = if input.scroll != 0.0 {
+        input.scroll
+    } else if input.shift {
+        input.scroll_x
+    } else {
+        0.0
+    };
+    if scroll_px == 0.0 {
+        return 0;
+    }
+    viewport.scroll_accum += scroll_px;
+    let lines = (viewport.scroll_accum / cm.cell_h).trunc() as i32;
+    if lines != 0 {
+        viewport.scroll_accum -= lines as f32 * cm.cell_h;
+    }
+    lines
 }
 
 fn handle_mouse_selection(
@@ -476,18 +804,25 @@ impl TermcApp {
         // Compute cursor blink state BEFORE declaring `custom_area` so blink toggles
         // enter `combined_revision` on the exact frame they flip (zero 1-frame lag).
         let window_focused = ui.window_focused();
-        let (pane_id_bits, term_rev, should_blink) = match self.window.tabs.active_pane() {
-            Some(pane) => {
-                let cursor_shape = pane.terminal.term.renderable_content().cursor.shape;
-                let blink = self.window.viewport.terminal_focused
-                    && window_focused
-                    && pane.terminal.is_alive()
-                    && pane.terminal.preedit().is_empty()
-                    && cursor_shape != CursorShape::Hidden;
-                (pane.id.0, pane.terminal.revision(), blink)
-            }
-            None => return,
-        };
+        let (pane_id_bits, term_rev, should_blink, mouse_state, term_alive) =
+            match self.window.tabs.active_pane() {
+                Some(pane) => {
+                    let cursor_shape = pane.terminal.term.renderable_content().cursor.shape;
+                    let blink = self.window.viewport.terminal_focused
+                        && window_focused
+                        && pane.terminal.is_alive()
+                        && pane.terminal.preedit().is_empty()
+                        && cursor_shape != CursorShape::Hidden;
+                    (
+                        pane.id.0,
+                        pane.terminal.revision(),
+                        blink,
+                        pane.terminal.mouse_reporting(),
+                        pane.terminal.is_alive(),
+                    )
+                }
+                None => return,
+            };
 
         self.window.viewport.sync_blink(ui, should_blink);
         let combined_revision = self
@@ -495,13 +830,16 @@ impl TermcApp {
             .viewport
             .combined_revision(pane_id_bits, term_rev);
 
-        let area = ui
+        let mut area_elem = ui
             .custom_area(TERMINAL_AREA_TAG, Sizing::FILL, Sizing::FILL)
             .opaque()
             .ime()
             .keys(TERMINAL_CLAIMED_KEYS)
-            .revision(combined_revision)
-            .response();
+            .revision(combined_revision);
+        if term_alive && mouse_state.tracks_motion() {
+            area_elem = area_elem.track_pointer();
+        }
+        let area = area_elem.response();
 
         ui.focus_on_open(&area);
         if !ui.input().pressed
@@ -512,7 +850,12 @@ impl TermcApp {
         }
 
         if area.hovered() {
-            ui.set_cursor(CursorIcon::Text);
+            let app_owns_mouse = term_alive && mouse_state.is_active() && !ui.input().shift;
+            ui.set_cursor(if app_owns_mouse {
+                CursorIcon::Default
+            } else {
+                CursorIcon::Text
+            });
         }
 
         let scale = ui.scale_factor();
@@ -715,5 +1058,451 @@ mod tests {
 
         let (vis3, _) = cursor_blink_state(epoch + CURSOR_BLINK_INTERVAL * 2, epoch);
         assert!(vis3);
+    }
+
+    #[test]
+    fn mouse_tracker_click_drag_dedup_and_release() {
+        let mut tracker = MouseReportingTracker::default();
+        let drag_mode = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;
+
+        // Press at (5, 3).
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((5, 3)),
+                hovered: true,
+                left_pressed_on_area: true,
+                left_down: true,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert!(out.request_focus);
+        assert!(out.suppress_local_selection);
+        assert_eq!(
+            out.events,
+            vec![MouseEvent::new(
+                MouseEventKind::Press(MouseButton::Left),
+                5,
+                3,
+                MouseModifiers::default()
+            )]
+        );
+
+        // Sub-cell drag remaining in (5, 3) is deduplicated.
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((5, 3)),
+                hovered: true,
+                left_down: true,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert!(out.events.is_empty());
+
+        // Moving to (6, 3) emits a single Drag event.
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((6, 3)),
+                hovered: true,
+                left_down: true,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert_eq!(
+            out.events,
+            vec![MouseEvent::new(
+                MouseEventKind::Drag(MouseButton::Left),
+                6,
+                3,
+                MouseModifiers::default()
+            )]
+        );
+
+        // Release at (6, 3).
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((6, 3)),
+                hovered: true,
+                left_released: true,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert_eq!(
+            out.events,
+            vec![MouseEvent::new(
+                MouseEventKind::Release(MouseButton::Left),
+                6,
+                3,
+                MouseModifiers::default()
+            )]
+        );
+        assert_eq!(tracker.pressed_button, None);
+
+        // Single-frame press+release emits both Press and Release cleanly.
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((8, 2)),
+                hovered: true,
+                left_pressed_on_area: true,
+                left_released: true,
+                left_down: false,
+                ..Default::default()
+            },
+            TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE,
+            true,
+            false,
+        );
+        assert_eq!(
+            out.events,
+            vec![
+                MouseEvent::new(
+                    MouseEventKind::Press(MouseButton::Left),
+                    8,
+                    2,
+                    MouseModifiers::default()
+                ),
+                MouseEvent::new(
+                    MouseEventKind::Release(MouseButton::Left),
+                    8,
+                    2,
+                    MouseModifiers::default()
+                ),
+            ]
+        );
+        assert_eq!(tracker.pressed_button, None);
+    }
+
+    #[test]
+    fn mouse_tracker_hover_motion_dedup_and_leave_reset() {
+        let mut tracker = MouseReportingTracker::default();
+        let motion_mode = TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE;
+
+        // First hover at (4, 4) emits Motion.
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((4, 4)),
+                hovered: true,
+                ..Default::default()
+            },
+            motion_mode,
+            true,
+            false,
+        );
+        assert_eq!(
+            out.events,
+            vec![MouseEvent::new(
+                MouseEventKind::Motion,
+                4,
+                4,
+                MouseModifiers::default()
+            )]
+        );
+
+        // Same cell hover is deduplicated.
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((4, 4)),
+                hovered: true,
+                ..Default::default()
+            },
+            motion_mode,
+            true,
+            false,
+        );
+        assert!(out.events.is_empty());
+
+        // Leaving clears last_cell so re-entering at (4, 4) reports again.
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: None,
+                hovered: false,
+                ..Default::default()
+            },
+            motion_mode,
+            true,
+            false,
+        );
+        assert!(out.events.is_empty());
+
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((4, 4)),
+                hovered: true,
+                ..Default::default()
+            },
+            motion_mode,
+            true,
+            false,
+        );
+        assert_eq!(
+            out.events,
+            vec![MouseEvent::new(
+                MouseEventKind::Motion,
+                4,
+                4,
+                MouseModifiers::default()
+            )]
+        );
+    }
+
+    #[test]
+    fn mouse_tracker_middle_right_and_wheel_routing() {
+        let mut tracker = MouseReportingTracker::default();
+        let drag_mode = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;
+
+        // Middle press -> drag -> release.
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((3, 3)),
+                hovered: true,
+                middle_pressed_on_area: true,
+                middle_down: true,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert!(out.request_focus);
+        assert_eq!(
+            out.events,
+            vec![MouseEvent::new(
+                MouseEventKind::Press(MouseButton::Middle),
+                3,
+                3,
+                MouseModifiers::default()
+            )]
+        );
+
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((4, 3)),
+                hovered: true,
+                middle_down: true,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert_eq!(
+            out.events,
+            vec![MouseEvent::new(
+                MouseEventKind::Drag(MouseButton::Middle),
+                4,
+                3,
+                MouseModifiers::default()
+            )]
+        );
+
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((4, 3)),
+                hovered: true,
+                middle_released: true,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert_eq!(
+            out.events,
+            vec![MouseEvent::new(
+                MouseEventKind::Release(MouseButton::Middle),
+                4,
+                3,
+                MouseModifiers::default()
+            )]
+        );
+
+        // Right click emits Press + Release and suppresses local secondary copy/paste.
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((7, 9)),
+                hovered: true,
+                right_pressed_on_area: true,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert!(out.request_focus);
+        assert!(out.suppress_local_secondary);
+        assert_eq!(
+            out.events,
+            vec![
+                MouseEvent::new(
+                    MouseEventKind::Press(MouseButton::Right),
+                    7,
+                    9,
+                    MouseModifiers::default()
+                ),
+                MouseEvent::new(
+                    MouseEventKind::Release(MouseButton::Right),
+                    7,
+                    9,
+                    MouseModifiers::default()
+                ),
+            ]
+        );
+
+        // Wheel up (negative lines) and wheel down (positive lines).
+        let up = tracker.process(
+            PointerSnapshot {
+                cell: Some((7, 9)),
+                hovered: true,
+                wheel_lines: -2,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert!(up.suppress_local_wheel);
+        assert_eq!(
+            up.events,
+            vec![
+                MouseEvent::new(
+                    MouseEventKind::Wheel(MouseWheel::Up),
+                    7,
+                    9,
+                    MouseModifiers::default()
+                );
+                2
+            ]
+        );
+
+        let down = tracker.process(
+            PointerSnapshot {
+                cell: Some((7, 9)),
+                hovered: true,
+                wheel_lines: 3,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert_eq!(
+            down.events,
+            vec![
+                MouseEvent::new(
+                    MouseEventKind::Wheel(MouseWheel::Down),
+                    7,
+                    9,
+                    MouseModifiers::default()
+                );
+                3
+            ]
+        );
+    }
+
+    #[test]
+    fn mouse_tracker_shift_bypass_and_mid_drag_cleanup() {
+        let mut tracker = MouseReportingTracker::default();
+        let drag_mode = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;
+
+        // Holding Shift bypasses mouse reporting so local selection/right-click/wheel work.
+        let out = tracker.process(
+            PointerSnapshot {
+                cell: Some((5, 5)),
+                hovered: true,
+                left_pressed_on_area: true,
+                left_down: true,
+                right_pressed_on_area: true,
+                wheel_lines: -1,
+                shift: true,
+                mods: MouseModifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert!(out.events.is_empty());
+        assert!(!out.suppress_local_selection);
+        assert!(!out.suppress_local_secondary);
+        assert!(!out.suppress_local_wheel);
+
+        // Starting a mouse drag without Shift, then pointer leaves and loses down (focus cancel):
+        // Release is synthesized cleanly at the last known cell.
+        let _ = tracker.process(
+            PointerSnapshot {
+                cell: Some((10, 4)),
+                hovered: true,
+                left_pressed_on_area: true,
+                left_down: true,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        let cancel_out = tracker.process(
+            PointerSnapshot {
+                cell: None,
+                hovered: false,
+                left_down: false,
+                cancel: true,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert_eq!(
+            cancel_out.events,
+            vec![MouseEvent::new(
+                MouseEventKind::Release(MouseButton::Left),
+                10,
+                4,
+                MouseModifiers::default()
+            )]
+        );
+        assert_eq!(tracker.pressed_button, None);
+
+        // Mouse mode turning off mid-drag drops tracked state cleanly without emitting a stray release.
+        let _ = tracker.process(
+            PointerSnapshot {
+                cell: Some((10, 4)),
+                hovered: true,
+                left_pressed_on_area: true,
+                left_down: true,
+                ..Default::default()
+            },
+            drag_mode,
+            true,
+            false,
+        );
+        assert_eq!(tracker.pressed_button, Some(MouseButton::Left));
+        let off_out = tracker.process(
+            PointerSnapshot {
+                cell: Some((11, 4)),
+                hovered: true,
+                left_down: true,
+                ..Default::default()
+            },
+            TermMode::empty(),
+            true,
+            false,
+        );
+        assert!(off_out.events.is_empty());
+        assert_eq!(tracker.pressed_button, None);
     }
 }
