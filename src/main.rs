@@ -9,6 +9,8 @@ mod terminal;
 mod ui;
 #[cfg(windows)]
 mod windows_dpi_guard;
+#[cfg(windows)]
+mod windows_hit_test;
 
 use cpui::{Appearance, Bitmap, FontSpec, Options};
 

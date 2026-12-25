@@ -576,11 +576,20 @@ impl TabManager {
     /// underlying terminal sessions, so it can be moved into another window.
     ///
     /// Returns `None` if `id` does not exist or if this manager has at most one
-    /// tab (preventing the source window from becoming empty).
+    /// tab (preventing the source window from becoming empty on tear-off).
     pub fn detach_tab(&mut self, id: TabId) -> Option<DetachedTab> {
         if self.tabs.len() <= 1 {
             return None;
         }
+        self.detach_tab_allow_empty(id)
+    }
+
+    /// Detach the tab with `id` and all of its live panes without closing any
+    /// terminal sessions, even if it is the manager's last remaining tab.
+    ///
+    /// Used when merging a tab into another existing window; the caller should
+    /// close the source window when [`Self::is_empty`] becomes `true`.
+    pub fn detach_tab_allow_empty(&mut self, id: TabId) -> Option<DetachedTab> {
         let index = self.tabs.iter().position(|tab| tab.id == id)?;
         let tab = self.tabs.remove(index);
         let mut panes = Vec::new();
@@ -589,7 +598,9 @@ impl TabManager {
                 panes.push(pane);
             }
         }
-        if index < self.active_index {
+        if self.tabs.is_empty() {
+            self.active_index = 0;
+        } else if index < self.active_index {
             self.active_index -= 1;
         } else {
             self.active_index = self.active_index.min(self.tabs.len() - 1);
@@ -598,12 +609,23 @@ impl TabManager {
     }
 
     /// Adopt a [`DetachedTab`] transferred from another [`TabManager`],
-    /// assigning fresh local [`TabId`] and [`PaneId`]s while preserving live
-    /// terminal state, layout tree, custom title, and color tag.
+    /// appending it at the end while assigning fresh local [`TabId`] and
+    /// [`PaneId`]s and preserving live terminal state, layout tree, custom
+    /// title, and color tag.
     ///
     /// Returns `(new_tab_id, pane_id_remapping)` where each `(old, new)` pair
     /// lets callers migrate per-pane sidecar state such as SFTP sessions.
-    pub fn attach_tab(&mut self, mut detached: DetachedTab) -> (TabId, Vec<(PaneId, PaneId)>) {
+    pub fn attach_tab(&mut self, detached: DetachedTab) -> (TabId, Vec<(PaneId, PaneId)>) {
+        self.attach_tab_at(detached, self.tabs.len())
+    }
+
+    /// Adopt a [`DetachedTab`] at `insert_index` (clamped to `0..=self.len()`),
+    /// making the newly attached tab active in this manager.
+    pub fn attach_tab_at(
+        &mut self,
+        mut detached: DetachedTab,
+        insert_index: usize,
+    ) -> (TabId, Vec<(PaneId, PaneId)>) {
         let new_tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
 
@@ -625,8 +647,9 @@ impl TabManager {
             detached.tab.active_pane = new_active;
         }
 
-        self.tabs.push(detached.tab);
-        self.active_index = self.tabs.len() - 1;
+        let idx = insert_index.min(self.tabs.len());
+        self.tabs.insert(idx, detached.tab);
+        self.active_index = idx;
         (new_tab_id, remapping)
     }
 
@@ -1440,6 +1463,49 @@ mod tests {
         }
         dst.close_all();
         assert_eq!(extra_ctrl.close_calls(), 1);
+    }
+
+    #[test]
+    fn detach_tab_allow_empty_and_attach_tab_at_insert_at_exact_slot() {
+        let mut src = TabManager::new();
+        let (sole, c_sole) = add_plain_tab(&mut src, "sole");
+        assert!(src.set_tab_title(sole, Some("Detached Sole".to_string())));
+        assert!(src.set_tab_color(sole, Some(TabColor::Purple)));
+
+        // Regular detach_tab refuses on single tab, while detach_tab_allow_empty succeeds.
+        assert!(src.detach_tab(sole).is_none());
+        let detached = src
+            .detach_tab_allow_empty(sole)
+            .expect("detach sole tab for merge");
+        assert!(src.is_empty());
+        assert_eq!(src.active_index(), 0);
+        assert_eq!(c_sole.close_calls(), 0);
+
+        let mut dst = TabManager::new();
+        let (d1, _) = add_plain_tab(&mut dst, "d1");
+        let (d2, _) = add_plain_tab(&mut dst, "d2");
+
+        // Insert right between d1 and d2 (index 1).
+        let (merged_id, remap) = dst.attach_tab_at(detached, 1);
+        assert_eq!(remap.len(), 1);
+        let ids: Vec<TabId> = dst.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![d1, merged_id, d2]);
+        assert_eq!(dst.active_index(), 1);
+        assert_eq!(dst.active_tab().unwrap().id, merged_id);
+        assert_eq!(dst.tab_title(dst.active_tab().unwrap()), "Detached Sole");
+        assert_eq!(dst.active_tab().unwrap().color, Some(TabColor::Purple));
+
+        // Closing empty source does not affect the merged live session.
+        src.close_all();
+        assert_eq!(c_sole.close_calls(), 0);
+
+        // Out-of-range insert_index clamps cleanly to end.
+        let mut src2 = TabManager::new();
+        let (extra, _) = add_plain_tab(&mut src2, "extra");
+        let detached2 = src2.detach_tab_allow_empty(extra).unwrap();
+        let (end_id, _) = dst.attach_tab_at(detached2, 99);
+        assert_eq!(dst.tabs().last().unwrap().id, end_id);
+        assert_eq!(dst.active_index(), 3);
     }
 
     /// Test-only helpers for constructing multi-pane tabs, which the public

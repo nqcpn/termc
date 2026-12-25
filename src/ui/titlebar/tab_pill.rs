@@ -9,7 +9,7 @@ use cpui::{Bitmap, Color, IconName, Rect, Shortcut, Sizing, Ui};
 
 use crate::tabs::TabColor;
 use crate::ui::titlebar::drag::{InsertEdge, TabDragPayload};
-use crate::ui::titlebar::{TabItemView, TitlebarAction};
+use crate::ui::titlebar::{TITLEBAR_HEIGHT, TabItemView, TitlebarAction, WindowTargetView};
 use crate::ui::{ChromeColors, truncate_for_width};
 
 /// Visual drag state applied to an individual tab pill during an active drag.
@@ -20,14 +20,18 @@ pub(crate) struct TabPillDragVisual {
 }
 
 /// Render a single tab pill with status dot, truncated title, close button,
-/// drag source (when `tab_count > 1`), insertion indicator, and context menu.
+/// drag source (when `can_drag`), insertion indicator, and context menu.
 ///
 /// Returns the pill's outer bounding [`Rect`] in window logical coordinates.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_tab_pill(
     ui: &mut Ui<'_>,
     tab: &TabItemView,
     width: impl Into<Sizing>,
     tab_count: usize,
+    can_drag: bool,
+    other_windows: &[WindowTargetView],
+    pending_tab_grab: &mut Option<(crate::tabs::TabId, (f32, f32))>,
     drag_visual: TabPillDragVisual,
     actions: &mut Vec<TitlebarAction>,
 ) -> Rect {
@@ -127,14 +131,27 @@ pub(crate) fn render_tab_pill(
                     if !ui.is_dragging() {
                         ui.tooltip(&body_resp, format_args!("{} — {}", tab.title, tab.detail));
                     }
-                    if tab_count > 1 {
+                    if body_resp.pressed()
+                        && ui.input().pressed
+                        && let Some(pt) = ui.pointer()
+                    {
+                        *pending_tab_grab = Some((tab.id, pt));
+                    }
+                    if can_drag {
                         let drag_id = tab.id;
                         let drag_title = tab.title.clone();
                         let drag_color = tab.color;
+                        let body_rect = body_resp.rect();
+                        let fallback_grab =
+                            (body_rect.x + body_rect.w * 0.5, TITLEBAR_HEIGHT * 0.5);
+                        let grab_offset = pending_tab_grab
+                            .filter(|(id, _)| *id == tab.id)
+                            .map_or(fallback_grab, |(_, pt)| pt);
                         ui.drag_source(&body_resp, move || TabDragPayload {
                             tab_id: drag_id,
                             title: drag_title,
                             color: drag_color,
+                            grab_offset,
                         });
                     }
                     if body_resp.clicked() {
@@ -190,7 +207,7 @@ pub(crate) fn render_tab_pill(
     // Right-click context menu attached directly to the interactive tab body canvas
     // (Container::children_with_response does not bubble secondary_clicked from child widgets).
     if let Some(body_resp) = body_resp_out {
-        render_tab_context_menu(ui, &body_resp, tab, tab_count, actions);
+        render_tab_context_menu(ui, &body_resp, tab, tab_count, other_windows, actions);
     }
 
     if close_clicked || middle_clicked {
@@ -202,12 +219,13 @@ pub(crate) fn render_tab_pill(
     pill_resp.rect()
 }
 
-/// Attach the right-click context menu (Rename, Color swatches, Close actions) to `anchor`.
+/// Attach the right-click context menu (Rename, Color swatches, window actions, Close) to `anchor`.
 pub(crate) fn render_tab_context_menu(
     ui: &mut Ui<'_>,
     anchor: &cpui::Response,
     tab: &TabItemView,
     tab_count: usize,
+    other_windows: &[WindowTargetView],
     actions: &mut Vec<TitlebarAction>,
 ) {
     ui.context_menu(anchor).children(|ui| {
@@ -243,6 +261,17 @@ pub(crate) fn render_tab_context_menu(
             .clicked()
         {
             actions.push(TitlebarAction::DetachTab(tab.id));
+        }
+        if !other_windows.is_empty() {
+            ui.submenu("Merge into Window")
+                .icon(IconName::WindowRestore)
+                .children(|ui| {
+                    for target in other_windows {
+                        if ui.menu_item(&target.label).clicked() {
+                            actions.push(TitlebarAction::MergeTabIntoWindow(tab.id, target.window));
+                        }
+                    }
+                });
         }
         ui.menu_separator();
         if ui
