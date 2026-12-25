@@ -191,7 +191,7 @@ impl TermcApp {
         }
     }
 
-    fn close_pane_sftp(&mut self, pane_id: PaneId) {
+    pub(super) fn close_pane_sftp(&mut self, pane_id: PaneId) {
         if let Some(mut sftp) = self.window.sftp_states.remove(&pane_id) {
             sftp.close();
         }
@@ -471,12 +471,6 @@ impl TermcApp {
         {
             return false;
         }
-        let was_active = self
-            .window
-            .tabs
-            .active_tab()
-            .is_some_and(|t| t.id == tab_id);
-        let source_sftp_open = self.window.sftp_open;
         let Some(detached) = self.window.tabs.detach_tab_allow_empty(tab_id) else {
             return false;
         };
@@ -486,16 +480,10 @@ impl TermcApp {
         };
         let (_new_tab_id, pane_remap) = target_state.tabs.attach_tab_at(detached, insert_index);
         for (old_pid, new_pid) in pane_remap {
-            if let Some(sftp) = self.window.sftp_states.remove(&old_pid) {
+            if let Some(mut sftp) = self.window.sftp_states.remove(&old_pid) {
+                sftp.clear_cached_hit_rects();
                 target_state.sftp_states.insert(new_pid, sftp);
             }
-        }
-        let merged_is_ssh = target_state
-            .tabs
-            .active_pane()
-            .is_some_and(|p| p.target.is_ssh());
-        if was_active && source_sftp_open && merged_is_ssh {
-            target_state.sftp_open = true;
         }
         target_state.viewport.on_tab_switched();
 
@@ -526,11 +514,6 @@ impl TermcApp {
         if self.window.tabs.len() <= 1 {
             return None;
         }
-        let was_active = self
-            .window
-            .tabs
-            .active_tab()
-            .is_some_and(|t| t.id == tab_id);
         let detached = self.window.tabs.detach_tab(tab_id)?;
 
         let id = self.next_window_id;
@@ -545,17 +528,10 @@ impl TermcApp {
 
         let (_new_tab_id, pane_remap) = new_state.tabs.attach_tab(detached);
         for (old_pid, new_pid) in pane_remap {
-            if let Some(sftp) = self.window.sftp_states.remove(&old_pid) {
+            if let Some(mut sftp) = self.window.sftp_states.remove(&old_pid) {
+                sftp.clear_cached_hit_rects();
                 new_state.sftp_states.insert(new_pid, sftp);
             }
-        }
-
-        let new_active_is_ssh = new_state
-            .tabs
-            .active_pane()
-            .is_some_and(|p| p.target.is_ssh());
-        if was_active && self.window.sftp_open && new_active_is_ssh {
-            new_state.sftp_open = true;
         }
 
         if let Some(pane) = new_state.tabs.active_pane() {

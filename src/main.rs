@@ -11,6 +11,8 @@ mod ui;
 mod windows_dpi_guard;
 #[cfg(windows)]
 mod windows_hit_test;
+#[cfg(windows)]
+mod windows_sftp_drag;
 
 use cpui::{Appearance, Bitmap, FontSpec, Options};
 

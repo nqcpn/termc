@@ -1,20 +1,32 @@
 //! Background upload/download transfer tasks and throttled progress emission.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{FileType, OpenFlags};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
 
 use super::client::{SftpShared, load_dir_into};
+use super::drag_drop::collect_local_dir_plan;
 use super::join_remote_path;
-use super::types::{SftpEvent, TransferDirection, TransferItem, TransferStatus};
+use super::types::{
+    RemoteTreeEntry, SftpEvent, StreamChunk, TransferDirection, TransferItem, TransferStatus,
+};
 
 /// Transfer I/O chunk size: 32 KiB.
 const CHUNK_SIZE: usize = 32 * 1024;
+/// Streaming drag-download chunk size: 64 KiB.
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+/// Maximum concurrent file uploads when dropping a local directory.
+const MAX_CONCURRENT_DIR_UPLOADS: usize = 4;
+/// Safety caps when recursively listing a remote directory for drag-out.
+const MAX_REMOTE_TREE_DEPTH: usize = 32;
+const MAX_REMOTE_TREE_ENTRIES: usize = 4096;
 /// Minimum interval between progress events for a running transfer.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(60);
 
@@ -156,6 +168,7 @@ pub(super) async fn upload_task(
     id: u64,
     local_path: PathBuf,
     remote_dir: String,
+    refresh_after: bool,
     cancel: Arc<AtomicBool>,
     shared: Arc<SftpShared>,
 ) {
@@ -241,5 +254,395 @@ pub(super) async fn upload_task(
         reload_dir: remote_dir.clone(),
         message: format!("Uploaded {file_name}"),
     });
-    load_dir_into(&session, &remote_dir, &shared).await;
+    if refresh_after {
+        load_dir_into(&session, &remote_dir, &shared).await;
+    }
+}
+
+/// Recursively upload a local directory tree into `remote_dir`, creating remote
+/// subdirectories in parent-before-child order and streaming files through the
+/// standard transfer queue with bounded concurrency.
+pub(super) async fn upload_dir_task(
+    session: Arc<SftpSession>,
+    local_root: PathBuf,
+    remote_dir: String,
+    refresh_after: bool,
+    next_id: Arc<AtomicU64>,
+    shared: Arc<SftpShared>,
+    runtime: tokio::runtime::Handle,
+) {
+    if shared.is_closed() {
+        return;
+    }
+
+    let plan = match tokio::task::spawn_blocking(move || collect_local_dir_plan(&local_root)).await
+    {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(err)) => {
+            shared.emit(SftpEvent::Error(format!(
+                "Failed to scan local folder: {err}"
+            )));
+            return;
+        }
+        Err(err) => {
+            shared.emit(SftpEvent::Error(format!(
+                "Local folder scan task failed: {err}"
+            )));
+            return;
+        }
+    };
+
+    if shared.is_closed() {
+        return;
+    }
+
+    // 1. Create remote directories shallow-to-deep.
+    for segments in &plan.dirs {
+        if shared.is_closed() {
+            return;
+        }
+        let mut target = remote_dir.clone();
+        for seg in segments {
+            target = join_remote_path(&target, seg);
+        }
+        if let Err(err) = session.create_dir(target.as_str()).await {
+            if shared.is_closed() {
+                return;
+            }
+            // Tolerate pre-existing remote directories so merging/re-uploading works.
+            let already_dir = session
+                .metadata(target.as_str())
+                .await
+                .is_ok_and(|meta| meta.is_dir());
+            if !already_dir {
+                shared.emit(SftpEvent::Error(format!(
+                    "Failed to create remote folder {target}: {err}"
+                )));
+                return;
+            }
+        }
+    }
+
+    if shared.is_closed() {
+        return;
+    }
+
+    if plan.files.is_empty() {
+        shared.emit(SftpEvent::MutationDone {
+            reload_dir: remote_dir.clone(),
+            message: format!("Uploaded folder {}", plan.root_name),
+        });
+        if refresh_after && !shared.is_closed() {
+            load_dir_into(&session, &remote_dir, &shared).await;
+        }
+        return;
+    }
+
+    // 2. Upload discovered files with bounded concurrency, stopping promptly if
+    //    the SFTP client closes mid-batch.
+    let handles = dispatch_upload_dir_files(
+        plan.files,
+        &remote_dir,
+        &shared,
+        |local_file, target_dir, permit| {
+            let id = next_id.fetch_add(1, Ordering::Relaxed);
+            let cancel = Arc::new(AtomicBool::new(false));
+            shared.register_cancel(id, Arc::clone(&cancel));
+            let session_c = Arc::clone(&session);
+            let shared_c = Arc::clone(&shared);
+            runtime.spawn(async move {
+                let _permit = permit;
+                upload_task(
+                    session_c, id, local_file, target_dir, false, cancel, shared_c,
+                )
+                .await;
+            })
+        },
+    )
+    .await;
+
+    for h in handles {
+        let _ = h.await;
+    }
+
+    if refresh_after && !shared.is_closed() {
+        load_dir_into(&session, &remote_dir, &shared).await;
+    }
+}
+
+async fn dispatch_upload_dir_files<T, F>(
+    files: Vec<(PathBuf, Vec<String>)>,
+    remote_dir: &str,
+    shared: &Arc<SftpShared>,
+    mut spawn_one: F,
+) -> Vec<T>
+where
+    F: FnMut(PathBuf, String, tokio::sync::OwnedSemaphorePermit) -> T,
+{
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DIR_UPLOADS));
+    let mut handles = Vec::with_capacity(files.len());
+
+    for (local_file, parent_segments) in files {
+        if shared.is_closed() {
+            break;
+        }
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
+        if shared.is_closed() {
+            drop(permit);
+            break;
+        }
+        let mut target_dir = remote_dir.to_string();
+        for seg in &parent_segments {
+            target_dir = join_remote_path(&target_dir, seg);
+        }
+        handles.push(spawn_one(local_file, target_dir, permit));
+    }
+
+    handles
+}
+
+/// Stream a remote file directly into a bounded channel consumed by a Windows
+/// OLE `IStream` (outbound drag-and-drop), reporting live progress and cancel
+/// state in the SFTP Transfers panel without writing temporary files to disk.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stream_download_task(
+    session: Arc<SftpSession>,
+    id: u64,
+    remote_path: String,
+    display_name: String,
+    total_bytes: Option<u64>,
+    cancel: Arc<AtomicBool>,
+    chunk_tx: tokio_mpsc::Sender<StreamChunk>,
+    shared: Arc<SftpShared>,
+) {
+    let mut emitter = ProgressEmitter::new(
+        Arc::clone(&shared),
+        TransferItem {
+            id,
+            direction: TransferDirection::Download,
+            file_name: display_name,
+            local_path: PathBuf::from("Explorer"),
+            remote_path: remote_path.clone(),
+            bytes_done: 0,
+            total_bytes,
+            status: TransferStatus::Running,
+        },
+    );
+    emitter.update(0, true);
+
+    let mut remote = match session.open(remote_path.as_str()).await {
+        Ok(file) => file,
+        Err(err) => {
+            let msg = format!("Remote open failed: {err}");
+            let _ = chunk_tx.send(StreamChunk::Error(msg.clone())).await;
+            emitter.finish(TransferStatus::Failed(msg));
+            return;
+        }
+    };
+
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    let mut done: u64 = 0;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = remote.close().await;
+            emitter.finish(TransferStatus::Cancelled);
+            return;
+        }
+        let n = match remote.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) => {
+                let msg = format!("Read failed: {err}");
+                let _ = chunk_tx.send(StreamChunk::Error(msg.clone())).await;
+                let _ = remote.close().await;
+                emitter.finish(TransferStatus::Failed(msg));
+                return;
+            }
+        };
+        let chunk = buf[..n].to_vec();
+        let permit = loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = remote.close().await;
+                emitter.finish(TransferStatus::Cancelled);
+                return;
+            }
+            tokio::select! {
+                res = chunk_tx.reserve() => match res {
+                    Ok(permit) => break permit,
+                    Err(_) => {
+                        // Explorer closed or cancelled the IStream early.
+                        let _ = remote.close().await;
+                        emitter.finish(TransferStatus::Cancelled);
+                        return;
+                    }
+                },
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        };
+        permit.send(StreamChunk::Data(chunk));
+        done += n as u64;
+        emitter.update(done, false);
+    }
+
+    let _ = remote.close().await;
+
+    // Emit the explicit EOF sentinel while staying responsive to cancellation.
+    // If Explorer already released the IStream after reading exact `total_size`
+    // bytes (so `cancel` was NOT set), treat a closed receiver here as normal
+    // completion rather than cancellation.
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            emitter.finish(TransferStatus::Cancelled);
+            return;
+        }
+        tokio::select! {
+            res = chunk_tx.reserve() => {
+                if let Ok(permit) = res {
+                    permit.send(StreamChunk::Eof);
+                }
+                break;
+            }
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+
+    emitter.update(done, true);
+    emitter.finish(TransferStatus::Completed);
+}
+
+/// Recursively list a remote directory tree in breadth-first (parent-before-child)
+/// order for Windows OLE `CFSTR_FILEDESCRIPTORW` export.
+pub(super) async fn collect_remote_tree(
+    session: &SftpSession,
+    remote_root: &str,
+    root_name: &str,
+) -> Result<Vec<RemoteTreeEntry>, String> {
+    let root_meta = session.metadata(remote_root).await.ok();
+    let mut result = vec![RemoteTreeEntry {
+        relative_segments: vec![root_name.to_string()],
+        remote_path: remote_root.to_string(),
+        is_dir: true,
+        size: 0,
+        mtime: root_meta.and_then(|m| m.mtime.map(u64::from)),
+    }];
+
+    let mut queue: VecDeque<(String, Vec<String>, usize)> = VecDeque::new();
+    queue.push_back((remote_root.to_string(), vec![root_name.to_string()], 0));
+
+    while let Some((dir_path, segments, depth)) = queue.pop_front() {
+        if depth >= MAX_REMOTE_TREE_DEPTH || result.len() >= MAX_REMOTE_TREE_ENTRIES {
+            break;
+        }
+        let read_dir = match session.read_dir(dir_path.as_str()).await {
+            Ok(rd) => rd,
+            Err(err) if depth == 0 => {
+                return Err(format!("Failed to read {dir_path}: {err}"));
+            }
+            Err(err) => {
+                // Skip unreadable subdirectories rather than aborting the entire dragged tree.
+                log::warn!("Skipping unreadable remote directory {dir_path}: {err}");
+                continue;
+            }
+        };
+
+        let mut children: Vec<(String, String, FileType, u64, Option<u64>)> = Vec::new();
+        for entry in read_dir {
+            let name = entry.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let ft = entry.file_type();
+            if ft == FileType::Symlink || ft == FileType::Other {
+                continue;
+            }
+            let attrs = entry.metadata();
+            let full_path = join_remote_path(&dir_path, &name);
+            children.push((
+                name,
+                full_path,
+                ft,
+                attrs.size.unwrap_or(0),
+                attrs.mtime.map(u64::from),
+            ));
+        }
+
+        // Directories first, then alphabetical for deterministic descriptors.
+        children.sort_by(|a, b| {
+            let a_dir = a.2 == FileType::Dir;
+            let b_dir = b.2 == FileType::Dir;
+            b_dir.cmp(&a_dir).then_with(|| a.0.cmp(&b.0))
+        });
+
+        for (name, full_path, ft, size, mtime) in children {
+            if result.len() >= MAX_REMOTE_TREE_ENTRIES {
+                break;
+            }
+            let mut child_segments = segments.clone();
+            child_segments.push(name);
+            let is_dir = ft == FileType::Dir;
+            result.push(RemoteTreeEntry {
+                relative_segments: child_segments.clone(),
+                remote_path: full_path.clone(),
+                is_dir,
+                size: if is_dir { 0 } else { size },
+                mtime,
+            });
+            if is_dir {
+                queue.push_back((full_path, child_segments, depth + 1));
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc as std_mpsc;
+
+    #[test]
+    fn upload_dir_dispatch_stops_immediately_when_shared_closes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (tx, _rx) = std_mpsc::channel();
+        let shared = Arc::new(SftpShared::new_for_test(tx));
+
+        let files: Vec<(PathBuf, Vec<String>)> = (0..10)
+            .map(|i| (PathBuf::from(format!("f{i}.txt")), vec!["root".into()]))
+            .collect();
+
+        let dispatched = rt.block_on(async {
+            let mut count = 0usize;
+            dispatch_upload_dir_files(files, "/remote", &shared, |path, dir, permit| {
+                count += 1;
+                drop(permit);
+                if count == 2 {
+                    // Simulate closing the tab/window mid-folder-upload.
+                    shared.cancel_all();
+                }
+                (path, dir)
+            })
+            .await
+        });
+
+        assert!(shared.is_closed());
+        assert_eq!(
+            dispatched.len(),
+            2,
+            "dispatch loop must stop spawning further uploads as soon as SftpShared closes"
+        );
+        assert_eq!(dispatched[0].1, "/remote/root");
+        assert_eq!(dispatched[1].1, "/remote/root");
+
+        // Any newly registered cancel token on an already-closed SftpShared is cancelled immediately.
+        let late_cancel = Arc::new(AtomicBool::new(false));
+        shared.register_cancel(999, Arc::clone(&late_cancel));
+        assert!(late_cancel.load(Ordering::Relaxed));
+    }
 }

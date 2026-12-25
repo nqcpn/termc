@@ -84,17 +84,7 @@ impl TermcApp {
                 && !shortcut.mods.alt
                 && shortcut.key == KeyCode::Char('e')
             {
-                if self
-                    .window
-                    .tabs
-                    .active_pane()
-                    .is_some_and(|p| p.target.is_ssh())
-                {
-                    self.window.sftp_open = !self.window.sftp_open;
-                    if !self.window.sftp_open {
-                        self.window.viewport.request_focus();
-                    }
-                }
+                self.toggle_active_tab_sftp();
                 consumed = Some(shortcut);
                 break;
             }
@@ -139,6 +129,7 @@ impl TermcApp {
             // Ctrl+Tab / Ctrl+Shift+Tab -> Next / Previous tab
             if shortcut.mods.ctrl && !shortcut.mods.alt && shortcut.key == KeyCode::Named(Key::Tab)
             {
+                let _ = ui.take_key(Key::Tab);
                 if shortcut.mods.shift {
                     self.window.tabs.select_prev();
                 } else {

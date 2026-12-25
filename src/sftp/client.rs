@@ -17,8 +17,12 @@ use tokio::sync::mpsc as tokio_mpsc;
 use crate::session::ssh::SshClientHandler;
 
 use super::join_remote_path;
-use super::transfer::{download_task, upload_task};
-use super::types::{SftpEntry, SftpEntryKind, SftpEvent};
+use super::transfer::{
+    collect_remote_tree, download_task, stream_download_task, upload_dir_task, upload_task,
+};
+use super::types::{
+    RemoteEntryMetadata, RemoteTreeEntry, SftpEntry, SftpEntryKind, SftpEvent, StreamChunk,
+};
 
 /// How long a connect attempt waits for the SFTP subsystem handshake before
 /// reporting a timeout error.
@@ -55,7 +59,30 @@ enum SftpCommand {
         id: u64,
         local_path: PathBuf,
         remote_dir: String,
+        refresh_after: bool,
         cancel: Arc<AtomicBool>,
+    },
+    UploadDir {
+        local_root: PathBuf,
+        remote_dir: String,
+        refresh_after: bool,
+    },
+    StreamDownload {
+        id: u64,
+        remote_path: String,
+        display_name: String,
+        total_bytes: Option<u64>,
+        cancel: Arc<AtomicBool>,
+        chunk_tx: tokio_mpsc::Sender<StreamChunk>,
+    },
+    CollectTree {
+        remote_root: String,
+        root_name: String,
+        reply: std_mpsc::Sender<Result<Vec<RemoteTreeEntry>, String>>,
+    },
+    StatPath {
+        remote_path: String,
+        reply: std_mpsc::Sender<Result<RemoteEntryMetadata, String>>,
     },
     CancelTransfer(u64),
     Close,
@@ -65,16 +92,31 @@ enum SftpCommand {
 pub(super) struct SftpShared {
     event_tx: ParkMutex<std_mpsc::Sender<SftpEvent>>,
     cancels: ParkMutex<HashMap<u64, Arc<AtomicBool>>>,
+    closed: AtomicBool,
     on_event: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl SftpShared {
+    #[cfg(test)]
+    pub(super) fn new_for_test(event_tx: std_mpsc::Sender<SftpEvent>) -> Self {
+        Self {
+            event_tx: ParkMutex::new(event_tx),
+            cancels: ParkMutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+            on_event: Arc::new(|| {}),
+        }
+    }
+
     pub(super) fn emit(&self, event: SftpEvent) {
         let _ = self.event_tx.lock().send(event);
         (self.on_event)();
     }
 
-    fn register_cancel(&self, id: u64, cancel: Arc<AtomicBool>) {
+    pub(super) fn register_cancel(&self, id: u64, cancel: Arc<AtomicBool>) {
+        if self.is_closed() {
+            cancel.store(true, Ordering::Relaxed);
+            return;
+        }
         self.cancels.lock().insert(id, cancel);
     }
 
@@ -82,11 +124,112 @@ impl SftpShared {
         self.cancels.lock().remove(&id)
     }
 
-    fn cancel_all(&self) {
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn cancel_all(&self) {
+        self.closed.store(true, Ordering::Release);
         let map = std::mem::take(&mut *self.cancels.lock());
         for cancel in map.values() {
             cancel.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+/// Active streaming download returned by [`SftpTransferHandle::start_stream_download`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct StreamDownloadHandle {
+    pub cancel: Arc<AtomicBool>,
+    pub chunk_rx: tokio_mpsc::Receiver<StreamChunk>,
+}
+
+/// Cloneable, thread-safe handle for initiating streaming downloads or remote
+/// directory listings on an active [`SftpClient`] (used by outbound Windows
+/// OLE drag-and-drop).
+#[derive(Clone)]
+pub struct SftpTransferHandle {
+    cmd_tx: tokio_mpsc::UnboundedSender<SftpCommand>,
+    shared: Arc<SftpShared>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl SftpTransferHandle {
+    /// Start a streaming SFTP download backed by a bounded channel (8 chunks)
+    /// so backpressure from Windows Explorer never buffers huge files in RAM
+    /// and never blocks Tokio worker threads.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn start_stream_download(
+        &self,
+        remote_path: String,
+        display_name: String,
+        total_bytes: Option<u64>,
+    ) -> StreamDownloadHandle {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.shared.register_cancel(id, Arc::clone(&cancel));
+        let (chunk_tx, chunk_rx) = tokio_mpsc::channel(8);
+        if self
+            .cmd_tx
+            .send(SftpCommand::StreamDownload {
+                id,
+                remote_path,
+                display_name,
+                total_bytes,
+                cancel: Arc::clone(&cancel),
+                chunk_tx,
+            })
+            .is_err()
+        {
+            cancel.store(true, Ordering::Relaxed);
+            self.shared.take_cancel(id);
+        }
+        StreamDownloadHandle { cancel, chunk_rx }
+    }
+
+    /// Recursively enumerate a remote directory for outbound drag-and-drop,
+    /// waiting at most `timeout`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn collect_tree_blocking(
+        &self,
+        remote_root: String,
+        root_name: String,
+        timeout: Duration,
+    ) -> Result<Vec<RemoteTreeEntry>, String> {
+        let (tx, rx) = std_mpsc::channel();
+        self.cmd_tx
+            .send(SftpCommand::CollectTree {
+                remote_root,
+                root_name,
+                reply: tx,
+            })
+            .map_err(|_| "SFTP session is closed".to_string())?;
+        rx.recv_timeout(timeout)
+            .map_err(|_| "Timed out listing remote directory".to_string())?
+    }
+
+    /// Resolve target metadata for a remote path (following symlinks via `stat`),
+    /// waiting at most `timeout`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn stat_path_blocking(
+        &self,
+        remote_path: String,
+        timeout: Duration,
+    ) -> Result<RemoteEntryMetadata, String> {
+        let (tx, rx) = std_mpsc::channel();
+        self.cmd_tx
+            .send(SftpCommand::StatPath {
+                remote_path,
+                reply: tx,
+            })
+            .map_err(|_| "SFTP session is closed".to_string())?;
+        rx.recv_timeout(timeout)
+            .map_err(|_| "Timed out resolving remote path".to_string())?
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_closed(&self) -> bool {
+        self.cmd_tx.is_closed()
     }
 }
 
@@ -95,7 +238,7 @@ pub struct SftpClient {
     event_rx: ParkMutex<std_mpsc::Receiver<SftpEvent>>,
     cmd_tx: tokio_mpsc::UnboundedSender<SftpCommand>,
     shared: Arc<SftpShared>,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
 }
 
 impl SftpClient {
@@ -114,20 +257,32 @@ impl SftpClient {
         let shared = Arc::new(SftpShared {
             event_tx: ParkMutex::new(event_tx),
             cancels: ParkMutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
             on_event,
         });
+        let next_id = Arc::new(AtomicU64::new(1));
 
         let shared_task = Arc::clone(&shared);
+        let next_id_task = Arc::clone(&next_id);
         let rt = runtime.clone();
         runtime.spawn(async move {
-            run_client(handle, cmd_rx, rt, shared_task).await;
+            run_client(handle, cmd_rx, rt, shared_task, next_id_task).await;
         });
 
         Self {
             event_rx: ParkMutex::new(event_rx),
             cmd_tx,
             shared,
-            next_id: AtomicU64::new(1),
+            next_id,
+        }
+    }
+
+    /// Create a cloneable transfer handle suitable for outbound drag-and-drop.
+    pub fn transfer_handle(&self) -> SftpTransferHandle {
+        SftpTransferHandle {
+            cmd_tx: self.cmd_tx.clone(),
+            shared: Arc::clone(&self.shared),
+            next_id: Arc::clone(&self.next_id),
         }
     }
 
@@ -182,8 +337,20 @@ impl SftpClient {
         id
     }
 
-    /// Queue an upload. Returns the transfer id.
+    /// Queue an upload into `remote_dir` and refresh `remote_dir` upon completion.
     pub fn upload(&self, local_path: PathBuf, remote_dir: String) -> u64 {
+        self.upload_with_refresh(local_path, remote_dir, true)
+    }
+
+    /// Queue an upload into `remote_dir`, optionally reloading `remote_dir`
+    /// after completion (`false` when uploading into a subfolder row while
+    /// viewing its parent so the user is not navigated unexpectedly).
+    pub fn upload_with_refresh(
+        &self,
+        local_path: PathBuf,
+        remote_dir: String,
+        refresh_after: bool,
+    ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.shared.register_cancel(id, Arc::clone(&cancel));
@@ -191,9 +358,19 @@ impl SftpClient {
             id,
             local_path,
             remote_dir,
+            refresh_after,
             cancel,
         });
         id
+    }
+
+    /// Recursively upload a local directory into `remote_dir`.
+    pub fn upload_dir(&self, local_root: PathBuf, remote_dir: String, refresh_after: bool) {
+        self.send(SftpCommand::UploadDir {
+            local_root,
+            remote_dir,
+            refresh_after,
+        });
     }
 
     /// Request cancellation of an in-flight transfer.
@@ -233,6 +410,7 @@ async fn run_client(
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<SftpCommand>,
     runtime: tokio::runtime::Handle,
     shared: Arc<SftpShared>,
+    next_id: Arc<AtomicU64>,
 ) {
     let session = match open_sftp_session(handle).await {
         Ok(session) => Arc::new(session),
@@ -354,12 +532,94 @@ async fn run_client(
                 id,
                 local_path,
                 remote_dir,
+                refresh_after,
                 cancel,
             } => {
                 let session = Arc::clone(&session);
                 let shared = Arc::clone(&shared);
                 runtime.spawn(async move {
-                    upload_task(session, id, local_path, remote_dir, cancel, shared).await;
+                    upload_task(
+                        session,
+                        id,
+                        local_path,
+                        remote_dir,
+                        refresh_after,
+                        cancel,
+                        shared,
+                    )
+                    .await;
+                });
+            }
+            SftpCommand::UploadDir {
+                local_root,
+                remote_dir,
+                refresh_after,
+            } => {
+                let session = Arc::clone(&session);
+                let shared = Arc::clone(&shared);
+                let next_id = Arc::clone(&next_id);
+                let rt = runtime.clone();
+                runtime.spawn(async move {
+                    upload_dir_task(
+                        session,
+                        local_root,
+                        remote_dir,
+                        refresh_after,
+                        next_id,
+                        shared,
+                        rt,
+                    )
+                    .await;
+                });
+            }
+            SftpCommand::StreamDownload {
+                id,
+                remote_path,
+                display_name,
+                total_bytes,
+                cancel,
+                chunk_tx,
+            } => {
+                let session = Arc::clone(&session);
+                let shared = Arc::clone(&shared);
+                runtime.spawn(async move {
+                    stream_download_task(
+                        session,
+                        id,
+                        remote_path,
+                        display_name,
+                        total_bytes,
+                        cancel,
+                        chunk_tx,
+                        shared,
+                    )
+                    .await;
+                });
+            }
+            SftpCommand::CollectTree {
+                remote_root,
+                root_name,
+                reply,
+            } => {
+                let session = Arc::clone(&session);
+                runtime.spawn(async move {
+                    let result = collect_remote_tree(&session, &remote_root, &root_name).await;
+                    let _ = reply.send(result);
+                });
+            }
+            SftpCommand::StatPath { remote_path, reply } => {
+                let session = Arc::clone(&session);
+                runtime.spawn(async move {
+                    let result = session
+                        .metadata(remote_path.as_str())
+                        .await
+                        .map(|attrs| RemoteEntryMetadata {
+                            is_dir: attrs.is_dir(),
+                            size: attrs.size.unwrap_or(0),
+                            mtime: attrs.mtime.map(u64::from),
+                        })
+                        .map_err(|err| format!("stat {remote_path} failed: {err}"));
+                    let _ = reply.send(result);
                 });
             }
             SftpCommand::CancelTransfer(id) => {

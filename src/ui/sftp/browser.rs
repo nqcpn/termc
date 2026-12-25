@@ -1,7 +1,7 @@
 //! SFTP sidebar header, path input, breadcrumbs, status banners, sort bar,
 //! and directory listing rows.
 
-use cpui::{Color, IconName, Rect, Sizing, Ui};
+use cpui::{Color, CursorIcon, IconName, Rect, Sizing, Ui};
 
 use crate::sftp::{
     SftpEntry, SftpEntryKind, SftpSortKey, format_bytes, format_mtime, format_permissions,
@@ -9,6 +9,7 @@ use crate::sftp::{
 };
 use crate::ui::{ChromeColors, truncate_for_width};
 
+use super::drag::{DirRowHitRect, DragOutStep, UploadDropTarget};
 use super::{
     PaneSftpState, SftpSidebarAction, dialogs, horizontal_divider, open_download_dialog,
     open_upload_dialog, sidebar_icon_button,
@@ -229,16 +230,47 @@ fn sort_button(ui: &mut Ui<'_>, label: &str, key: SftpSortKey, state: &mut PaneS
     }
 }
 
-pub(super) fn render_file_list(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
+pub(super) fn render_file_list(
+    ui: &mut Ui<'_>,
+    state: &mut PaneSftpState,
+    hover_target: Option<&UploadDropTarget>,
+    sidebar_action: &mut Option<SftpSidebarAction>,
+) {
+    state.last_dir_row_rects.clear();
+
+    // Advance outbound drag-out gesture state machine before handling row clicks.
+    let (pointer, down, released, cancel, touch) = {
+        let input = ui.input();
+        (
+            input.pointer,
+            input.down,
+            input.released,
+            input.cancel,
+            input.touch,
+        )
+    };
+    if let DragOutStep::StartDrag(entry) = state.drag_out.update(pointer, down, released, cancel) {
+        *sidebar_action = Some(SftpSidebarAction::StartOutboundDrag(entry));
+    }
+    if state.drag_out.is_started() {
+        ui.set_cursor(CursorIcon::Grabbing);
+    }
+    let suppress_click = state.drag_out.take_suppress_click();
+
     if state.loading && state.entries.is_empty() {
-        ui.column()
+        let ((), resp) = ui
+            .column()
             .fill()
             .p(20)
             .items_center()
             .justify_center()
-            .children(|ui| {
+            .children_with_response(|ui| {
                 ui.text("Loading directory…").text_size(12).muted();
             });
+        state.last_file_list_rect = Some(resp.rect());
+        if let Some(target) = hover_target {
+            render_drop_zone_banner(ui, target);
+        }
         return;
     }
 
@@ -250,28 +282,84 @@ pub(super) fn render_file_list(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
     );
 
     if visible.is_empty() {
-        ui.column()
+        let mut container = ui
+            .column()
             .fill()
             .p(20)
+            .gap(6)
             .items_center()
-            .justify_center()
-            .children(|ui| {
-                ui.text("Empty directory").text_size(12).muted();
-            });
+            .justify_center();
+        if hover_target.is_some() {
+            container = container
+                .bg(ChromeColors::TAB_ACCENT.alpha(0.08))
+                .border(1, ChromeColors::TAB_ACCENT);
+        }
+        let ((), resp) = container.children_with_response(|ui| {
+            ui.text("Empty directory").text_size(12).muted();
+            ui.text("Drop files or folders here to upload")
+                .text_size(11)
+                .muted();
+        });
+        state.last_file_list_rect = Some(resp.rect());
+        if let Some(target) = hover_target {
+            render_drop_zone_banner(ui, target);
+        }
         return;
     }
 
     let mut row_action: Option<RowAction> = None;
+    let mut pressed_row: Option<SftpEntry> = None;
+    let mut dir_row_rects: Vec<DirRowHitRect> = Vec::new();
+    let highlight_list_bg = matches!(hover_target, Some(UploadDropTarget::CurrentDir { .. }));
+    let hovered_subdir = hover_target.and_then(UploadDropTarget::subdir_path);
 
-    ui.scroll().fill().py(4).gap(2).children(|ui| {
+    let mut scroll = ui.scroll().fill().py(4).gap(2);
+    if highlight_list_bg {
+        scroll = scroll
+            .bg(ChromeColors::TAB_ACCENT.alpha(0.06))
+            .border(1, ChromeColors::TAB_ACCENT.alpha(0.65));
+    }
+
+    let ((), list_resp) = scroll.children_with_response(|ui| {
         for entry in &visible {
+            let is_drop_folder = entry.kind == SftpEntryKind::Dir
+                && hovered_subdir == Some(entry.full_path.as_str());
             ui.key(&entry.full_path, |ui| {
-                if let Some(action) = render_file_row(ui, entry) {
+                let (act, row_rect, row_pressed) =
+                    render_file_row(ui, entry, is_drop_folder, suppress_click);
+                if entry.kind == SftpEntryKind::Dir {
+                    dir_row_rects.push(DirRowHitRect {
+                        name: entry.name.clone(),
+                        full_path: entry.full_path.clone(),
+                        rect: row_rect,
+                    });
+                }
+                if row_pressed {
+                    pressed_row = Some(entry.clone());
+                }
+                if let Some(action) = act {
                     row_action = Some(action);
                 }
             });
         }
     });
+
+    state.last_file_list_rect = Some(list_resp.rect());
+    state.last_dir_row_rects = dir_row_rects;
+
+    // Render drop-zone banner below the scroll area so hovering a file over the
+    // sidebar never shifts visible directory rows vertically under the pointer.
+    if let Some(target) = hover_target {
+        render_drop_zone_banner(ui, target);
+    }
+
+    if let Some(entry) = pressed_row
+        && !touch
+        && !state.has_open_modal()
+        && let Some(origin) = pointer
+    {
+        state.drag_out.on_row_pressed(entry, origin);
+    }
 
     if let Some(action) = row_action {
         match action {
@@ -283,8 +371,36 @@ pub(super) fn render_file_list(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
     }
 }
 
-fn render_file_row(ui: &mut Ui<'_>, entry: &SftpEntry) -> Option<RowAction> {
+fn render_drop_zone_banner(ui: &mut Ui<'_>, target: &UploadDropTarget) {
+    let label = target.banner_label();
+    ui.row()
+        .w_fill()
+        .px(10)
+        .py(6)
+        .gap(6)
+        .bg(ChromeColors::TAB_ACCENT.alpha(0.16))
+        .border(1, ChromeColors::TAB_ACCENT)
+        .items_center()
+        .children(|ui| {
+            ui.icon(IconName::Upload)
+                .size(13)
+                .text_color(ChromeColors::TAB_ACCENT);
+            ui.text(&label)
+                .text_size(11)
+                .font_semibold()
+                .text_color(ChromeColors::TEXT_PRIMARY)
+                .truncate();
+        });
+}
+
+fn render_file_row(
+    ui: &mut Ui<'_>,
+    entry: &SftpEntry,
+    is_drop_folder: bool,
+    suppress_click: bool,
+) -> (Option<RowAction>, Rect, bool) {
     let mut action = None;
+    let mut row_pressed = false;
     let (icon, icon_color) = match entry.kind {
         SftpEntryKind::Dir => (IconName::Folder, ChromeColors::TAB_ACCENT),
         SftpEntryKind::Symlink => (IconName::ExternalLink, Color::hex(0xc678dd)),
@@ -301,47 +417,66 @@ fn render_file_row(ui: &mut Ui<'_>, entry: &SftpEntry) -> Option<RowAction> {
     };
     let perms = format_permissions(entry.permissions);
 
-    ui.row()
+    let mut row = ui
+        .row()
         .w_fill()
         .h(34)
         .px(8)
         .gap(6)
         .hover(|s| s.bg(ChromeColors::TAB_INACTIVE_HOVER))
-        .items_center()
-        .children(|ui| {
-            // Clickable name + metadata region.
-            let row_resp = ui
-                .canvas(Sizing::FILL, 30)
-                .aria_label(&entry.name)
-                .paint(|p| {
-                    let (w, h) = p.size();
-                    p.icon(
-                        icon,
-                        Rect::new(0.0, (h - 14.0) * 0.5, 14.0, 14.0),
-                        icon_color,
-                    );
-                    let name_font = cpui::Font::ui(12.0);
-                    let meta_font = cpui::Font::ui(10.0);
-                    let avail = (w - 20.0).max(16.0);
-                    let name = truncate_for_width(&entry.name, avail, |s| p.measure(name_font, s));
-                    p.text(name_font, (20.0, 2.0), &name, ChromeColors::TEXT_PRIMARY);
-                    p.text(
-                        meta_font,
-                        (20.0, 17.0),
-                        &meta_text,
-                        ChromeColors::TEXT_MUTED,
-                    );
-                });
+        .items_center();
 
-            ui.tooltip(
-                &row_resp,
-                format_args!("{}\n{} · {}", entry.full_path, perms, meta_text),
-            );
+    if is_drop_folder {
+        row = row
+            .bg(ChromeColors::TAB_ACCENT.alpha(0.22))
+            .border(1, ChromeColors::TAB_ACCENT)
+            .rounded(4);
+    }
 
-            if row_resp.clicked() && entry.kind == SftpEntryKind::Dir {
-                action = Some(RowAction::OpenDir(entry.full_path.clone()));
-            }
+    let ((), row_container_resp) = row.children_with_response(|ui| {
+        // Clickable / draggable name + metadata region.
+        let row_resp = ui
+            .canvas(Sizing::FILL, 30)
+            .aria_label(&entry.name)
+            .paint(|p| {
+                let (w, h) = p.size();
+                p.icon(
+                    icon,
+                    Rect::new(0.0, (h - 14.0) * 0.5, 14.0, 14.0),
+                    icon_color,
+                );
+                let name_font = cpui::Font::ui(12.0);
+                let meta_font = cpui::Font::ui(10.0);
+                let avail = (w - 20.0).max(16.0);
+                let name = truncate_for_width(&entry.name, avail, |s| p.measure(name_font, s));
+                p.text(name_font, (20.0, 2.0), &name, ChromeColors::TEXT_PRIMARY);
+                p.text(
+                    meta_font,
+                    (20.0, 17.0),
+                    &meta_text,
+                    ChromeColors::TEXT_MUTED,
+                );
+            });
 
+        ui.tooltip(
+            &row_resp,
+            format_args!("{}\n{} · {}", entry.full_path, perms, meta_text),
+        );
+
+        if row_resp.pressed() && ui.input().pressed {
+            row_pressed = true;
+        }
+
+        if !suppress_click && row_resp.clicked() && entry.kind == SftpEntryKind::Dir {
+            action = Some(RowAction::OpenDir(entry.full_path.clone()));
+        }
+
+        if is_drop_folder {
+            ui.text("Drop here")
+                .text_size(10)
+                .font_semibold()
+                .text_color(ChromeColors::TAB_ACCENT);
+        } else {
             // Inline action buttons: Download (files), Rename, Delete.
             if entry.kind != SftpEntryKind::Dir
                 && sidebar_icon_button(ui, IconName::Download, "Download…", false)
@@ -354,9 +489,10 @@ fn render_file_row(ui: &mut Ui<'_>, entry: &SftpEntry) -> Option<RowAction> {
             if sidebar_icon_button(ui, IconName::Trash, "Delete", false) {
                 action = Some(RowAction::Delete(entry.clone()));
             }
-        });
+        }
+    });
 
-    action
+    (action, row_container_resp.rect(), row_pressed)
 }
 
 fn breadcrumb_segments(path: &str) -> Vec<(String, String)> {
