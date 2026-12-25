@@ -1903,8 +1903,11 @@ mod tests {
                         }
                     }
                 }
-                (count >= 100)
-                    .then(|| ((sum_x / count as f64) as f32, (sum_y / count as f64) as f32))
+                if count >= 100 {
+                    Some(((sum_x / count as f64) as f32, (sum_y / count as f64) as f32))
+                } else {
+                    None
+                }
             };
 
         // 3. Hover down the level-1 dropdown until an SSH group level-2 submenu opens outside x=220.
