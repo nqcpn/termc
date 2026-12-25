@@ -164,15 +164,17 @@ pub(crate) fn render_horizontal_group_pill(
 
 /// Attach the Edge-style right-click context menu for a tab group (Rename,
 /// 8-color swatch picker, New Tab in Group, Ungroup, Close Group) to `anchor`.
+///
+/// Returns `true` while the menu is open for this frame.
 pub(crate) fn render_group_context_menu(
     ui: &mut Ui<'_>,
     anchor: &cpui::Response,
     group: &TabGroupView,
     actions: &mut Vec<TitlebarAction>,
-) {
+) -> bool {
     let group_id = group.id;
     let current_color = group.color;
-    ui.context_menu(anchor).children(|ui| {
+    let menu_open = ui.context_menu(anchor).children(|ui| {
         if ui.menu_item("Rename Group…").icon(IconName::Edit).clicked() {
             actions.push(TitlebarAction::RequestEditGroup(group_id));
         }
@@ -209,6 +211,7 @@ pub(crate) fn render_group_context_menu(
             actions.push(TitlebarAction::CloseGroup(group_id));
         }
     });
+    menu_open.is_some()
 }
 
 /// Subtle accent color derived from a group's palette color for container borders/tints.

@@ -2,7 +2,7 @@
 //! modes, collapsible tab groups with signature vertical group-colored left guide bars,
 //! "+ New Tab" + SSH launcher dropdown, vertical drag reordering, and cross-window drop highlight.
 
-use cpui::{Color, Font, IconName, Rect, Scrollbar, Sizing, Ui};
+use cpui::{Align, Color, Font, IconName, Rect, Scrollbar, Sizing, Ui};
 
 use crate::profile::SshProfile;
 use crate::session::ShellProfile;
@@ -31,13 +31,34 @@ const RAIL_HEADER_HEIGHT: f32 = 36.0;
 const VERTICAL_TAB_ROW_HEIGHT: f32 = 32.0;
 const VERTICAL_GROUP_HEADER_HEIGHT: f32 = 28.0;
 
+/// Padding between the rail edge and the launcher rows / tab list contents.
+const RAIL_LIST_PADDING_X: f32 = 6.0;
+/// Compact icon-button width shared by the stacked "+ New Tab" row and the launcher
+/// dropdown row in collapsed 48px mode (x = 6..42 inside the rail, matching tab tiles).
+const RAIL_LAUNCHER_ICON_W: f32 = 36.0;
+/// Height of each stacked launcher row (same as a vertical tab row).
+const RAIL_LAUNCHER_ROW_H: f32 = 28.0;
+/// Vertical gap between the "+ New Tab" row and the launcher dropdown row.
+const RAIL_LAUNCHER_ROW_GAP: f32 = 3.0;
+
 /// Output produced by [`render_vertical_rail`] for a single frame.
+#[allow(dead_code)] // launcher rects are currently only consumed by layout tests
 pub struct VerticalRailOutput {
     pub actions: Vec<TitlebarAction>,
     pub tab_rects: Vec<(TabId, Rect)>,
     pub group_rects: Vec<(TabGroupId, Rect)>,
     pub pending_tab_grab: Option<(TabId, (f32, f32))>,
     pub rail_rect: Rect,
+    /// Screen-space rect of the "+ New Tab" button in the rail launcher row.
+    pub new_tab_button_rect: Option<Rect>,
+    /// Screen-space rect of the launcher dropdown (chevron) button in the rail launcher row.
+    pub launcher_button_rect: Option<Rect>,
+    /// Screen-space rect of the rail launcher row (the row directly below the bottom-most tab).
+    pub launcher_row_rect: Option<Rect>,
+    /// Screen-space rect of the rail's scrollable tab list viewport.
+    pub tab_list_rect: Option<Rect>,
+    /// True while any tab/group right-click context menu in the rail is open.
+    pub context_menu_open: bool,
 }
 
 /// Render the Edge-style Vertical Tabs Rail (expanded 220px or compact 48px icon rail).
@@ -58,6 +79,11 @@ pub fn render_vertical_rail(
     let mut tab_rects = Vec::with_capacity(tabs.len());
     let mut group_rects = Vec::with_capacity(groups.len());
     let mut pending_tab_grab = drag_ctx.pending_tab_grab;
+    let mut launcher_row_rect = None;
+    let mut new_tab_button_rect = None;
+    let mut launcher_button_rect = None;
+    let mut tab_list_rect = None;
+    let mut context_menu_open = false;
     let rail_width = if expanded_display {
         VERTICAL_RAIL_EXPANDED_WIDTH
     } else {
@@ -143,176 +169,181 @@ pub fn render_vertical_rail(
                     .bg(ChromeColors::BORDER.alpha(0.7))
                     .children(|_| {});
 
-                // Scrollable vertical list of tab groups & tabs.
-                ui.scroll()
+                // Scrollable vertical list of tab groups & tabs, followed directly on the next
+                // line by the "+ New Tab" / launcher row so it always sits immediately below
+                // the bottom-most tab and scrolls with the list.
+                let scroll_area = ui
+                    .scroll()
                     .flex_col()
                     .w_fill()
                     .h_fill()
-                    .px(6)
+                    .px(RAIL_LIST_PADDING_X)
                     .py(6)
                     .gap(3)
-                    .scrollbar(Scrollbar::Auto)
-                    .children(|ui| {
-                        let mut idx = 0usize;
-                        let mut vis_idx = 0usize;
-                        while idx < tabs.len() {
-                            if let Some(gid) = tabs[idx].group_id {
-                                let start = idx;
-                                while idx < tabs.len() && tabs[idx].group_id == Some(gid) {
-                                    idx += 1;
-                                }
-                                let group_slice = &tabs[start..idx];
-                                if let Some(group) = groups.iter().find(|g| g.id == gid) {
-                                    let is_drop_hovered = drag_hovered_group == Some(gid);
-                                    ui.key(("vgroup", gid), |ui| {
-                                        let grect = render_vertical_group_header(
-                                            ui,
-                                            group,
-                                            expanded_display,
-                                            is_drop_hovered,
-                                            &mut actions,
-                                        );
-                                        group_rects.push((gid, grect));
-                                    });
+                    .scrollbar(Scrollbar::Auto);
+                let (_, scroll_resp) = scroll_area.children_with_response(|ui| {
+                    let mut idx = 0usize;
+                    let mut vis_idx = 0usize;
+                    while idx < tabs.len() {
+                        if let Some(gid) = tabs[idx].group_id {
+                            let start = idx;
+                            while idx < tabs.len() && tabs[idx].group_id == Some(gid) {
+                                idx += 1;
+                            }
+                            let group_slice = &tabs[start..idx];
+                            if let Some(group) = groups.iter().find(|g| g.id == gid) {
+                                let is_drop_hovered = drag_hovered_group == Some(gid);
+                                ui.key(("vgroup", gid), |ui| {
+                                    let grect = render_vertical_group_header(
+                                        ui,
+                                        group,
+                                        expanded_display,
+                                        is_drop_hovered,
+                                        &mut actions,
+                                        &mut context_menu_open,
+                                    );
+                                    group_rects.push((gid, grect));
+                                });
 
-                                    let visible_members: Vec<(usize, &TabItemView)> = group_slice
-                                        .iter()
-                                        .filter(|t| !t.hidden)
-                                        .map(|t| {
-                                            let vi = vis_idx;
-                                            vis_idx += 1;
-                                            (vi, t)
-                                        })
-                                        .collect();
+                                let visible_members: Vec<(usize, &TabItemView)> = group_slice
+                                    .iter()
+                                    .filter(|t| !t.hidden)
+                                    .map(|t| {
+                                        let vi = vis_idx;
+                                        vis_idx += 1;
+                                        (vi, t)
+                                    })
+                                    .collect();
 
-                                    if !visible_members.is_empty() {
-                                        let group_color = Color::hex(group.color.hex());
-                                        if expanded_display {
-                                            // Signature Edge indented member container with crisp
-                                            // continuous vertical group-colored left guide bar.
-                                            ui.row().w_fill().pl(8).gap(6).children(|ui| {
-                                                ui.column().w(3).h_fill().py(2).children(|ui| {
-                                                    ui.row()
-                                                        .fill()
-                                                        .rounded(2)
-                                                        .bg(group_color)
-                                                        .children(|_| {});
-                                                });
-                                                ui.column().w_fill().gap(2).children(|ui| {
-                                                    for (vi, tab) in &visible_members {
-                                                        let is_dragged = active_drag
-                                                            .as_ref()
-                                                            .is_some_and(|d| d.tab_id == tab.id);
-                                                        let insert_edge =
-                                                            compute_vertical_insert_edge(
-                                                                *vi,
-                                                                visible_count,
-                                                                drag_ctx.incoming_drop_slot,
-                                                                reorder_preview,
-                                                            );
-                                                        ui.key(("vtab", tab.id), |ui| {
-                                                            let rect = render_vertical_tab_row(
-                                                                ui,
-                                                                tab,
-                                                                total_tab_count,
-                                                                can_drag_tabs,
-                                                                expanded_display,
-                                                                groups,
-                                                                Some(group_color),
-                                                                drag_ctx.other_windows,
-                                                                &mut pending_tab_grab,
-                                                                is_dragged,
-                                                                insert_edge,
-                                                                &mut actions,
-                                                            );
-                                                            tab_rects.push((tab.id, rect));
-                                                        });
-                                                    }
-                                                });
+                                if !visible_members.is_empty() {
+                                    let group_color = Color::hex(group.color.hex());
+                                    if expanded_display {
+                                        // Signature Edge indented member container with crisp
+                                        // continuous vertical group-colored left guide bar.
+                                        ui.row().w_fill().pl(8).gap(6).children(|ui| {
+                                            ui.column().w(3).h_fill().py(2).children(|ui| {
+                                                ui.row()
+                                                    .fill()
+                                                    .rounded(2)
+                                                    .bg(group_color)
+                                                    .children(|_| {});
                                             });
-                                        } else {
-                                            for (vi, tab) in &visible_members {
-                                                let is_dragged = active_drag
-                                                    .as_ref()
-                                                    .is_some_and(|d| d.tab_id == tab.id);
-                                                let insert_edge = compute_vertical_insert_edge(
-                                                    *vi,
-                                                    visible_count,
-                                                    drag_ctx.incoming_drop_slot,
-                                                    reorder_preview,
-                                                );
-                                                ui.key(("vtab", tab.id), |ui| {
-                                                    let rect = render_vertical_tab_row(
-                                                        ui,
-                                                        tab,
-                                                        total_tab_count,
-                                                        can_drag_tabs,
-                                                        expanded_display,
-                                                        groups,
-                                                        Some(group_color),
-                                                        drag_ctx.other_windows,
-                                                        &mut pending_tab_grab,
-                                                        is_dragged,
-                                                        insert_edge,
-                                                        &mut actions,
+                                            ui.column().w_fill().gap(2).children(|ui| {
+                                                for (vi, tab) in &visible_members {
+                                                    let is_dragged = active_drag
+                                                        .as_ref()
+                                                        .is_some_and(|d| d.tab_id == tab.id);
+                                                    let insert_edge = compute_vertical_insert_edge(
+                                                        *vi,
+                                                        visible_count,
+                                                        drag_ctx.incoming_drop_slot,
+                                                        reorder_preview,
                                                     );
-                                                    tab_rects.push((tab.id, rect));
-                                                });
-                                            }
+                                                    ui.key(("vtab", tab.id), |ui| {
+                                                        let rect = render_vertical_tab_row(
+                                                            ui,
+                                                            tab,
+                                                            total_tab_count,
+                                                            can_drag_tabs,
+                                                            expanded_display,
+                                                            groups,
+                                                            Some(group_color),
+                                                            drag_ctx.other_windows,
+                                                            &mut pending_tab_grab,
+                                                            is_dragged,
+                                                            insert_edge,
+                                                            &mut actions,
+                                                            &mut context_menu_open,
+                                                        );
+                                                        tab_rects.push((tab.id, rect));
+                                                    });
+                                                }
+                                            });
+                                        });
+                                    } else {
+                                        for (vi, tab) in &visible_members {
+                                            let is_dragged = active_drag
+                                                .as_ref()
+                                                .is_some_and(|d| d.tab_id == tab.id);
+                                            let insert_edge = compute_vertical_insert_edge(
+                                                *vi,
+                                                visible_count,
+                                                drag_ctx.incoming_drop_slot,
+                                                reorder_preview,
+                                            );
+                                            ui.key(("vtab", tab.id), |ui| {
+                                                let rect = render_vertical_tab_row(
+                                                    ui,
+                                                    tab,
+                                                    total_tab_count,
+                                                    can_drag_tabs,
+                                                    expanded_display,
+                                                    groups,
+                                                    Some(group_color),
+                                                    drag_ctx.other_windows,
+                                                    &mut pending_tab_grab,
+                                                    is_dragged,
+                                                    insert_edge,
+                                                    &mut actions,
+                                                    &mut context_menu_open,
+                                                );
+                                                tab_rects.push((tab.id, rect));
+                                            });
                                         }
                                     }
                                 }
-                            } else {
-                                let tab = &tabs[idx];
-                                idx += 1;
-                                if !tab.hidden {
-                                    let vi = vis_idx;
-                                    vis_idx += 1;
-                                    let is_dragged =
-                                        active_drag.as_ref().is_some_and(|d| d.tab_id == tab.id);
-                                    let insert_edge = compute_vertical_insert_edge(
-                                        vi,
-                                        visible_count,
-                                        drag_ctx.incoming_drop_slot,
-                                        reorder_preview,
+                            }
+                        } else {
+                            let tab = &tabs[idx];
+                            idx += 1;
+                            if !tab.hidden {
+                                let vi = vis_idx;
+                                vis_idx += 1;
+                                let is_dragged =
+                                    active_drag.as_ref().is_some_and(|d| d.tab_id == tab.id);
+                                let insert_edge = compute_vertical_insert_edge(
+                                    vi,
+                                    visible_count,
+                                    drag_ctx.incoming_drop_slot,
+                                    reorder_preview,
+                                );
+                                ui.key(("vtab", tab.id), |ui| {
+                                    let rect = render_vertical_tab_row(
+                                        ui,
+                                        tab,
+                                        total_tab_count,
+                                        can_drag_tabs,
+                                        expanded_display,
+                                        groups,
+                                        None,
+                                        drag_ctx.other_windows,
+                                        &mut pending_tab_grab,
+                                        is_dragged,
+                                        insert_edge,
+                                        &mut actions,
+                                        &mut context_menu_open,
                                     );
-                                    ui.key(("vtab", tab.id), |ui| {
-                                        let rect = render_vertical_tab_row(
-                                            ui,
-                                            tab,
-                                            total_tab_count,
-                                            can_drag_tabs,
-                                            expanded_display,
-                                            groups,
-                                            None,
-                                            drag_ctx.other_windows,
-                                            &mut pending_tab_grab,
-                                            is_dragged,
-                                            insert_edge,
-                                            &mut actions,
-                                        );
-                                        tab_rects.push((tab.id, rect));
-                                    });
-                                }
+                                    tab_rects.push((tab.id, rect));
+                                });
                             }
                         }
-                    });
+                    }
 
-                // Bottom divider + "+ New Tab" & SSH launcher dropdown footer.
-                ui.row()
-                    .w_fill()
-                    .h(1)
-                    .bg(ChromeColors::BORDER.alpha(0.8))
-                    .children(|_| {});
-
-                render_rail_launcher_footer(
-                    ui,
-                    expanded_display,
-                    available_shells,
-                    default_shell,
-                    ssh_profiles,
-                    &mut actions,
-                );
+                    // Edge-style stacked launcher rows on the lines directly below the
+                    // bottom-most tab item: "+ New Tab" first, then the launcher dropdown.
+                    let launcher = render_rail_launcher_rows(
+                        ui,
+                        expanded_display,
+                        available_shells,
+                        default_shell,
+                        ssh_profiles,
+                        &mut actions,
+                    );
+                    launcher_row_rect = Some(launcher.row_rect);
+                    new_tab_button_rect = Some(launcher.new_tab_rect);
+                    launcher_button_rect = Some(launcher.picker_rect);
+                });
+                tab_list_rect = Some(scroll_resp.rect());
             });
 
             // Right rail border (highlighted in accent color when receiving a cross-window drop).
@@ -336,6 +367,11 @@ pub fn render_vertical_rail(
         group_rects,
         pending_tab_grab,
         rail_rect: rail_resp.rect(),
+        new_tab_button_rect,
+        launcher_button_rect,
+        launcher_row_rect,
+        tab_list_rect,
+        context_menu_open,
     }
 }
 
@@ -446,6 +482,7 @@ fn render_vertical_group_header(
     expanded_display: bool,
     is_drop_hovered: bool,
     actions: &mut Vec<TitlebarAction>,
+    context_menu_open: &mut bool,
 ) -> Rect {
     let group_color = Color::hex(group.color.hex());
     let trimmed = group.name.trim().to_string();
@@ -581,7 +618,7 @@ fn render_vertical_group_header(
         actions.push(TitlebarAction::ToggleGroupCollapsed(group.id));
     }
 
-    render_group_context_menu(ui, &resp, group, actions);
+    *context_menu_open |= render_group_context_menu(ui, &resp, group, actions);
 
     resp.rect()
 }
@@ -600,6 +637,7 @@ fn render_vertical_tab_row(
     is_dragged: bool,
     insert_edge: Option<InsertEdge>,
     actions: &mut Vec<TitlebarAction>,
+    context_menu_open: &mut bool,
 ) -> Rect {
     let tag_color = tab.color.map(|c| Color::hex(c.hex()));
     let tint = tag_color.or(group_accent);
@@ -856,7 +894,7 @@ fn render_vertical_tab_row(
         });
 
     if let Some(body_resp) = body_resp_out {
-        render_tab_context_menu(
+        *context_menu_open |= render_tab_context_menu(
             ui,
             &body_resp,
             tab,
@@ -901,152 +939,129 @@ fn attach_vertical_drag_source(
     });
 }
 
-fn render_rail_launcher_footer(
+/// Screen-space rects captured from [`render_rail_launcher_rows`].
+#[allow(dead_code)] // currently only consumed by layout tests
+struct RailLauncherRects {
+    row_rect: Rect,
+    new_tab_rect: Rect,
+    picker_rect: Rect,
+}
+
+/// Render the Edge-style stacked launcher rows directly below the bottom-most vertical tab:
+///
+/// - Row 1: "+ New Tab" — compact 36px icon button in collapsed 48px mode (x = 6..42,
+///   matching the compact tab tiles); full-width bar in expanded 220px mode showing the
+///   `+` icon at the same left X plus a "New Tab" label.
+/// - Row 2: launcher dropdown (chevron) — compact 36px icon button at the exact same
+///   horizontal alignment in collapsed mode; full-width bar directly beneath row 1 in
+///   expanded mode showing the chevron at the same left X plus a concise label.
+///
+/// Both rows keep the icon at the same left X in both modes, so expanding/collapsing
+/// widens the bars without any horizontal icon jump or overflow past the 48px rail.
+fn render_rail_launcher_rows(
     ui: &mut Ui<'_>,
     expanded_display: bool,
     available_shells: &[ShellProfile],
     default_shell: &ShellProfile,
     ssh_profiles: &[SshProfile],
     actions: &mut Vec<TitlebarAction>,
-) {
-    if expanded_display {
-        ui.row()
-            .w_fill()
-            .h(38)
-            .px(6)
-            .gap(4)
-            .items_center()
-            .children(|ui| {
-                let new_tab = ui
-                    .canvas(Sizing::FILL, 28)
-                    .aria_label("New Tab")
-                    .paint(|p| {
-                        let (w, h) = p.size();
-                        let hovered = p.response().hovered();
-                        let bg = if hovered {
-                            ChromeColors::TAB_INACTIVE_HOVER
-                        } else {
-                            ChromeColors::TAB_INACTIVE_BG
-                        };
-                        p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
-                        let fg = if hovered {
-                            ChromeColors::TEXT_PRIMARY
-                        } else {
-                            ChromeColors::TEXT_MUTED
-                        };
-                        p.icon(
-                            IconName::Plus,
-                            Rect::new(9.0, (h - 13.0) * 0.5, 13.0, 13.0),
-                            fg,
-                        );
-                        let font = Font::ui(12.0);
-                        p.text(font, (28.0, (h - 15.0) * 0.5), "New Tab", fg);
-                    });
-                ui.tooltip(
-                    &new_tab,
-                    format_args!("New {} (Ctrl+Shift+T)", default_shell.name),
-                );
-                if new_tab.clicked() {
-                    actions.push(TitlebarAction::NewDefaultTab);
-                }
-
-                let picker = ui
-                    .canvas(28, 28)
-                    .aria_label("Select Shell or SSH Profile")
-                    .paint(|p| {
-                        let (w, h) = p.size();
-                        let hovered = p.response().hovered();
-                        let bg = if hovered {
-                            ChromeColors::TAB_INACTIVE_HOVER
-                        } else {
-                            ChromeColors::TAB_INACTIVE_BG
-                        };
-                        p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
-                        let fg = if hovered {
-                            ChromeColors::TEXT_PRIMARY
-                        } else {
-                            ChromeColors::TEXT_MUTED
-                        };
-                        p.icon(
-                            IconName::ChevronDown,
-                            Rect::new((w - 13.0) * 0.5, (h - 13.0) * 0.5, 13.0, 13.0),
-                            fg,
-                        );
-                    });
-                ui.tooltip(&picker, "New Tab with Shell or SSH…");
-                ui.dropdown_menu(&picker).children(|ui| {
-                    launcher_menu::render_launcher_dropdown(
-                        ui,
-                        available_shells,
-                        default_shell,
-                        ssh_profiles,
-                        actions,
-                    );
-                });
-            });
+) -> RailLauncherRects {
+    let mut new_tab_rect = Rect::default();
+    let mut picker_rect = Rect::default();
+    let button_w = if expanded_display {
+        Sizing::FILL
     } else {
-        ui.column()
-            .w_fill()
-            .px(6)
-            .py(6)
-            .gap(4)
-            .items_center()
-            .children(|ui| {
-                let plus = ui.canvas(36, 26).aria_label("New Tab").paint(|p| {
+        Sizing::Fixed(RAIL_LAUNCHER_ICON_W)
+    };
+    // Left inset of the icon inside each row: 9px from the row's left edge in BOTH modes,
+    // which keeps the icon at the same rail X (6 + 9 = 15) as the bar widens.
+    const ICON_INSET_X: f32 = 9.0;
+
+    let (_, column_resp) = ui
+        .column()
+        .w_fill()
+        .gap(RAIL_LAUNCHER_ROW_GAP)
+        .children_with_response(|ui| {
+            // Row 1: "+ New Tab".
+            let new_tab = ui
+                .canvas(button_w, RAIL_LAUNCHER_ROW_H as u32)
+                .aria_label("New Tab")
+                .paint(|p| {
                     let (w, h) = p.size();
                     let hovered = p.response().hovered();
-                    if hovered {
-                        p.rounded(
-                            Rect::new(0.0, 0.0, w, h),
-                            6.0,
-                            ChromeColors::TAB_INACTIVE_HOVER,
-                        );
-                    }
+                    let bg = if hovered {
+                        ChromeColors::TAB_INACTIVE_HOVER
+                    } else {
+                        ChromeColors::TAB_INACTIVE_BG
+                    };
+                    p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
                     let fg = if hovered {
                         ChromeColors::TEXT_PRIMARY
                     } else {
                         ChromeColors::TEXT_MUTED
                     };
+                    let icon_size = 13.0;
                     p.icon(
                         IconName::Plus,
-                        Rect::new((w - 13.0) * 0.5, (h - 13.0) * 0.5, 13.0, 13.0),
+                        Rect::new(ICON_INSET_X, (h - icon_size) * 0.5, icon_size, icon_size),
                         fg,
                     );
+                    if expanded_display {
+                        let font = Font::ui(12.0);
+                        p.text(font, (ICON_INSET_X + 20.0, (h - 15.0) * 0.5), "New Tab", fg);
+                    }
                 });
-                ui.tooltip(
-                    &plus,
-                    format_args!("New {} (Ctrl+Shift+T)", default_shell.name),
-                );
-                if plus.clicked() {
-                    actions.push(TitlebarAction::NewDefaultTab);
-                }
+            new_tab_rect = new_tab.rect();
+            ui.tooltip(
+                &new_tab,
+                format_args!("New {} (Ctrl+Shift+T)", default_shell.name),
+            );
+            if new_tab.clicked() {
+                actions.push(TitlebarAction::NewDefaultTab);
+            }
 
-                let picker = ui
-                    .canvas(36, 22)
-                    .aria_label("Select Shell or SSH Profile")
-                    .paint(|p| {
-                        let (w, h) = p.size();
-                        let hovered = p.response().hovered();
-                        if hovered {
-                            p.rounded(
-                                Rect::new(0.0, 0.0, w, h),
-                                6.0,
-                                ChromeColors::TAB_INACTIVE_HOVER,
-                            );
-                        }
-                        let fg = if hovered {
-                            ChromeColors::TEXT_PRIMARY
-                        } else {
-                            ChromeColors::TEXT_MUTED
-                        };
-                        p.icon(
-                            IconName::ChevronDown,
-                            Rect::new((w - 12.0) * 0.5, (h - 12.0) * 0.5, 12.0, 12.0),
+            // Row 2: launcher dropdown (shell / SSH profiles).
+            let picker = ui
+                .canvas(button_w, RAIL_LAUNCHER_ROW_H as u32)
+                .aria_label("Select Shell or SSH Profile")
+                .paint(|p| {
+                    let (w, h) = p.size();
+                    let hovered = p.response().hovered();
+                    let bg = if hovered {
+                        ChromeColors::TAB_INACTIVE_HOVER
+                    } else {
+                        ChromeColors::TAB_INACTIVE_BG
+                    };
+                    p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
+                    let fg = if hovered {
+                        ChromeColors::TEXT_PRIMARY
+                    } else {
+                        ChromeColors::TEXT_MUTED
+                    };
+                    let icon_size = 13.0;
+                    p.icon(
+                        IconName::ChevronDown,
+                        Rect::new(ICON_INSET_X, (h - icon_size) * 0.5, icon_size, icon_size),
+                        fg,
+                    );
+                    if expanded_display {
+                        let font = Font::ui(12.0);
+                        p.text(
+                            font,
+                            (ICON_INSET_X + 20.0, (h - 15.0) * 0.5),
+                            "New Session",
                             fg,
                         );
-                    });
-                ui.tooltip(&picker, "New Tab with Shell or SSH…");
-                ui.dropdown_menu(&picker).children(|ui| {
+                    }
+                });
+            picker_rect = picker.rect();
+            ui.tooltip(&picker, "New Tab with Shell or SSH…");
+            // Always open downward from the trigger's start so the menu never covers the
+            // chevron row itself in either rail mode.
+            ui.dropdown_menu(&picker)
+                .side(cpui::Side::Bottom)
+                .align(Align::Start)
+                .children(|ui| {
                     launcher_menu::render_launcher_dropdown(
                         ui,
                         available_shells,
@@ -1055,6 +1070,378 @@ fn render_rail_launcher_footer(
                         actions,
                     );
                 });
+        });
+
+    RailLauncherRects {
+        row_rect: column_resp.rect(),
+        new_tab_rect,
+        picker_rect,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use cpui::{App, Context, Offscreen, Theme};
+
+    use crate::tabs::TabColor;
+
+    fn make_tab(id: u64, title: &str, active: bool) -> TabItemView {
+        TabItemView {
+            id: TabId(id),
+            title: title.to_string(),
+            detail: title.to_string(),
+            color: None,
+            group_id: None,
+            is_ssh: false,
+            active,
+            alive: true,
+            connecting: false,
+            hidden: false,
+        }
+    }
+
+    fn shell() -> ShellProfile {
+        ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        }
+    }
+
+    #[derive(Default)]
+    struct Captured {
+        rail_rect: Rect,
+        tab_rects: Vec<(TabId, Rect)>,
+        new_tab_rect: Option<Rect>,
+        launcher_rect: Option<Rect>,
+        launcher_row_rect: Option<Rect>,
+        tab_list_rect: Option<Rect>,
+        actions: Vec<TitlebarAction>,
+    }
+
+    struct RailHarness {
+        tabs: Vec<TabItemView>,
+        groups: Vec<TabGroupView>,
+        expanded: bool,
+        collapsed_pinned: bool,
+        shell: ShellProfile,
+        captured: Rc<RefCell<Captured>>,
+    }
+
+    impl App for RailHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.column().fill().children(|ui| {
+                let drag_ctx = TitlebarDragContext::default();
+                let out = render_vertical_rail(
+                    ui,
+                    &self.tabs,
+                    &self.groups,
+                    self.collapsed_pinned,
+                    self.expanded,
+                    false,
+                    &drag_ctx,
+                    std::slice::from_ref(&self.shell),
+                    &self.shell,
+                    &[],
+                );
+                let mut cap = self.captured.borrow_mut();
+                cap.rail_rect = out.rail_rect;
+                cap.tab_rects = out.tab_rects;
+                cap.new_tab_rect = out.new_tab_button_rect;
+                cap.launcher_rect = out.launcher_button_rect;
+                cap.launcher_row_rect = out.launcher_row_rect;
+                cap.tab_list_rect = out.tab_list_rect;
+                cap.actions.extend(out.actions);
             });
+        }
+    }
+
+    fn sample_tabs() -> Vec<TabItemView> {
+        vec![
+            make_tab(1, "PowerShell", true),
+            make_tab(2, "Bash", false),
+            make_tab(3, "Logs", false),
+        ]
+    }
+
+    fn render(
+        captured: Rc<RefCell<Captured>>,
+        tabs: Vec<TabItemView>,
+        expanded: bool,
+    ) -> (Offscreen, Context) {
+        let mut app = RailHarness {
+            tabs,
+            groups: Vec::new(),
+            expanded,
+            collapsed_pinned: !expanded,
+            shell: shell(),
+            captured,
+        };
+        let mut target = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        (target, ctx)
+    }
+
+    #[test]
+    fn vertical_rail_launcher_rows_stack_below_bottom_tab_in_both_modes() {
+        for expanded in [true, false] {
+            let cap = Rc::new(RefCell::new(Captured::default()));
+            let (_target, _ctx) = render(cap.clone(), sample_tabs(), expanded);
+            let cap = cap.borrow();
+
+            assert_eq!(cap.tab_rects.len(), 3, "expanded={expanded}");
+            let bottom_tab = cap
+                .tab_rects
+                .iter()
+                .map(|(_, r)| r.y + r.h)
+                .fold(f32::MIN, f32::max);
+            let rows = cap.launcher_row_rect.expect("launcher rows rect");
+            let list = cap.tab_list_rect.expect("tab list rect");
+            let plus = cap.new_tab_rect.expect("new tab button rect");
+            let picker = cap.launcher_rect.expect("launcher button rect");
+
+            // Row 1 ("+ New Tab") sits on the next line right below the bottom-most tab.
+            assert!(
+                plus.y >= bottom_tab - 0.5,
+                "expanded={expanded}: plus row y {} must be at/below bottom tab {}",
+                plus.y,
+                bottom_tab
+            );
+            assert!(
+                plus.y - bottom_tab <= 12.0,
+                "expanded={expanded}: plus row y {} should sit on the next line after bottom tab {}",
+                plus.y,
+                bottom_tab
+            );
+            // Row 2 (launcher dropdown) sits directly below row 1, stacked vertically.
+            assert!(
+                picker.y >= plus.y + plus.h - 0.5,
+                "expanded={expanded}: picker row y {} must be below plus row bottom {}",
+                picker.y,
+                plus.y + plus.h
+            );
+            assert!(
+                picker.y - (plus.y + plus.h) <= 12.0,
+                "expanded={expanded}: picker row should sit directly below the plus row"
+            );
+            // Both rows are horizontally aligned (same left X and width).
+            assert!((plus.x - picker.x).abs() < 0.5, "expanded={expanded}");
+            assert!((plus.w - picker.w).abs() < 0.5, "expanded={expanded}");
+            assert!((plus.h - RAIL_LAUNCHER_ROW_H).abs() < 0.5);
+            assert!((picker.h - RAIL_LAUNCHER_ROW_H).abs() < 0.5);
+            // Both rows are inside the scrollable tab list viewport.
+            assert!(plus.y >= rows.y - 0.5);
+            assert!(picker.y + picker.h <= rows.y + rows.h + 0.5);
+            assert!(rows.y + rows.h <= list.y + list.h + 0.5);
+            // Neither row overflows the rail horizontally (right border sits at w - 1).
+            assert!(
+                plus.x + plus.w <= cap.rail_rect.x + cap.rail_rect.w - 1.0,
+                "expanded={expanded}: plus {:?} must fit inside rail {:?}",
+                plus,
+                cap.rail_rect
+            );
+            assert!(
+                picker.x + picker.w <= cap.rail_rect.x + cap.rail_rect.w - 1.0,
+                "expanded={expanded}: picker {:?} must fit inside rail {:?}",
+                picker,
+                cap.rail_rect
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_rail_launcher_rows_share_x_and_expand_without_icon_jump() {
+        let expanded_cap = Rc::new(RefCell::new(Captured::default()));
+        let (_t1, _c1) = render(expanded_cap.clone(), sample_tabs(), true);
+        let collapsed_cap = Rc::new(RefCell::new(Captured::default()));
+        let (_t2, _c2) = render(collapsed_cap.clone(), sample_tabs(), false);
+
+        let e = expanded_cap.borrow();
+        let c = collapsed_cap.borrow();
+
+        let e_rail = e.rail_rect;
+        let c_rail = c.rail_rect;
+        assert!((e_rail.w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5);
+        assert!((c_rail.w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5);
+
+        let e_plus = e.new_tab_rect.unwrap();
+        let e_picker = e.launcher_rect.unwrap();
+        let c_plus = c.new_tab_rect.unwrap();
+        let c_picker = c.launcher_rect.unwrap();
+
+        // Row 1 and Row 2 keep identical left X and width within each mode, so the icon
+        // (drawn at a fixed 9px inset) never jumps horizontally.
+        for (name, plus, picker) in [
+            ("expanded", e_plus, e_picker),
+            ("collapsed", c_plus, c_picker),
+        ] {
+            assert!(
+                (plus.x - picker.x).abs() < 0.5,
+                "{name}: plus/picker x mismatch"
+            );
+            assert!(
+                (plus.w - picker.w).abs() < 0.5,
+                "{name}: plus/picker width mismatch"
+            );
+        }
+        // Left X is the same in expanded and collapsed modes (the 6px list padding).
+        assert!((e_plus.x - c_plus.x).abs() < 0.5);
+        assert!((e_picker.x - c_picker.x).abs() < 0.5);
+        assert!((e_plus.x - RAIL_LIST_PADDING_X).abs() < 0.5);
+        assert!((c_plus.x - RAIL_LIST_PADDING_X).abs() < 0.5);
+
+        // Collapsed: compact 36px icon buttons matching the compact tab tile width,
+        // fitting exactly inside the 48px rail (6..42) with zero overflow.
+        assert_eq!(c_rail.w, VERTICAL_RAIL_COLLAPSED_WIDTH);
+        assert_eq!(c_plus.w, RAIL_LAUNCHER_ICON_W);
+        assert_eq!(c_picker.w, RAIL_LAUNCHER_ICON_W);
+        assert_eq!(c_plus.x + c_plus.w, 42.0);
+        assert!(c_plus.x + c_plus.w <= c_rail.x + c_rail.w - 1.0);
+        assert!(c_picker.x + c_picker.w <= c_rail.x + c_rail.w - 1.0);
+
+        // Expanded: both rows grow into full-width bars spanning the list content width
+        // (rail width - 1px border - 2 * 6px list padding).
+        let expected_expanded_w = VERTICAL_RAIL_EXPANDED_WIDTH - 1.0 - 2.0 * RAIL_LIST_PADDING_X;
+        assert!(
+            (e_plus.w - expected_expanded_w).abs() < 1.0,
+            "plus w = {}",
+            e_plus.w
+        );
+        assert!(
+            (e_picker.w - expected_expanded_w).abs() < 1.0,
+            "picker w = {}",
+            e_picker.w
+        );
+        assert!(e_picker.w > c_picker.w);
+
+        // Stacking order: "+ New Tab" always above the launcher dropdown, in both modes.
+        assert!(e_picker.y > e_plus.y + e_plus.h - 0.5);
+        assert!(c_picker.y > c_plus.y + c_plus.h - 0.5);
+    }
+
+    #[test]
+    fn vertical_rail_launcher_buttons_emit_actions_when_clicked() {
+        for expanded in [true, false] {
+            let cap = Rc::new(RefCell::new(Captured::default()));
+            let mut app = RailHarness {
+                tabs: sample_tabs(),
+                groups: Vec::new(),
+                expanded,
+                collapsed_pinned: !expanded,
+                shell: shell(),
+                captured: cap.clone(),
+            };
+            let mut target = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
+            let mut ctx = Context::new(Theme::dark());
+            ctx.frame(&mut target, &mut app);
+            let plus = cap.borrow().new_tab_rect.expect("plus rect");
+            let picker = cap.borrow().launcher_rect.expect("picker rect");
+
+            let click = |ctx: &mut Context,
+                         target: &mut Offscreen,
+                         app: &mut RailHarness,
+                         x: f32,
+                         y: f32| {
+                ctx.input.pointer = Some((x, y));
+                ctx.input.pressed = true;
+                ctx.input.down = true;
+                ctx.frame(target, app);
+                ctx.input.pressed = false;
+                ctx.input.released = true;
+                ctx.input.down = false;
+                ctx.frame(target, app);
+                ctx.input.released = false;
+                ctx.frame(target, app);
+            };
+
+            // Click "+" -> NewDefaultTab.
+            click(
+                &mut ctx,
+                &mut target,
+                &mut app,
+                plus.x + plus.w * 0.5,
+                plus.y + plus.h * 0.5,
+            );
+            assert!(
+                cap.borrow()
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, TitlebarAction::NewDefaultTab)),
+                "expanded={expanded}: clicking + should emit NewDefaultTab"
+            );
+
+            // Click the launcher row -> opens the dropdown menu below the trigger; clicking
+            // an item emits OpenProfilesManager.
+            let chevron = (picker.x + picker.w * 0.5, picker.y + picker.h * 0.5);
+            let mut opened = false;
+            'outer: for step in 0..30 {
+                let dy = picker.y + picker.h + 8.0 + step as f32 * 6.0;
+                for dx in [10.0f32, 30.0, 60.0, 120.0, 200.0] {
+                    click(&mut ctx, &mut target, &mut app, chevron.0, chevron.1);
+                    let before = cap.borrow().actions.len();
+                    click(&mut ctx, &mut target, &mut app, picker.x + dx, dy);
+                    let hit = cap.borrow().actions[before..]
+                        .iter()
+                        .any(|a| matches!(a, TitlebarAction::OpenProfilesManager));
+                    if hit {
+                        opened = true;
+                        break 'outer;
+                    }
+                }
+            }
+            assert!(
+                opened,
+                "expanded={expanded}: launcher dropdown should open from the launcher row and be clickable"
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_rail_launcher_follows_grouped_bottom_tab() {
+        let gid = TabGroupId(7);
+        for expanded in [true, false] {
+            let cap = Rc::new(RefCell::new(Captured::default()));
+            let mut g1 = make_tab(1, "API", true);
+            g1.group_id = Some(gid);
+            let mut g2 = make_tab(2, "DB", false);
+            g2.group_id = Some(gid);
+            let mut app = RailHarness {
+                tabs: vec![g1, g2],
+                groups: vec![TabGroupView {
+                    id: gid,
+                    name: "Prod".to_string(),
+                    color: TabColor::Green,
+                    collapsed: false,
+                    tab_count: 2,
+                    contains_active: true,
+                }],
+                expanded,
+                collapsed_pinned: !expanded,
+                shell: shell(),
+                captured: cap.clone(),
+            };
+            let mut target = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
+            let mut ctx = Context::new(Theme::dark());
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            let cap = cap.borrow();
+            assert_eq!(cap.tab_rects.len(), 2);
+            let bottom_tab = cap
+                .tab_rects
+                .iter()
+                .map(|(_, r)| r.y + r.h)
+                .fold(f32::MIN, f32::max);
+            let row = cap.launcher_row_rect.expect("launcher row");
+            assert!(row.y >= bottom_tab - 0.5);
+            assert!(row.y - bottom_tab <= 12.0);
+        }
     }
 }

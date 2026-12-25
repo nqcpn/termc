@@ -182,7 +182,16 @@ impl TermcApp {
     pub(super) fn sync_vertical_rail_hover_peek(&mut self, ui: &Ui<'_>) {
         if !self.window.vertical_tabs || !self.window.vertical_rail_collapsed {
             self.window.vertical_rail_hover_peek = false;
+            self.window.vertical_rail_expanded_menu_open = false;
             self.window.suppress_hover_peek_until_exit = false;
+            return;
+        }
+        // Keep the hover-peek rail (and therefore the menu host containing the open
+        // tab/group context menu) alive while the pointer moves onto the menu items.
+        // Only menus opened from the expanded (peek overlay) render need this: collapsing
+        // to the inline compact rail would unmount the overlay and close the menu.
+        if self.window.vertical_rail_expanded_menu_open {
+            self.window.vertical_rail_hover_peek = true;
             return;
         }
         let (_, win_h) = ui.window_size();
@@ -293,6 +302,7 @@ impl TermcApp {
         self.window.group_header_rects = out.group_rects;
         self.window.pending_tab_grab = out.pending_tab_grab;
         self.window.vertical_rail_rect = Some(out.rail_rect);
+        self.window.vertical_rail_expanded_menu_open = out.context_menu_open && expanded_display;
 
         self.handle_titlebar_actions(out.actions, ui);
     }

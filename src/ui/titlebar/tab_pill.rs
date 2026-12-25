@@ -240,6 +240,8 @@ pub(crate) fn render_tab_pill(
 
 /// Attach the right-click context menu (Rename, Color swatches, Edge-style Tab
 /// Group actions, window actions, Close) to `anchor`.
+///
+/// Returns `true` while the menu is open for this frame.
 pub(crate) fn render_tab_context_menu(
     ui: &mut Ui<'_>,
     anchor: &cpui::Response,
@@ -248,8 +250,8 @@ pub(crate) fn render_tab_context_menu(
     groups: &[TabGroupView],
     other_windows: &[WindowTargetView],
     actions: &mut Vec<TitlebarAction>,
-) {
-    ui.context_menu(anchor).children(|ui| {
+) -> bool {
+    let menu_open = ui.context_menu(anchor).children(|ui| {
         if ui.menu_item("Rename…").icon(IconName::Edit).clicked() {
             actions.push(TitlebarAction::RequestRenameTab(tab.id));
         }
@@ -376,6 +378,7 @@ pub(crate) fn render_tab_context_menu(
             actions.push(TitlebarAction::CloseAllTabs);
         }
     });
+    menu_open.is_some()
 }
 
 /// Return a cached 16×16 anti-aliased circular swatch [`Bitmap`] for `color`.

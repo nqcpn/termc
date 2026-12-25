@@ -132,6 +132,10 @@ struct WindowState {
     vertical_rail_collapsed: bool,
     /// Transient hover-peek expansion while `vertical_rail_collapsed` is true.
     vertical_rail_hover_peek: bool,
+    /// True while a tab/group right-click context menu opened from the EXPANDED (hover-peek
+    /// overlay) rail is open; keeps hover-peek expanded so the menu host stays mounted while
+    /// the pointer is on the menu items outside the rail band.
+    vertical_rail_expanded_menu_open: bool,
     /// Suppresses immediate hover-peek right after clicking Collapse until pointer exits.
     suppress_hover_peek_until_exit: bool,
     viewport: ViewportState,
@@ -164,6 +168,7 @@ impl WindowState {
             vertical_tabs: false,
             vertical_rail_collapsed: false,
             vertical_rail_hover_peek: false,
+            vertical_rail_expanded_menu_open: false,
             suppress_hover_peek_until_exit: false,
             viewport: ViewportState::new(),
             overlays: OverlayState::default(),
@@ -1455,6 +1460,203 @@ mod tests {
         app.window.tabs.close_all();
         assert_eq!(c1.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(c2.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offscreen_context_menu_stays_open_when_pointer_leaves_tab_area() {
+        // Covers horizontal titlebar, expanded vertical rail, and collapsed vertical rail
+        // hover-peek: moving the pointer off the tab (e.g. onto menu items or the terminal
+        // area) must never auto-close the tab/group right-click context menu.
+        for mode in 0..4 {
+            let mut app = TermcApp::new();
+            app.window.initialized = true;
+            app.window.vertical_tabs = mode != 0;
+            app.window.vertical_rail_collapsed = mode >= 2;
+            let shell = ShellProfile {
+                id: "pwsh".to_string(),
+                name: "PowerShell".to_string(),
+                program: "pwsh".to_string(),
+                args: Vec::new(),
+                cwd: None,
+            };
+            let (b1, _, _) = TrackingBackend::new();
+            let (b2, _, _) = TrackingBackend::new();
+            let t1 = app.window.tabs.add_tab(
+                shell.clone(),
+                TerminalState::new("Tab 1".to_string(), GridSize::new(80, 24), b1),
+            );
+            let _t2 = app.window.tabs.add_tab(
+                shell.clone(),
+                TerminalState::new("Tab 2".to_string(), GridSize::new(80, 24), b2),
+            );
+            let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+            let mut ctx =
+                Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+            ctx.frame(&mut target, &mut app);
+            if app.window.vertical_rail_collapsed {
+                // Hover into the collapsed rail to trigger peek expansion.
+                ctx.input.pointer = Some((20.0, 150.0));
+                ctx.frame(&mut target, &mut app);
+                ctx.frame(&mut target, &mut app);
+                assert!(
+                    app.window.vertical_rail_hover_peek,
+                    "mode {mode}: hovering collapsed rail should peek"
+                );
+            }
+            let tab_rect = app
+                .window
+                .tab_strip_rects
+                .iter()
+                .find(|(id, _)| *id == t1)
+                .map(|(_, r)| *r)
+                .expect("tab 1 rect");
+            let click_pt = (tab_rect.x + 40.0, tab_rect.y + tab_rect.h * 0.5);
+
+            // Right-click the tab -> context menu opens.
+            ctx.input.pointer = Some(click_pt);
+            ctx.input.secondary = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.secondary = false;
+            ctx.frame(&mut target, &mut app);
+            let snap_open = target.snapshot().pixels.clone();
+
+            // Move the pointer outside the tab/rail area into the terminal viewport.
+            ctx.input.pointer = Some((800.0, 500.0));
+            ctx.frame(&mut target, &mut app);
+            let snap_after = target.snapshot().pixels.clone();
+            let changed = snap_open
+                .iter()
+                .zip(snap_after.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                changed, 0,
+                "mode {mode}: context menu must stay rendered when pointer leaves the tab area"
+            );
+            if app.window.vertical_rail_collapsed {
+                assert!(
+                    app.window.vertical_rail_hover_peek,
+                    "mode {mode}: hover-peek must stay expanded while a rail context menu is open"
+                );
+            }
+
+            // Clicking the first menu item ("Rename…") below the right-click point opens the
+            // rename dialog, proving the menu is still live and interactive.
+            ctx.input.pointer = Some((click_pt.0 + 30.0, click_pt.1 + 14.0));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            assert!(
+                app.window.overlays.rename_tab.is_some(),
+                "mode {mode}: clicking Rename… in the still-open menu should open the rename dialog"
+            );
+            app.window.overlays.rename_tab = None;
+            ctx.frame(&mut target, &mut app);
+
+            // Once the menu is closed, moving out of the collapsed rail collapses peek again.
+            ctx.input.pointer = Some((800.0, 500.0));
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            if app.window.vertical_rail_collapsed {
+                assert!(
+                    !app.window.vertical_rail_hover_peek,
+                    "mode {mode}: peek should collapse again after the menu closes"
+                );
+            }
+            app.window.tabs.close_all();
+        }
+    }
+
+    #[test]
+    fn offscreen_group_context_menu_stays_open_in_collapsed_peek_rail() {
+        use crate::tabs::TabColor;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+        app.window.vertical_rail_collapsed = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, _, _) = TrackingBackend::new();
+        let (b2, _, _) = TrackingBackend::new();
+        let t1 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Tab 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        let _t2 = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Tab 2".to_string(), GridSize::new(80, 24), b2),
+        );
+        let gid = app
+            .window
+            .tabs
+            .create_group_with_tab(t1, "Backend", Some(TabColor::Purple))
+            .unwrap();
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+        ctx.frame(&mut target, &mut app);
+
+        // Peek the collapsed rail, then right-click the group badge/header.
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+        let header_rect = app
+            .window
+            .group_header_rects
+            .iter()
+            .find(|(id, _)| *id == gid)
+            .map(|(_, r)| *r)
+            .expect("group header rect");
+        ctx.input.pointer = Some((header_rect.x + 20.0, header_rect.y + header_rect.h * 0.5));
+        ctx.input.secondary = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.secondary = false;
+        ctx.frame(&mut target, &mut app);
+        // Moving out of the rail onto the terminal must keep the group menu and peek open.
+        // (Pixels can differ because hover highlight fades, so verify via peek state and by
+        // activating a menu item below.)
+        ctx.input.pointer = Some((800.0, 500.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.window.vertical_rail_hover_peek,
+            "hover-peek must stay expanded while the rail group context menu is open"
+        );
+
+        // Click the first item ("Rename Group…") -> edit group dialog opens.
+        let item_pt = (
+            header_rect.x + 20.0 + 30.0,
+            header_rect.y + header_rect.h * 0.5 + 14.0,
+        );
+        ctx.input.pointer = Some(item_pt);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        assert!(
+            app.window
+                .overlays
+                .edit_group
+                .as_ref()
+                .is_some_and(|s| s.group_id == gid),
+            "clicking Rename Group… should open the edit group dialog"
+        );
+        app.window.tabs.close_all();
     }
 
     #[test]
