@@ -23,10 +23,13 @@ use crate::profile::{
 };
 use crate::session::ssh::HostKeyStore;
 use crate::session::{ShellProfile, default_local_shell, detect_local_shells};
-use crate::tabs::{PaneId, TabId, TabManager};
+use crate::tabs::{PaneId, TabGroupId, TabId, TabManager};
 use crate::terminal::palette::TerminalPalette;
 use crate::ui::sftp::PaneSftpState;
-use crate::ui::titlebar::CrossWindowDropTarget;
+use crate::ui::titlebar::{
+    CrossWindowDropTarget, TITLEBAR_HEIGHT, TabStripDropZone, VERTICAL_RAIL_COLLAPSED_WIDTH,
+    VERTICAL_RAIL_EXPANDED_WIDTH,
+};
 
 use self::overlays::OverlayState;
 use self::session_ops::FileHostKeyStore;
@@ -123,12 +126,24 @@ struct WindowState {
     /// True once this window donated its final tab to another window and is
     /// waiting for CPUI to finish closing it.
     closing_after_transfer: bool,
+    /// Edge-style Vertical Tabs layout preference (false = Horizontal, true = Vertical).
+    vertical_tabs: bool,
+    /// When `vertical_tabs` is true, whether the left rail is collapsed to compact icon mode.
+    vertical_rail_collapsed: bool,
+    /// Transient hover-peek expansion while `vertical_rail_collapsed` is true.
+    vertical_rail_hover_peek: bool,
+    /// Suppresses immediate hover-peek right after clicking Collapse until pointer exits.
+    suppress_hover_peek_until_exit: bool,
     viewport: ViewportState,
     overlays: OverlayState,
-    /// Last laid-out tab pill rectangles in window logical coordinates for
-    /// drag reordering and cross-window merge hit-testing.
+    /// Last laid-out visible tab pill/row rectangles in window logical coordinates
+    /// for drag reordering and cross-window merge hit-testing.
     tab_strip_rects: Vec<(TabId, Rect)>,
-    /// Exact pointer coordinates captured on mouse-down over a tab pill so
+    /// Last laid-out tab group pill/header rectangles in window logical coordinates.
+    group_header_rects: Vec<(TabGroupId, Rect)>,
+    /// Last laid-out vertical rail bounding rect when in vertical tabs mode.
+    vertical_rail_rect: Option<Rect>,
+    /// Exact pointer coordinates captured on mouse-down over a tab so
     /// single-tab window drags preserve the grab offset cleanly.
     pending_tab_grab: Option<(TabId, (f32, f32))>,
     geometry: WindowGeometry,
@@ -146,11 +161,41 @@ impl WindowState {
             font_size: DEFAULT_FONT_SIZE,
             initialized: false,
             closing_after_transfer: false,
+            vertical_tabs: false,
+            vertical_rail_collapsed: false,
+            vertical_rail_hover_peek: false,
+            suppress_hover_peek_until_exit: false,
             viewport: ViewportState::new(),
             overlays: OverlayState::default(),
             tab_strip_rects: Vec::new(),
+            group_header_rects: Vec::new(),
+            vertical_rail_rect: None,
             pending_tab_grab: None,
             geometry: WindowGeometry::default(),
+        }
+    }
+
+    pub(super) fn effective_vertical_rail_width(&self) -> f32 {
+        if !self.vertical_rail_collapsed || self.vertical_rail_hover_peek {
+            VERTICAL_RAIL_EXPANDED_WIDTH
+        } else {
+            VERTICAL_RAIL_COLLAPSED_WIDTH
+        }
+    }
+
+    pub(super) fn active_drop_zone(&self) -> TabStripDropZone {
+        if self.vertical_tabs {
+            let rail_width = self
+                .vertical_rail_rect
+                .map_or_else(|| self.effective_vertical_rail_width(), |r| r.w);
+            let bottom = self.geometry.bounds.h.max(TITLEBAR_HEIGHT);
+            TabStripDropZone::VerticalRail {
+                rail_width,
+                top: 0.0,
+                bottom,
+            }
+        } else {
+            TabStripDropZone::HorizontalTitlebar
         }
     }
 }
@@ -346,10 +391,38 @@ impl App for TermcApp {
             .bg(self.window.palette.background)
             .children_with_response(|ui| {
                 self.render_top_titlebar(ui);
-                ui.row().fill().children(|ui| {
-                    self.render_terminal_viewport(ui, consumed_shortcut);
-                    self.render_active_sftp_sidebar(ui);
-                });
+                if self.window.vertical_tabs {
+                    self.sync_vertical_rail_hover_peek(ui);
+                    let is_peek_overlay =
+                        self.window.vertical_rail_collapsed && self.window.vertical_rail_hover_peek;
+                    ui.stack().fill().children(|ui| {
+                        ui.row().fill().children(|ui| {
+                            if is_peek_overlay {
+                                ui.column()
+                                    .w(VERTICAL_RAIL_COLLAPSED_WIDTH)
+                                    .h_fill()
+                                    .children(|_| {});
+                            } else {
+                                self.render_left_vertical_rail(ui, false);
+                            }
+                            self.render_terminal_viewport(ui, consumed_shortcut);
+                            self.render_active_sftp_sidebar(ui);
+                        });
+                        if is_peek_overlay {
+                            ui.row().absolute().left(0).top(0).bottom(0).children(|ui| {
+                                self.render_left_vertical_rail(ui, true);
+                            });
+                        }
+                    });
+                } else {
+                    self.window.vertical_rail_rect = None;
+                    self.window.vertical_rail_hover_peek = false;
+                    self.window.suppress_hover_peek_until_exit = false;
+                    ui.row().fill().children(|ui| {
+                        self.render_terminal_viewport(ui, consumed_shortcut);
+                        self.render_active_sftp_sidebar(ui);
+                    });
+                }
                 self.render_bottom_statusbar(ui);
             });
 
@@ -1275,5 +1348,413 @@ mod tests {
         assert_eq!(closes_b.load(Ordering::SeqCst), 1);
         assert_eq!(closes_c.load(Ordering::SeqCst), 1);
         assert_eq!(closes_d.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offscreen_vertical_tabs_toggle_collapsed_rail_and_hover_peek() {
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, c1, _) = TrackingBackend::new();
+        let (b2, c2, _) = TrackingBackend::new();
+        let _t1 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Local 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        let _t2 = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Local 2".to_string(), GridSize::new(80, 24), b2),
+        );
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+
+        // Starts in horizontal mode.
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_tabs);
+        assert!(app.window.vertical_rail_rect.is_none());
+
+        // Toggle to vertical tabs via Ctrl+Shift+, shortcut.
+        ctx.input.push_shortcut(Shortcut::command(',').shift());
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_tabs);
+        assert!(!app.window.vertical_rail_collapsed);
+        let expanded_rect = app.window.vertical_rail_rect.expect("vertical rail rect");
+        assert!(
+            (expanded_rect.w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5,
+            "expanded rail should be ~220px, got {}",
+            expanded_rect.w
+        );
+        assert_eq!(app.window.tab_strip_rects.len(), 2);
+
+        // Click the Collapse Rail button at the top-left of the vertical rail (x=22, y=TITLEBAR_HEIGHT+18).
+        ctx.input.pointer = Some((22.0, TITLEBAR_HEIGHT + 18.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+
+        assert!(app.window.vertical_rail_collapsed);
+        assert!(!app.window.vertical_rail_hover_peek);
+        let collapsed_rect = app.window.vertical_rail_rect.expect("collapsed rail rect");
+        assert!(
+            (collapsed_rect.w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5,
+            "collapsed rail should be ~48px, got {}",
+            collapsed_rect.w
+        );
+
+        // Move pointer into terminal area to clear hover-peek suppression, then hover collapsed rail -> peeks to 220px.
+        ctx.input.pointer = Some((500.0, 200.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_hover_peek);
+
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_collapsed);
+        assert!(app.window.vertical_rail_hover_peek);
+        let peek_rect = app.window.vertical_rail_rect.expect("peek rail rect");
+        assert!(
+            (peek_rect.w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5,
+            "hover-peek overlay should expand to ~220px, got {}",
+            peek_rect.w
+        );
+
+        // Move pointer back out -> returns immediately to 48px compact icon rail.
+        ctx.input.pointer = Some((400.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_hover_peek);
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5
+        );
+
+        // Click top-left toggle button in titlebar -> switches back to horizontal mode.
+        ctx.input.pointer = Some((18.0, 19.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_tabs);
+        assert!(app.window.vertical_rail_rect.is_none());
+
+        app.window.tabs.close_all();
+        assert_eq!(c1.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(c2.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offscreen_tab_groups_crud_collapse_dialog_and_vertical_drag_into_group() {
+        use crate::tabs::TabColor;
+        use std::sync::atomic::Ordering;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, c1, _) = TrackingBackend::new();
+        let (b2, c2, _) = TrackingBackend::new();
+        let (b3, c3, _) = TrackingBackend::new();
+        let t1 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Tab 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        let t2 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Tab 2".to_string(), GridSize::new(80, 24), b2),
+        );
+        let t3 = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Tab 3".to_string(), GridSize::new(80, 24), b3),
+        );
+
+        let g1 = app
+            .window
+            .tabs
+            .create_group_with_tab(t1, "Backend", Some(TabColor::Purple))
+            .unwrap();
+        assert!(app.window.tabs.add_tab_to_group(t2, g1));
+        assert!(app.window.tabs.select_tab(t3));
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+
+        // Frame 1: expanded group shows header + all 3 tabs.
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.window.group_header_rects.len(), 1);
+        assert_eq!(app.window.tab_strip_rects.len(), 3);
+        let header_rect = app.window.group_header_rects[0].1;
+
+        // Click vertical group header -> collapses group, hiding t1 and t2 (t3 stays visible).
+        ctx.input.pointer = Some((
+            header_rect.x + header_rect.w * 0.5,
+            header_rect.y + header_rect.h * 0.5,
+        ));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+
+        assert!(app.window.tabs.group(g1).unwrap().collapsed);
+        assert_eq!(
+            app.window.tab_strip_rects.len(),
+            1,
+            "collapsed group members should be hidden when active tab is outside group"
+        );
+
+        // Drag ungrouped t3 onto the collapsed group header -> joins group and auto-expands!
+        let t3_rect = app.window.tab_strip_rects[0].1;
+        let header_rect = app.window.group_header_rects[0].1;
+        ctx.input.pointer = Some((t3_rect.x + 60.0, t3_rect.y + t3_rect.h * 0.5));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.pressed = false;
+        ctx.input.pointer = Some((
+            header_rect.x + header_rect.w * 0.5,
+            header_rect.y + header_rect.h * 0.5,
+        ));
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+
+        assert_eq!(app.window.tabs.tab_group_id(t3), Some(g1));
+        assert_eq!(app.window.tabs.group_tab_count(g1), 3);
+        assert!(!app.window.tabs.group(g1).unwrap().collapsed);
+
+        // Open Edit Group dialog, update name & color via dialog state + Enter submit.
+        app.window.overlays.edit_group = Some(crate::ui::titlebar::EditGroupState {
+            group_id: g1,
+            name: "Core Infra".to_string(),
+            color: TabColor::Cyan,
+            select_all_pending: false,
+        });
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.overlays.edit_group.is_some());
+
+        // Rename & recolor directly via TabManager and verify horizontal group rendering too.
+        app.window.overlays.edit_group = None;
+        assert!(app.window.tabs.rename_group(g1, "Core Infra"));
+        assert!(app.window.tabs.set_group_color(g1, TabColor::Cyan));
+        app.window.vertical_tabs = false;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.window.group_header_rects.len(), 1);
+        assert_eq!(app.window.tab_strip_rects.len(), 3);
+
+        // Ungroup leaves all 3 sessions open; close_group closes members cleanly.
+        assert!(app.window.tabs.ungroup(g1));
+        assert!(app.window.tabs.groups().is_empty());
+        assert_eq!(c1.load(Ordering::SeqCst), 0);
+        assert_eq!(c2.load(Ordering::SeqCst), 0);
+        assert_eq!(c3.load(Ordering::SeqCst), 0);
+
+        let g2 = app
+            .window
+            .tabs
+            .create_group_with_tab(t1, "Temp", Some(TabColor::Red))
+            .unwrap();
+        assert!(app.window.tabs.add_tab_to_group(t2, g2));
+        let closed = app.window.tabs.close_group(g2);
+        assert_eq!(closed.len(), 2);
+        assert_eq!(c1.load(Ordering::SeqCst), 1);
+        assert_eq!(c2.load(Ordering::SeqCst), 1);
+        assert_eq!(c3.load(Ordering::SeqCst), 0);
+
+        app.window.tabs.close_all();
+        assert_eq!(c3.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offscreen_vertical_rail_tear_off_inherits_layout_and_cross_window_merges_into_vertical_rail()
+    {
+        use crate::session::SessionEvent;
+        use crate::tabs::TabColor;
+        use crate::ui::titlebar::CrossWindowDropTarget;
+        use std::sync::atomic::Ordering;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+        app.window.vertical_rail_collapsed = false;
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        let (ba, ca, _ina) = TrackingBackend::new();
+        let (bb, cb, inb) = TrackingBackend::new();
+        let tab_a = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Vert A".to_string(), GridSize::new(80, 24), ba),
+        );
+        let tab_b = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Vert B".to_string(), GridSize::new(80, 24), bb),
+        );
+        app.window.tabs.set_tab_color(tab_b, Some(TabColor::Orange));
+
+        let mut target_main = Offscreen::new(900.0, 640.0, 1.0).expect("main target");
+        let mut ctx_main = Context::new(Theme::dark());
+        ctx_main.set_window_position(Some((0.0, 0.0)));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.window.tab_strip_rects.len(), 2);
+
+        // 1. Vertical reorder in rail: drag Vert A below Vert B.
+        let rect_a = app.window.tab_strip_rects[0].1;
+        let rect_b = app.window.tab_strip_rects[1].1;
+        ctx_main.input.pointer = Some((rect_a.x + 60.0, rect_a.y + rect_a.h * 0.5));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((rect_b.x + 60.0, rect_b.y + rect_b.h + 12.0));
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        let reorder_out = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+        assert!(reorder_out.open_windows.is_empty());
+        assert_eq!(app.window.tabs.tabs()[0].id, tab_b);
+        assert_eq!(app.window.tabs.tabs()[1].id, tab_a);
+
+        // Settle layout after vertical reorder.
+        ctx_main.frame(&mut target_main, &mut app);
+
+        // 2. Tear Vert B out of the vertical rail by dragging rightward past rail + threshold!
+        let rect_b_now = app.window.tab_strip_rects[0].1;
+        ctx_main.input.pointer = Some((rect_b_now.x + 60.0, rect_b_now.y + rect_b_now.h * 0.5));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((460.0, rect_b_now.y + rect_b_now.h * 0.5));
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        let detach_out = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+
+        assert_eq!(detach_out.open_windows.len(), 1);
+        let (win2, _) = detach_out.open_windows[0].clone();
+        assert_eq!(app.window_count(), 2);
+        assert_eq!(cb.load(Ordering::SeqCst), 0);
+
+        // Render win2 at (950, 0) and confirm it inherited vertical_tabs == true!
+        let mut target_win2 = Offscreen::new(900.0, 640.0, 1.0).expect("win2 target");
+        let mut ctx_win2 = Context::new(Theme::dark());
+        ctx_win2.set_windows(win2, &[Window::MAIN, win2]);
+        ctx_win2.set_window_position(Some((950.0, 0.0)));
+        ctx_win2.frame(&mut target_win2, &mut app);
+        assert!(
+            app.window.vertical_tabs,
+            "torn-off window must inherit vertical_tabs preference"
+        );
+        assert_eq!(app.window.tabs.len(), 1);
+        let win2_tab_rect = app.window.tab_strip_rects[0].1;
+
+        // 3. Switch MAIN to Horizontal mode and drag MAIN's sole tab (Vert A) onto
+        //    win2's LEFT VERTICAL RAIL -> cross-window hover & live merge!
+        ctx_main.set_windows(Window::MAIN, &[Window::MAIN, win2]);
+        ctx_main.frame(&mut target_main, &mut app);
+        app.window.vertical_tabs = false;
+        ctx_main.frame(&mut target_main, &mut app);
+        assert!(!app.window.vertical_tabs);
+
+        let main_tab_rect = app.window.tab_strip_rects[0].1;
+        ctx_main.input.pointer = Some((main_tab_rect.x + 50.0, main_tab_rect.y + 14.0));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        // Move cursor over win2's left vertical rail below win2's first tab (screen x=1030 -> local_x=80 in win2).
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((950.0 + 80.0, win2_tab_rect.y + win2_tab_rect.h + 15.0));
+        ctx_main.frame(&mut target_main, &mut app);
+
+        assert_eq!(
+            app.cross_window_hover,
+            Some(CrossWindowHover {
+                source_window: Window::MAIN,
+                target: CrossWindowDropTarget {
+                    target_window: win2,
+                    insert_slot: 1,
+                },
+            })
+        );
+
+        // Render win2 with incoming vertical drop highlight.
+        ctx_win2.frame(&mut target_win2, &mut app);
+
+        // Release in MAIN -> merges live Vert A into win2's vertical rail at slot 1 & closes MAIN.
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        let merge_out = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+        assert!(merge_out.request_close);
+        assert_eq!(ca.load(Ordering::SeqCst), 0);
+        assert_eq!(cb.load(Ordering::SeqCst), 0);
+
+        assert!(app.close_requested(Window::MAIN));
+        assert_eq!(ca.load(Ordering::SeqCst), 0);
+
+        inb.lock()
+            .unwrap()
+            .push_back(SessionEvent::Output(b"alive-in-vertical-rail\r\n".to_vec()));
+        ctx_win2.set_windows(win2, &[win2]);
+        ctx_win2.frame(&mut target_win2, &mut app);
+        assert_eq!(app.window.tabs.len(), 2);
+        let titles: Vec<String> = app
+            .window
+            .tabs
+            .tabs()
+            .iter()
+            .map(|t| app.window.tabs.tab_title(t))
+            .collect();
+        assert_eq!(titles, vec!["Vert B", "Vert A"]);
+        assert_eq!(app.window.tabs.active_index(), 1);
+
+        assert!(app.close_requested(win2));
+        assert_eq!(ca.load(Ordering::SeqCst), 1);
+        assert_eq!(cb.load(Ordering::SeqCst), 1);
     }
 }

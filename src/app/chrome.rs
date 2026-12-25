@@ -1,5 +1,6 @@
-//! Window chrome rendering: top tab titlebar, right-docked SFTP sidebar
-//! (including lazy-connect and terminal `cd` wiring), and bottom status bar.
+//! Window chrome rendering: top tab titlebar (horizontal & compact vertical modes),
+//! Edge-style left vertical tabs rail, right-docked SFTP sidebar, bottom status bar,
+//! and unified drag-and-drop / cross-window merge coordination.
 
 use std::sync::Arc;
 
@@ -9,13 +10,16 @@ use russh::client::Handle;
 
 use crate::session::ssh::SshClientHandler;
 use crate::sftp::{SftpClient, shell_quote_single};
+use crate::tabs::{TabId, TabManager};
 use crate::ui::sftp::{PaneSftpState, SftpSidebarAction, render_sftp_sidebar};
-use crate::ui::statusbar::{StatusbarAction, StatusbarView, render_statusbar};
+use crate::ui::statusbar::{STATUSBAR_HEIGHT, StatusbarAction, StatusbarView, render_statusbar};
 use crate::ui::titlebar::{
-    CrossWindowDropTarget, DragFeedbackMode, TabDragPayload, TabDropOutcome, TabItemView,
-    TitlebarAction, TitlebarDragContext, WindowDropCandidate, WindowTargetView,
-    compute_moved_window_position, evaluate_tab_drop, hit_test_cross_window_target,
-    render_tab_drag_preview, render_titlebar, should_detach_tab,
+    CrossWindowDropTarget, DragFeedbackMode, TITLEBAR_HEIGHT, TabDragPayload, TabDropOutcome,
+    TabGroupView, TabItemView, TabStripOrientation, TitlebarAction, TitlebarDragContext,
+    VERTICAL_RAIL_COLLAPSED_WIDTH, VERTICAL_RAIL_EXPANDED_WIDTH, WindowDropCandidate,
+    WindowTargetView, compute_moved_window_position, evaluate_tab_drop_for_mode,
+    hit_test_cross_window_target, render_tab_drag_preview, render_titlebar, render_vertical_rail,
+    should_detach_tab_for_mode,
 };
 
 use super::{CrossWindowHover, TermcApp};
@@ -34,9 +38,96 @@ fn connect_sftp_client(
     sftp_state.client = Some(SftpClient::connect(handle, runtime, on_event));
 }
 
+/// Convert a visual insertion slot (`0..=visible_rects.len()`) into an insertion
+/// index in `tabs` (`0..=tabs.len()`) for cross-window `attach_tab_at`.
+pub(super) fn visual_slot_to_full_insert_index(
+    tabs: &TabManager,
+    visible_rects: &[(TabId, Rect)],
+    visual_slot: usize,
+) -> usize {
+    if visual_slot == 0 {
+        return 0;
+    }
+    if visual_slot >= visible_rects.len() {
+        return tabs.len();
+    }
+    let next_id = visible_rects[visual_slot].0;
+    tabs.tabs()
+        .iter()
+        .position(|t| t.id == next_id)
+        .unwrap_or_else(|| tabs.len())
+}
+
+/// Apply an in-window drag drop of `tab_id` onto `visual_slot` (in `0..=visible_rects.len()`),
+/// supporting clean reordering within/across ungrouped tabs and dragging tabs into or out of
+/// tab groups via [`TabManager::move_tab_to_slot`] and [`TabManager::drag_tab`].
+pub(super) fn apply_in_window_tab_drop(
+    tabs: &mut TabManager,
+    visible_rects: &[(TabId, Rect)],
+    tab_id: TabId,
+    visual_slot: usize,
+) -> bool {
+    let Some(from_full) = tabs.tabs().iter().position(|t| t.id == tab_id) else {
+        return false;
+    };
+    if tabs.len() <= 1 {
+        return false;
+    }
+
+    let target_full = if visual_slot >= visible_rects.len() {
+        tabs.len() - 1
+    } else {
+        let next_id = visible_rects[visual_slot].0;
+        let next_full = tabs
+            .tabs()
+            .iter()
+            .position(|t| t.id == next_id)
+            .unwrap_or(tabs.len() - 1);
+        if from_full < next_full {
+            next_full.saturating_sub(1)
+        } else {
+            next_full
+        }
+    };
+
+    let prev_id = (visual_slot > 0)
+        .then(|| visible_rects[visual_slot - 1].0)
+        .filter(|&id| id != tab_id);
+    let next_id = visible_rects
+        .get(visual_slot)
+        .map(|(id, _)| *id)
+        .filter(|&id| id != tab_id);
+    let prev_group = prev_id.and_then(|id| tabs.tab_group_id(id));
+    let next_group = next_id.and_then(|id| tabs.tab_group_id(id));
+    let src_group = tabs.tab_group_id(tab_id);
+
+    if let Some(target_group) = prev_group
+        && prev_group == next_group
+    {
+        if src_group == Some(target_group) {
+            return tabs.move_tab_to_slot(tab_id, target_full);
+        }
+        return tabs.drag_tab(tab_id, target_full, Some(target_group));
+    }
+
+    if let Some(sg) = src_group {
+        let in_own_span = tabs
+            .group_span(sg)
+            .is_some_and(|(start, end)| (start..=end).contains(&target_full));
+        if in_own_span && (prev_group == Some(sg) || next_group == Some(sg)) {
+            return tabs.move_tab_to_slot(tab_id, target_full);
+        }
+        return tabs.drag_tab(tab_id, target_full, None);
+    }
+
+    tabs.move_tab_to_slot(tab_id, target_full)
+}
+
 impl TermcApp {
-    pub(super) fn render_top_titlebar(&mut self, ui: &mut Ui<'_>) {
+    fn build_tab_and_group_views(&self) -> (Vec<TabItemView>, Vec<TabGroupView>) {
         let active_idx = self.window.tabs.active_index();
+        let active_id = self.window.tabs.active_tab().map(|t| t.id);
+
         let tab_views: Vec<TabItemView> = self
             .window
             .tabs
@@ -44,24 +135,89 @@ impl TermcApp {
             .iter()
             .enumerate()
             .map(|(idx, tab)| {
-                let detail = self
+                let (detail, is_ssh) = self
                     .window
                     .tabs
                     .pane(tab.active_pane)
-                    .map(|p| p.target.detail_label())
-                    .unwrap_or_else(|| self.services.default_shell.name.clone());
+                    .map(|p| (p.target.detail_label(), p.target.is_ssh()))
+                    .unwrap_or_else(|| (self.services.default_shell.name.clone(), false));
                 TabItemView {
                     id: tab.id,
                     title: self.window.tabs.tab_title(tab),
                     detail,
                     color: tab.color,
+                    group_id: tab.group_id,
+                    is_ssh,
                     active: idx == active_idx,
                     alive: self.window.tabs.tab_is_alive(tab),
                     connecting: self.window.tabs.tab_is_connecting(tab),
+                    hidden: self.window.tabs.tab_is_hidden(tab),
                 }
             })
             .collect();
 
+        let group_views: Vec<TabGroupView> = self
+            .window
+            .tabs
+            .groups()
+            .iter()
+            .map(|group| {
+                let members = self.window.tabs.group_tabs(group.id);
+                let contains_active =
+                    active_id.is_some_and(|aid| members.iter().any(|t| t.id == aid));
+                TabGroupView {
+                    id: group.id,
+                    name: group.name.clone(),
+                    color: group.color,
+                    collapsed: group.collapsed,
+                    tab_count: self.window.tabs.group_tab_count(group.id),
+                    contains_active,
+                }
+            })
+            .collect();
+
+        (tab_views, group_views)
+    }
+
+    pub(super) fn sync_vertical_rail_hover_peek(&mut self, ui: &Ui<'_>) {
+        if !self.window.vertical_tabs || !self.window.vertical_rail_collapsed {
+            self.window.vertical_rail_hover_peek = false;
+            self.window.suppress_hover_peek_until_exit = false;
+            return;
+        }
+        let (_, win_h) = ui.window_size();
+        let bottom_y = (win_h - STATUSBAR_HEIGHT).max(TITLEBAR_HEIGHT);
+        let Some((px, py)) = ui.pointer() else {
+            self.window.vertical_rail_hover_peek = false;
+            self.window.suppress_hover_peek_until_exit = false;
+            return;
+        };
+        let in_vertical_band = (TITLEBAR_HEIGHT..=bottom_y).contains(&py);
+
+        if self.window.suppress_hover_peek_until_exit {
+            if !in_vertical_band || !(0.0..=VERTICAL_RAIL_EXPANDED_WIDTH).contains(&px) {
+                self.window.suppress_hover_peek_until_exit = false;
+            }
+            self.window.vertical_rail_hover_peek = false;
+            return;
+        }
+
+        if self.window.vertical_rail_hover_peek {
+            let stay_open = ui.is_dragging()
+                || (in_vertical_band && (0.0..=VERTICAL_RAIL_EXPANDED_WIDTH).contains(&px));
+            self.window.vertical_rail_hover_peek = stay_open;
+        } else if in_vertical_band && (0.0..=VERTICAL_RAIL_COLLAPSED_WIDTH).contains(&px) {
+            self.window.vertical_rail_hover_peek = true;
+        }
+    }
+
+    pub(super) fn render_top_titlebar(&mut self, ui: &mut Ui<'_>) {
+        let (tab_views, group_views) = self.build_tab_and_group_views();
+        let active_is_ssh = self
+            .window
+            .tabs
+            .active_pane()
+            .is_some_and(|p| p.target.is_ssh());
         let other_windows = self.other_window_targets();
         let incoming_drop_slot = self
             .cross_window_hover
@@ -72,6 +228,7 @@ impl TermcApp {
             .is_some_and(|h| h.source_window == self.active_window);
         let drag_ctx = TitlebarDragContext {
             prev_tab_rects: &self.window.tab_strip_rects,
+            prev_group_rects: &self.window.group_header_rects,
             other_windows: &other_windows,
             pending_tab_grab: self.window.pending_tab_grab,
             incoming_drop_slot,
@@ -81,16 +238,98 @@ impl TermcApp {
         let out = render_titlebar(
             ui,
             &tab_views,
+            &group_views,
+            self.window.vertical_tabs,
+            self.window.sftp_open,
+            active_is_ssh,
+            &drag_ctx,
+            &self.services.available_shells,
+            &self.services.default_shell,
+            self.services.profile_store.profiles(),
+        );
+        if !self.window.vertical_tabs {
+            self.window.tab_strip_rects = out.tab_rects;
+            self.window.group_header_rects = out.group_rects;
+            self.window.pending_tab_grab = out.pending_tab_grab;
+        }
+
+        self.handle_titlebar_actions(out.actions, ui);
+    }
+
+    pub(super) fn render_left_vertical_rail(&mut self, ui: &mut Ui<'_>, is_overlay: bool) {
+        let (tab_views, group_views) = self.build_tab_and_group_views();
+        let other_windows = self.other_window_targets();
+        let incoming_drop_slot = self
+            .cross_window_hover
+            .filter(|h| h.target.target_window == self.active_window)
+            .map(|h| h.target.insert_slot);
+        let outgoing_merge_target = self
+            .cross_window_hover
+            .is_some_and(|h| h.source_window == self.active_window);
+        let drag_ctx = TitlebarDragContext {
+            prev_tab_rects: &self.window.tab_strip_rects,
+            prev_group_rects: &self.window.group_header_rects,
+            other_windows: &other_windows,
+            pending_tab_grab: self.window.pending_tab_grab,
+            incoming_drop_slot,
+            outgoing_merge_target,
+        };
+
+        let expanded_display =
+            !self.window.vertical_rail_collapsed || self.window.vertical_rail_hover_peek;
+        let out = render_vertical_rail(
+            ui,
+            &tab_views,
+            &group_views,
+            self.window.vertical_rail_collapsed,
+            expanded_display,
+            is_overlay,
             &drag_ctx,
             &self.services.available_shells,
             &self.services.default_shell,
             self.services.profile_store.profiles(),
         );
         self.window.tab_strip_rects = out.tab_rects;
+        self.window.group_header_rects = out.group_rects;
         self.window.pending_tab_grab = out.pending_tab_grab;
+        self.window.vertical_rail_rect = Some(out.rail_rect);
 
-        for action in out.actions {
+        self.handle_titlebar_actions(out.actions, ui);
+    }
+
+    fn handle_titlebar_actions(&mut self, actions: Vec<TitlebarAction>, ui: &mut Ui<'_>) {
+        for action in actions {
             match action {
+                TitlebarAction::ToggleVerticalTabs => {
+                    self.window.vertical_tabs = !self.window.vertical_tabs;
+                    self.window.vertical_rail_hover_peek = false;
+                    self.window.suppress_hover_peek_until_exit = false;
+                    self.window.viewport.request_focus();
+                }
+                TitlebarAction::ToggleVerticalRailCollapsed => {
+                    self.window.vertical_rail_collapsed = !self.window.vertical_rail_collapsed;
+                    if self.window.vertical_rail_collapsed {
+                        self.window.vertical_rail_hover_peek = false;
+                        self.window.suppress_hover_peek_until_exit = true;
+                    } else {
+                        self.window.vertical_rail_hover_peek = false;
+                        self.window.suppress_hover_peek_until_exit = false;
+                    }
+                    self.window.viewport.request_focus();
+                }
+                TitlebarAction::ToggleSftp => {
+                    if self
+                        .window
+                        .tabs
+                        .active_pane()
+                        .is_some_and(|p| p.target.is_ssh())
+                    {
+                        self.window.sftp_open = !self.window.sftp_open;
+                        if !self.window.sftp_open {
+                            self.window.viewport.request_focus();
+                        }
+                    }
+                }
                 TitlebarAction::SelectTab(id) => {
                     if self.window.tabs.select_tab(id) {
                         self.window.viewport.clear_selection_drag();
@@ -124,7 +363,7 @@ impl TermcApp {
                     self.merge_tab_into_window(id, target_window, append_slot, ui);
                 }
                 TitlebarAction::RequestRenameTab(id) => {
-                    if let Some(tab) = self.window.tabs.tabs().iter().find(|t| t.id == id) {
+                    if let Some(tab) = self.window.tabs.tab(id) {
                         let current_title = self.window.tabs.tab_title(tab);
                         let has_custom_title = tab.custom_title.is_some();
                         self.window.overlays.open_rename_tab(
@@ -137,6 +376,55 @@ impl TermcApp {
                 }
                 TitlebarAction::SetTabColor(id, color) => {
                     self.window.tabs.set_tab_color(id, color);
+                }
+                TitlebarAction::ToggleGroupCollapsed(group_id) => {
+                    self.window.tabs.toggle_group_collapsed(group_id);
+                    self.window.viewport.request_focus();
+                }
+                TitlebarAction::CreateGroupWithTab(tab_id) => {
+                    if let Some(group_id) = self.window.tabs.create_group_with_tab(tab_id, "", None)
+                        && let Some(group) = self.window.tabs.group(group_id).cloned()
+                    {
+                        self.window
+                            .overlays
+                            .open_edit_group(group.id, group.name, group.color, ui);
+                    }
+                }
+                TitlebarAction::AddTabToGroup(tab_id, group_id) => {
+                    self.window.tabs.add_tab_to_group(tab_id, group_id);
+                    self.window.viewport.request_focus();
+                }
+                TitlebarAction::RemoveTabFromGroup(tab_id) => {
+                    self.window.tabs.remove_tab_from_group(tab_id);
+                    self.window.viewport.request_focus();
+                }
+                TitlebarAction::RequestEditGroup(group_id) => {
+                    if let Some(group) = self.window.tabs.group(group_id).cloned() {
+                        self.window
+                            .overlays
+                            .open_edit_group(group.id, group.name, group.color, ui);
+                    }
+                }
+                TitlebarAction::SetGroupColor(group_id, color) => {
+                    self.window.tabs.set_group_color(group_id, color);
+                    self.window.viewport.request_focus();
+                }
+                TitlebarAction::NewTabInGroup(group_id) => {
+                    let shell = self.services.default_shell.clone();
+                    let waker = ui.waker();
+                    if let Some(new_tab_id) = self.spawn_tab(&shell, waker) {
+                        self.window.tabs.add_tab_to_group(new_tab_id, group_id);
+                        self.window.tabs.set_group_collapsed(group_id, false);
+                        self.window.tabs.select_tab(new_tab_id);
+                        self.window.viewport.on_tab_switched();
+                    }
+                }
+                TitlebarAction::Ungroup(group_id) => {
+                    self.window.tabs.ungroup(group_id);
+                    self.window.viewport.request_focus();
+                }
+                TitlebarAction::CloseGroup(group_id) => {
+                    self.handle_close_group(group_id, ui);
                 }
                 TitlebarAction::NewDefaultTab => {
                     let shell = self.services.default_shell.clone();
@@ -185,7 +473,6 @@ impl TermcApp {
 
         let sftp_state = self.window.sftp_states.entry(pane_id).or_default();
 
-        // Lazily attach an SFTP subsystem channel once the SSH handle is ready.
         if ssh_connected
             && sftp_state.client.is_none()
             && let Some(handle) = ssh_handle.clone()
@@ -324,9 +611,9 @@ impl TermcApp {
     }
 
     /// Resolve whether the current drag cursor is hovering over another open
-    /// Termc window's titlebar tab strip, using native Win32 Z-order hit-testing
-    /// when real HWNDs are attached and pure-Rust logical Z-order hit-testing
-    /// offscreen / on non-Windows hosts.
+    /// Termc window's active tab strip (horizontal titlebar OR vertical rail),
+    /// using native Win32 Z-order hit-testing when real HWNDs are attached and
+    /// pure-Rust logical Z-order hit-testing offscreen / on non-Windows hosts.
     fn resolve_cross_window_target(&self, ui: &Ui<'_>) -> Option<CrossWindowDropTarget> {
         if self.inactive_windows.is_empty() {
             return None;
@@ -340,6 +627,7 @@ impl TermcApp {
                 hwnd: self.window.geometry.native_hwnd,
                 fallback_scale: self.window.geometry.scale,
                 tab_rects: &self.window.tab_strip_rects,
+                drop_zone: self.window.active_drop_zone(),
             });
             for (&win, state) in &self.inactive_windows {
                 if !state.closing_after_transfer && state.geometry.native_hwnd != 0 {
@@ -348,6 +636,7 @@ impl TermcApp {
                         hwnd: state.geometry.native_hwnd,
                         fallback_scale: state.geometry.scale,
                         tab_rects: &state.tab_strip_rects,
+                        drop_zone: state.active_drop_zone(),
                     });
                 }
             }
@@ -366,6 +655,7 @@ impl TermcApp {
             bounds: source_bounds,
             scale: 1.0,
             tab_rects: self.window.tab_strip_rects.clone(),
+            drop_zone: self.window.active_drop_zone(),
             z_order: self.window.geometry.z_order,
         });
         for (&win, state) in &self.inactive_windows {
@@ -375,6 +665,7 @@ impl TermcApp {
                     bounds: state.geometry.bounds,
                     scale: 1.0,
                     tab_rects: state.tab_strip_rects.clone(),
+                    drop_zone: state.active_drop_zone(),
                     z_order: state.geometry.z_order,
                 });
             }
@@ -383,9 +674,16 @@ impl TermcApp {
     }
 
     /// Track live cross-window drag hover, render the floating drag preview,
-    /// and commit reorder / cross-window merge / new-window detach / single-tab
-    /// window move when released.
+    /// and commit reorder / group drop / cross-window merge / new-window detach
+    /// / single-tab window move when released in both Horizontal & Vertical modes.
     pub(super) fn finish_tab_drag(&mut self, ui: &mut Ui<'_>, root_resp: &Response) {
+        let orientation = if self.window.vertical_tabs {
+            TabStripOrientation::Vertical
+        } else {
+            TabStripOrientation::Horizontal
+        };
+        let rail_width = self.window.effective_vertical_rail_width();
+
         let dropped_outside = ui.take_dropped_outside::<TabDragPayload>();
         let was_outside = dropped_outside.is_some();
         let dropped =
@@ -401,12 +699,16 @@ impl TermcApp {
                 ui.waker().wake();
             }
 
-            let outcome = evaluate_tab_drop(
+            let outcome = evaluate_tab_drop_for_mode(
                 &payload,
                 ui.pointer(),
                 ui.window_size(),
                 was_outside,
                 &self.window.tab_strip_rects,
+                &self.window.group_header_rects,
+                self.window.tabs.len(),
+                orientation,
+                rail_width,
                 target,
             );
             match outcome {
@@ -415,10 +717,36 @@ impl TermcApp {
                     target_window,
                     insert_slot,
                 } => {
-                    self.merge_tab_into_window(tab_id, target_window, insert_slot, ui);
+                    let full_slot =
+                        self.inactive_windows
+                            .get(&target_window)
+                            .map_or(0, |target_state| {
+                                visual_slot_to_full_insert_index(
+                                    &target_state.tabs,
+                                    &target_state.tab_strip_rects,
+                                    insert_slot,
+                                )
+                            });
+                    self.merge_tab_into_window(tab_id, target_window, full_slot, ui);
                 }
-                TabDropOutcome::Reorder { from, to, .. } => {
-                    if self.window.tabs.move_tab(from, to) {
+                TabDropOutcome::DropOnGroup { tab_id, group_id } => {
+                    let start = self.window.tabs.group_span(group_id).map_or(0, |(s, _)| s);
+                    if self.window.tabs.drag_tab(tab_id, start, Some(group_id)) {
+                        self.window.viewport.request_focus();
+                    }
+                }
+                TabDropOutcome::Reorder {
+                    tab_id,
+                    visual_slot,
+                    ..
+                } => {
+                    let visible_rects = self.window.tab_strip_rects.clone();
+                    if apply_in_window_tab_drop(
+                        &mut self.window.tabs,
+                        &visible_rects,
+                        tab_id,
+                        visual_slot,
+                    ) {
                         self.window.viewport.request_focus();
                     }
                 }
@@ -470,11 +798,13 @@ impl TermcApp {
                 DragFeedbackMode::MergeIntoWindow
             } else if self.window.tabs.len() <= 1 {
                 DragFeedbackMode::MoveWindow
-            } else if should_detach_tab(
+            } else if should_detach_tab_for_mode(
                 ui.pointer(),
                 ui.window_size(),
                 ui.drag_outside_window(),
                 self.window.tabs.len(),
+                orientation,
+                rail_width,
             ) {
                 DragFeedbackMode::DetachNewWindow
             } else {
@@ -485,9 +815,103 @@ impl TermcApp {
             .cross_window_hover
             .is_some_and(|h| h.source_window == self.active_window)
         {
-            // Drag was cancelled (e.g. Escape or focus loss): clear target highlight.
             self.cross_window_hover = None;
             ui.waker().wake();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{PtySize, SessionBackend, SessionEvent, ShellProfile};
+    use crate::tabs::TabColor;
+    use crate::terminal::state::{GridSize, TerminalState};
+
+    struct DummyBackend;
+    impl SessionBackend for DummyBackend {
+        fn write(&self, _data: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _size: PtySize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn try_recv(&self) -> Option<SessionEvent> {
+            None
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn close(&self) {}
+    }
+
+    fn add_dummy(mgr: &mut TabManager, name: &str) -> TabId {
+        let shell = ShellProfile {
+            id: name.to_string(),
+            name: name.to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let term = TerminalState::new(
+            name.to_string(),
+            GridSize::new(80, 24),
+            Box::new(DummyBackend),
+        );
+        mgr.add_tab(shell, term)
+    }
+
+    fn visible_rects_for(mgr: &TabManager) -> Vec<(TabId, Rect)> {
+        mgr.tabs()
+            .iter()
+            .filter(|t| !mgr.tab_is_hidden(t))
+            .enumerate()
+            .map(|(i, t)| (t.id, Rect::new(0.0, i as f32 * 36.0, 200.0, 32.0)))
+            .collect()
+    }
+
+    #[test]
+    fn apply_in_window_tab_drop_reorders_and_drags_into_and_out_of_groups() {
+        let mut mgr = TabManager::new();
+        let t0 = add_dummy(&mut mgr, "T0");
+        let t1 = add_dummy(&mut mgr, "T1");
+        let t2 = add_dummy(&mut mgr, "T2");
+        let t3 = add_dummy(&mut mgr, "T3");
+
+        let g = mgr
+            .create_group_with_tab(t0, "Work", Some(TabColor::Blue))
+            .unwrap();
+        assert!(mgr.add_tab_to_group(t1, g));
+        // Order: [t0(G), t1(G), t2, t3]
+
+        // 1. Reorder t0 inside G to after t1 (visual slot 2, right between t1 and t2):
+        //    stays in G as [t1(G), t0(G), t2, t3].
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop(&mut mgr, &vis, t0, 2));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![t1, t0, t2, t3]);
+        assert_eq!(mgr.tab_group_id(t0), Some(g));
+        assert_eq!(mgr.tab_group_id(t1), Some(g));
+
+        // 2. Drag ungrouped t3 between t1(G) and t0(G) (visual slot 1) -> joins G!
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop(&mut mgr, &vis, t3, 1));
+        assert_eq!(mgr.tab_group_id(t3), Some(g));
+        assert_eq!(mgr.group_tab_count(g), 3);
+
+        // 3. Drag grouped t3 past ungrouped t2 to the end -> leaves G!
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop(&mut mgr, &vis, t3, vis.len()));
+        assert_eq!(mgr.tab_group_id(t3), None);
+        assert_eq!(mgr.group_tab_count(g), 2);
+
+        // 4. Visual slot mapping skips hidden tabs inside a collapsed group cleanly.
+        assert!(mgr.select_tab(t2));
+        assert!(mgr.set_group_collapsed(g, true));
+        let vis = visible_rects_for(&mgr);
+        assert_eq!(vis.len(), 2); // only t2, t3 visible
+        assert_eq!(visual_slot_to_full_insert_index(&mgr, &vis, 0), 0);
+        assert_eq!(visual_slot_to_full_insert_index(&mgr, &vis, 1), 3);
+        assert_eq!(visual_slot_to_full_insert_index(&mgr, &vis, 2), 4);
     }
 }

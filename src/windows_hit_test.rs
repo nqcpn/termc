@@ -17,15 +17,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::tabs::TabId;
 use crate::ui::titlebar::drag::{
-    CrossWindowDropTarget, WindowDropCandidate, hit_test_window_titlebar_drop,
+    CrossWindowDropTarget, TabStripDropZone, WindowDropCandidate, hit_test_window_tab_strip_drop,
 };
 
-/// A tracked Termc window with its native Win32 HWND and local tab pill rects.
+/// A tracked Termc window with its native Win32 HWND, local tab rects, and active drop zone.
 pub(crate) struct NativeWindowEntry<'a> {
     pub window: Window,
     pub hwnd: usize,
     pub fallback_scale: f32,
     pub tab_rects: &'a [(TabId, Rect)],
+    pub drop_zone: TabStripDropZone,
 }
 
 /// Query the live OS cursor position and walk top-level Win32 windows in Z-order
@@ -60,9 +61,10 @@ pub(crate) fn hit_test_native_cross_window_target(
         bounds,
         scale,
         tab_rects: entry.tab_rects.to_vec(),
+        drop_zone: entry.drop_zone,
         z_order: 0,
     };
-    hit_test_window_titlebar_drop((pt.x as f32, pt.y as f32), &candidate)
+    hit_test_window_tab_strip_drop((pt.x as f32, pt.y as f32), &candidate)
 }
 
 fn topmost_visible_window_at(x: i32, y: i32) -> Option<HWND> {

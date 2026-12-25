@@ -10,7 +10,7 @@ use cpui::{Rect, Ui, Waker, Window};
 use crate::profile::{HostKeyCheck, SshAuthMethod, SshProfile, check_known_host, trust_known_host};
 use crate::session::ssh::{HostKeyDecision, HostKeyStore, SshAuth, SshConnectParams, SshSession};
 use crate::session::{LocalPtySession, ShellProfile};
-use crate::tabs::{PaneId, SessionTarget, TabId};
+use crate::tabs::{PaneId, SessionTarget, TabGroupId, TabId};
 use crate::terminal::state::TerminalState;
 use crate::ui::titlebar::compute_detached_window_position;
 
@@ -274,9 +274,7 @@ impl TermcApp {
         let pane_ids: Vec<PaneId> = self
             .window
             .tabs
-            .tabs()
-            .iter()
-            .find(|t| t.id == id)
+            .tab(id)
             .map(|t| t.root.pane_ids())
             .unwrap_or_default();
         if self.window.tabs.close_tab(id) {
@@ -289,6 +287,24 @@ impl TermcApp {
             } else {
                 self.window.viewport.request_focus();
             }
+        }
+    }
+
+    pub(super) fn handle_close_group(&mut self, group_id: TabGroupId, ui: &mut Ui<'_>) {
+        let closed_tabs = self.window.tabs.close_group(group_id);
+        if closed_tabs.is_empty() {
+            return;
+        }
+        for tab in closed_tabs {
+            for pid in tab.root.pane_ids() {
+                self.close_pane_sftp(pid);
+            }
+        }
+        self.window.viewport.clear_selection_drag();
+        if self.window.tabs.is_empty() {
+            ui.request_close();
+        } else {
+            self.window.viewport.on_tab_switched();
         }
     }
 
@@ -431,6 +447,8 @@ impl TermcApp {
         new_state.initialized = true;
         new_state.palette = self.window.palette.clone();
         new_state.font_size = self.window.font_size;
+        new_state.vertical_tabs = self.window.vertical_tabs;
+        new_state.vertical_rail_collapsed = self.window.vertical_rail_collapsed;
 
         let (_new_tab_id, pane_remap) = new_state.tabs.attach_tab(detached);
         for (old_pid, new_pid) in pane_remap {

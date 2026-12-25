@@ -1,7 +1,5 @@
-//! Reusable tab pill widget, right-click context menu, and tab color swatch cache.
-//!
-//! Decoupled from horizontal titlebar chrome so future vertical tabs, tab groups,
-//! and drag-out windows can reuse these primitives directly.
+//! Reusable tab pill widget, right-click context menu (including Edge-style
+//! tab group actions), and tab color swatch cache.
 
 use std::sync::OnceLock;
 
@@ -9,7 +7,10 @@ use cpui::{Bitmap, Color, IconName, Rect, Shortcut, Sizing, Ui};
 
 use crate::tabs::TabColor;
 use crate::ui::titlebar::drag::{InsertEdge, TabDragPayload};
-use crate::ui::titlebar::{TITLEBAR_HEIGHT, TabItemView, TitlebarAction, WindowTargetView};
+use crate::ui::titlebar::group_pill::group_menu_label;
+use crate::ui::titlebar::{
+    TITLEBAR_HEIGHT, TabGroupView, TabItemView, TitlebarAction, WindowTargetView,
+};
 use crate::ui::{ChromeColors, truncate_for_width};
 
 /// Visual drag state applied to an individual tab pill during an active drag.
@@ -19,8 +20,8 @@ pub(crate) struct TabPillDragVisual {
     pub insert_edge: Option<InsertEdge>,
 }
 
-/// Render a single tab pill with status dot, truncated title, close button,
-/// drag source (when `can_drag`), insertion indicator, and context menu.
+/// Render a single horizontal tab pill with status dot, truncated title, close
+/// button, drag source (when `can_drag`), insertion indicator, and context menu.
 ///
 /// Returns the pill's outer bounding [`Rect`] in window logical coordinates.
 #[allow(clippy::too_many_arguments)]
@@ -30,26 +31,29 @@ pub(crate) fn render_tab_pill(
     width: impl Into<Sizing>,
     tab_count: usize,
     can_drag: bool,
+    groups: &[TabGroupView],
+    group_accent: Option<Color>,
     other_windows: &[WindowTargetView],
     pending_tab_grab: &mut Option<(crate::tabs::TabId, (f32, f32))>,
     drag_visual: TabPillDragVisual,
     actions: &mut Vec<TitlebarAction>,
 ) -> Rect {
     let tag_color = tab.color.map(|c| Color::hex(c.hex()));
-    let bg = match (tab.active, tag_color) {
+    let tint = tag_color.or(group_accent);
+    let bg = match (tab.active, tint) {
         (true, Some(tag)) => ChromeColors::TAB_ACTIVE_BG.mix(tag, 0.16),
         (true, None) => ChromeColors::TAB_ACTIVE_BG,
         (false, Some(tag)) => ChromeColors::TAB_INACTIVE_BG.mix(tag, 0.08),
         (false, None) => ChromeColors::TAB_INACTIVE_BG,
     };
-    let inactive_hover_bg = match tag_color {
+    let inactive_hover_bg = match tint {
         Some(tag) => ChromeColors::TAB_INACTIVE_HOVER.mix(tag, 0.14),
         None => ChromeColors::TAB_INACTIVE_HOVER,
     };
-    let border_color = match (tab.active, tag_color) {
-        (true, Some(tag)) => ChromeColors::TAB_BORDER.mix(tag, 0.42),
+    let border_color = match (tab.active, tint) {
+        (true, Some(tag)) => ChromeColors::TAB_BORDER.mix(tag, 0.45),
         (true, None) => ChromeColors::TAB_BORDER,
-        (false, Some(tag)) => ChromeColors::TITLEBAR_BG.mix(tag, 0.22),
+        (false, Some(tag)) => ChromeColors::TITLEBAR_BG.mix(tag, 0.24),
         (false, None) => ChromeColors::TITLEBAR_BG,
     };
     let text_color = if tab.active {
@@ -70,7 +74,7 @@ pub(crate) fn render_tab_pill(
     let mut middle_clicked = false;
     let mut body_resp_out = None;
 
-    let (_, pill_resp) = ui.stack().w(width).h(30).children_with_response(|ui| {
+    let (_, pill_resp) = ui.stack().w(width).h(28).children_with_response(|ui| {
         let pill = ui
             .column()
             .fill()
@@ -91,34 +95,34 @@ pub(crate) fn render_tab_pill(
             pill
         };
         pill.children(|ui| {
-            // Crisp full-width 2px top accent bar (shows assigned TabColor even when inactive).
-            let accent_bg = match (tab.active, tag_color) {
-                (true, Some(tag)) => tag,
-                (false, Some(tag)) => tag.alpha(0.75),
-                (true, None) => ChromeColors::TAB_ACCENT,
-                (false, None) => Color::hex(0x000000).alpha(0.0),
+            // Crisp full-width 2px top accent bar (shows assigned TabColor, group accent, or active accent).
+            let accent_bg = match (tab.active, tag_color, group_accent) {
+                (true, Some(tag), _) => tag,
+                (false, Some(tag), _) => tag.alpha(0.75),
+                (true, None, Some(grp)) => grp,
+                (false, None, Some(_)) => Color::hex(0x000000).alpha(0.0),
+                (true, None, None) => ChromeColors::TAB_ACCENT,
+                (false, None, None) => Color::hex(0x000000).alpha(0.0),
             };
             ui.row().w_fill().h(2).bg(accent_bg).children(|_| {});
 
             ui.row()
                 .w_fill()
-                .h(26)
+                .h(24)
                 .items_center()
                 .pr(6)
                 .gap(4)
                 .children(|ui| {
                     // Status dot + clickable/draggable/right-clickable title region.
                     let body_resp = ui
-                        .canvas(Sizing::FILL, 26)
+                        .canvas(Sizing::FILL, 24)
                         .aria_label(&tab.title)
                         .paint(|p| {
                             let (w, h) = p.size();
-                            // Live / exited status indicator dot.
                             let dot_x = 10.0;
                             let dot_y = (h - 7.0) * 0.5;
                             p.rounded(Rect::new(dot_x, dot_y, 7.0, 7.0), 3.5, dot_color);
 
-                            // Truncate title cleanly inside available width.
                             let font = cpui::Font::ui(12.0);
                             let text_x = dot_x + 14.0;
                             let avail = (w - text_x).max(12.0);
@@ -188,26 +192,41 @@ pub(crate) fn render_tab_pill(
         });
 
         // Non-interactive 2px reorder insertion bar overlay (never shifts tab widths).
-        if let Some(edge) = drag_visual.insert_edge {
-            let bar = ui
-                .row()
-                .absolute()
-                .inset_y(2)
-                .w(2)
-                .bg(ChromeColors::TAB_ACCENT)
-                .rounded(1);
-            let bar = match edge {
-                InsertEdge::Left => bar.left(0),
-                InsertEdge::Right => bar.right(0),
-            };
-            bar.children(|_| {});
+        match drag_visual.insert_edge {
+            Some(InsertEdge::Left) => {
+                ui.row()
+                    .absolute()
+                    .inset_y(2)
+                    .left(0)
+                    .w(2)
+                    .bg(ChromeColors::TAB_ACCENT)
+                    .rounded(1)
+                    .children(|_| {});
+            }
+            Some(InsertEdge::Right) => {
+                ui.row()
+                    .absolute()
+                    .inset_y(2)
+                    .right(0)
+                    .w(2)
+                    .bg(ChromeColors::TAB_ACCENT)
+                    .rounded(1)
+                    .children(|_| {});
+            }
+            _ => {}
         }
     });
 
-    // Right-click context menu attached directly to the interactive tab body canvas
-    // (Container::children_with_response does not bubble secondary_clicked from child widgets).
     if let Some(body_resp) = body_resp_out {
-        render_tab_context_menu(ui, &body_resp, tab, tab_count, other_windows, actions);
+        render_tab_context_menu(
+            ui,
+            &body_resp,
+            tab,
+            tab_count,
+            groups,
+            other_windows,
+            actions,
+        );
     }
 
     if close_clicked || middle_clicked {
@@ -219,12 +238,14 @@ pub(crate) fn render_tab_pill(
     pill_resp.rect()
 }
 
-/// Attach the right-click context menu (Rename, Color swatches, window actions, Close) to `anchor`.
+/// Attach the right-click context menu (Rename, Color swatches, Edge-style Tab
+/// Group actions, window actions, Close) to `anchor`.
 pub(crate) fn render_tab_context_menu(
     ui: &mut Ui<'_>,
     anchor: &cpui::Response,
     tab: &TabItemView,
     tab_count: usize,
+    groups: &[TabGroupView],
     other_windows: &[WindowTargetView],
     actions: &mut Vec<TitlebarAction>,
 ) {
@@ -253,6 +274,68 @@ pub(crate) fn render_tab_context_menu(
                 }
             }
         });
+        ui.menu_separator();
+        match tab.group_id {
+            None => {
+                if ui
+                    .menu_item("Add Tab to New Group")
+                    .icon(IconName::FolderPlus)
+                    .clicked()
+                {
+                    actions.push(TitlebarAction::CreateGroupWithTab(tab.id));
+                }
+                if !groups.is_empty() {
+                    ui.submenu("Add Tab to Group")
+                        .icon(IconName::Layers)
+                        .children(|ui| {
+                            for group in groups {
+                                let label = group_menu_label(group);
+                                if ui
+                                    .menu_item(&label)
+                                    .icon(tab_color_swatch(group.color))
+                                    .clicked()
+                                {
+                                    actions.push(TitlebarAction::AddTabToGroup(tab.id, group.id));
+                                }
+                            }
+                        });
+                }
+            }
+            Some(current_gid) => {
+                if ui
+                    .menu_item("Remove from Group")
+                    .icon(IconName::Layers)
+                    .clicked()
+                {
+                    actions.push(TitlebarAction::RemoveTabFromGroup(tab.id));
+                }
+                if ui
+                    .menu_item("Add Tab to New Group")
+                    .icon(IconName::FolderPlus)
+                    .clicked()
+                {
+                    actions.push(TitlebarAction::CreateGroupWithTab(tab.id));
+                }
+                let other_groups: Vec<&TabGroupView> =
+                    groups.iter().filter(|g| g.id != current_gid).collect();
+                if !other_groups.is_empty() {
+                    ui.submenu("Move to Group")
+                        .icon(IconName::Folder)
+                        .children(|ui| {
+                            for group in other_groups {
+                                let label = group_menu_label(group);
+                                if ui
+                                    .menu_item(&label)
+                                    .icon(tab_color_swatch(group.color))
+                                    .clicked()
+                                {
+                                    actions.push(TitlebarAction::AddTabToGroup(tab.id, group.id));
+                                }
+                            }
+                        });
+                }
+            }
+        }
         ui.menu_separator();
         if ui
             .menu_item("Move to New Window")
@@ -359,14 +442,12 @@ mod tests {
             let bmp = tab_color_swatch(color);
             assert_eq!(bmp.size(), (16, 16));
             let rgba = bmp.rgba();
-            // Center pixel (8, 8) must be opaque with the exact RGB color.
             let center = (8 * 16 + 8) * 4;
             let hex = color.hex();
             assert_eq!(rgba[center], ((hex >> 16) & 0xff) as u8);
             assert_eq!(rgba[center + 1], ((hex >> 8) & 0xff) as u8);
             assert_eq!(rgba[center + 2], (hex & 0xff) as u8);
             assert_eq!(rgba[center + 3], 255);
-            // Corner pixel (0, 0) must be fully transparent.
             assert_eq!(rgba[3], 0);
         }
     }

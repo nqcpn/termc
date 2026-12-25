@@ -588,6 +588,8 @@ impl TabManager {
     /// pulling the group members back together. Use [`Self::move_tab_to_slot`]
     /// for index-based control or [`Self::drag_tab`] for Edge-style drag
     /// into/out of a group.
+    // Index-based reorder API retained for tests; UI drag-and-drop uses move_tab_to_slot and drag_tab.
+    #[allow(dead_code)]
     pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
         let len = self.tabs.len();
         if from >= len || to >= len || from == to {
@@ -613,6 +615,7 @@ impl TabManager {
     /// Move the single tab at `from` to final index `to`, keeping `active_id`
     /// selected. Does not look at group membership; if the move lands inside
     /// another group's span, [`Self::normalize_groups`] restores contiguity.
+    #[allow(dead_code)]
     fn reorder_slice(&mut self, from: usize, to: usize, active_id: Option<TabId>) -> bool {
         if from < to {
             self.tabs[from..=to].rotate_left(1);

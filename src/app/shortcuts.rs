@@ -46,6 +46,20 @@ impl TermcApp {
         let mut consumed = None;
 
         for shortcut in shortcuts {
+            // Ctrl+Shift+, -> Toggle Vertical / Horizontal Tabs (Edge shortcut)
+            if shortcut.mods.ctrl
+                && shortcut.mods.shift
+                && !shortcut.mods.alt
+                && matches!(shortcut.key, KeyCode::Char(',' | '<'))
+            {
+                self.window.vertical_tabs = !self.window.vertical_tabs;
+                self.window.vertical_rail_hover_peek = false;
+                self.window.suppress_hover_peek_until_exit = false;
+                self.window.viewport.request_focus();
+                consumed = Some(shortcut);
+                break;
+            }
+
             // Ctrl+Shift+E -> Toggle SFTP sidebar (when active pane is SSH)
             if shortcut.mods.ctrl
                 && shortcut.mods.shift
