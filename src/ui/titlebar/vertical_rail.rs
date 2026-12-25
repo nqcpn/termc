@@ -14,7 +14,9 @@ use crate::ui::titlebar::drag::{
 use crate::ui::titlebar::group_pill::{
     group_pill_text_color, group_surface_tint, render_group_context_menu,
 };
-use crate::ui::titlebar::tab_pill::render_tab_context_menu;
+use crate::ui::titlebar::tab_pill::{
+    TabStatusBadge, micro_badge_geometry, paint_micro_status_badge, render_tab_context_menu,
+};
 use crate::ui::titlebar::{
     DragFeedbackMode, TabGroupView, TabItemView, TitlebarAction, TitlebarDragContext,
     WindowTargetView, launcher_menu,
@@ -28,19 +30,35 @@ pub const VERTICAL_RAIL_EXPANDED_WIDTH: f32 = 220.0;
 pub const VERTICAL_RAIL_COLLAPSED_WIDTH: f32 = 48.0;
 
 const RAIL_HEADER_HEIGHT: f32 = 36.0;
-/// Session icon geometry inside every vertical tab row (identical in expanded 220px and
-/// collapsed 48px modes so the tab icon never jumps when toggling the rail).
-const TAB_ICON_X: f32 = 7.0;
+/// Horizontal center of the 36px collapsed row card (x = 6..42) inside the rail. Every
+/// icon (tab, group, launcher +, launcher chevron, and the collapse/expand toggle) is
+/// centered on this single vertical spine in BOTH collapsed (48px) and expanded (220px)
+/// modes so toggling the rail produces zero horizontal/vertical icon jump.
+pub(crate) const RAIL_ICON_SPINE_X: f32 = 24.0;
+/// Collapsed row box width (x = 6..42 inside the 48px rail).
+const RAIL_ROW_BOX_W: f32 = 36.0;
+/// Session icon geometry inside every vertical tab row: `13px` icon centered on the
+/// modal x=24 spine inside the 36px row box, i.e. inset `(36 - 13) / 2 = 11.5px`.
 const TAB_ICON_SIZE: f32 = 13.0;
-/// Left padding of the rail header row. Kept identical in expanded (220px) and collapsed
-/// (48px) modes so the collapse/expand toggle button and its icon stay at the exact same
-/// (x, y) position when toggling.
-const RAIL_HEADER_PADDING_X: f32 = 8.0;
+const TAB_ICON_X: f32 = (RAIL_ROW_BOX_W - TAB_ICON_SIZE) * 0.5;
+/// Left padding of the rail header row (same in expanded and collapsed modes). The 28px
+/// collapse/expand toggle button spans x = 10..38, centered on the x=24 icon spine.
+const RAIL_HEADER_PADDING_X: f32 = RAIL_ICON_SPINE_X - 14.0;
+const RAIL_TOGGLE_BTN_W: f32 = 28.0;
+const RAIL_TOGGLE_ICON_SIZE: f32 = 14.0;
 const VERTICAL_TAB_ROW_HEIGHT: f32 = 32.0;
 const VERTICAL_GROUP_HEADER_HEIGHT: f32 = 28.0;
 
-/// Padding between the rail edge and the launcher rows / tab list contents.
+/// Padding between the rail edge and the launcher rows / tab list contents (x = 6).
 const RAIL_LIST_PADDING_X: f32 = 6.0;
+/// Fluent/Edge-style active tab indicator bar (identical in collapsed and expanded modes):
+/// 3px wide x 16px tall, vertically centered in the row, inset 1.5px from the row's left
+/// edge (row-local x = 1.5..4.5) so it never clips the rounded card border and leaves
+/// ~6.5px clear breathing room before the centered x=24 icon spine.
+const ACTIVE_BAR_W: f32 = 3.0;
+const ACTIVE_BAR_H: f32 = 16.0;
+const ACTIVE_BAR_INSET_X: f32 = 1.5;
+const ACTIVE_BAR_RADIUS: f32 = 1.5;
 /// Compact icon-button width shared by the stacked "+ New Tab" row and the launcher
 /// dropdown row in collapsed 48px mode (x = 6..42 inside the rail, matching tab tiles).
 const RAIL_LAUNCHER_ICON_W: f32 = 36.0;
@@ -77,6 +95,14 @@ pub struct VerticalRailOutput {
     pub group_header_canvas_rects: Vec<(TabGroupId, Rect)>,
     /// Screen-space icon rects drawn inside each vertical tab row, keyed by tab id.
     pub tab_icon_rects: Vec<(TabId, Rect)>,
+    /// Screen-space Design A1 micro status badge rects anchored to each tab icon's
+    /// bottom-right corner, keyed by tab id. Only present for abnormal / transitional
+    /// states (connecting = amber, disconnected = red); missing for a normally connected
+    /// tab, which is silent (no dot drawn). Same (x, y) in collapsed and expanded modes.
+    pub tab_badge_rects: Vec<(TabId, Rect)>,
+    /// Screen-space active indicator bar rect (3x16, vertically centered, row-local
+    /// x = 1.5..4.5) for the active tab, identical in collapsed and expanded modes.
+    pub active_bar_rect: Option<Rect>,
 }
 
 /// Render the Edge-style Vertical Tabs Rail (expanded 220px or compact 48px icon rail).
@@ -105,6 +131,8 @@ pub fn render_vertical_rail(
     let mut toggle_button_rect = Rect::default();
     let mut group_header_canvas_rects = Vec::with_capacity(groups.len());
     let mut tab_icon_rects = Vec::with_capacity(tabs.len());
+    let mut tab_badge_rects = Vec::with_capacity(tabs.len());
+    let mut active_bar_rect: Option<Rect> = None;
     let rail_width = if expanded_display {
         VERTICAL_RAIL_EXPANDED_WIDTH
     } else {
@@ -258,23 +286,28 @@ pub fn render_vertical_rail(
                                                     reorder_preview,
                                                 );
                                                 ui.key(("vtab", tab.id), |ui| {
-                                                    let (rect, icon) = render_vertical_tab_row(
-                                                        ui,
-                                                        tab,
-                                                        total_tab_count,
-                                                        can_drag_tabs,
-                                                        expanded_display,
-                                                        groups,
-                                                        Some(group_color),
-                                                        drag_ctx.other_windows,
-                                                        &mut pending_tab_grab,
-                                                        is_dragged,
-                                                        insert_edge,
-                                                        &mut actions,
-                                                        &mut context_menu_open,
-                                                    );
+                                                    let (rect, icon, badge, bar) =
+                                                        render_vertical_tab_row(
+                                                            ui,
+                                                            tab,
+                                                            total_tab_count,
+                                                            can_drag_tabs,
+                                                            expanded_display,
+                                                            groups,
+                                                            Some(group_color),
+                                                            drag_ctx.other_windows,
+                                                            &mut pending_tab_grab,
+                                                            is_dragged,
+                                                            insert_edge,
+                                                            &mut actions,
+                                                            &mut context_menu_open,
+                                                        );
                                                     tab_rects.push((tab.id, rect));
                                                     tab_icon_rects.push((tab.id, icon));
+                                                    if let Some(b) = badge {
+                                                        tab_badge_rects.push((tab.id, b));
+                                                    }
+                                                    active_bar_rect = active_bar_rect.or(bar);
                                                 });
                                             }
                                         });
@@ -310,7 +343,7 @@ pub fn render_vertical_rail(
                                     reorder_preview,
                                 );
                                 ui.key(("vtab", tab.id), |ui| {
-                                    let (rect, icon) = render_vertical_tab_row(
+                                    let (rect, icon, badge, bar) = render_vertical_tab_row(
                                         ui,
                                         tab,
                                         total_tab_count,
@@ -327,6 +360,10 @@ pub fn render_vertical_rail(
                                     );
                                     tab_rects.push((tab.id, rect));
                                     tab_icon_rects.push((tab.id, icon));
+                                    if let Some(b) = badge {
+                                        tab_badge_rects.push((tab.id, b));
+                                    }
+                                    active_bar_rect = active_bar_rect.or(bar);
                                 });
                             }
                         }
@@ -378,6 +415,8 @@ pub fn render_vertical_rail(
         toggle_button_rect,
         group_header_canvas_rects,
         tab_icon_rects,
+        tab_badge_rects,
+        active_bar_rect,
     }
 }
 
@@ -425,29 +464,40 @@ fn render_rail_header(
                     "Collapse Tab Rail",
                 )
             };
-            let btn = ui.canvas(28, 26).aria_label(aria).paint(|p| {
-                let (w, h) = p.size();
-                let hovered = p.response().hovered();
-                if hovered {
-                    p.rounded(
-                        Rect::new(0.0, 0.0, w, h),
-                        5.0,
-                        ChromeColors::WINDOW_BTN_HOVER,
+            let btn = ui
+                .canvas(RAIL_TOGGLE_BTN_W as u32, 26)
+                .aria_label(aria)
+                .paint(|p| {
+                    let (_w, h) = p.size();
+                    let hovered = p.response().hovered();
+                    if hovered {
+                        p.rounded(
+                            Rect::new(0.0, 0.0, RAIL_TOGGLE_BTN_W, h),
+                            5.0,
+                            ChromeColors::WINDOW_BTN_HOVER,
+                        );
+                    }
+                    let color = if hovered {
+                        ChromeColors::TEXT_PRIMARY
+                    } else if collapsed_pinned {
+                        ChromeColors::TAB_ACCENT
+                    } else {
+                        ChromeColors::TEXT_MUTED
+                    };
+                    // Centered on the shared x=24 icon spine in both expanded and collapsed
+                    // modes (button spans x=10..38, so the 14px icon sits at local x=7..21,
+                    // screen x = 17..31, center x = 24.0).
+                    p.icon(
+                        icon,
+                        Rect::new(
+                            (RAIL_TOGGLE_BTN_W - RAIL_TOGGLE_ICON_SIZE) * 0.5,
+                            (h - RAIL_TOGGLE_ICON_SIZE) * 0.5,
+                            RAIL_TOGGLE_ICON_SIZE,
+                            RAIL_TOGGLE_ICON_SIZE,
+                        ),
+                        color,
                     );
-                }
-                let color = if hovered {
-                    ChromeColors::TEXT_PRIMARY
-                } else if collapsed_pinned {
-                    ChromeColors::TAB_ACCENT
-                } else {
-                    ChromeColors::TEXT_MUTED
-                };
-                p.icon(
-                    icon,
-                    Rect::new((w - 14.0) * 0.5, (h - 14.0) * 0.5, 14.0, 14.0),
-                    color,
-                );
-            });
+                });
             toggle_rect = btn.rect();
             ui.tooltip(&btn, tip);
             if btn.clicked() {
@@ -530,7 +580,9 @@ fn render_vertical_group_header(
                     p.rounded(Rect::new(0.0, 4.0, 3.0, h - 8.0), 1.5, group_color);
                 }
 
-                // Chevron (right when collapsed, down when expanded).
+                // Chevron (right when collapsed, down when expanded): centered on the
+                // shared x=24 icon spine inside the 36px collapsed row box (local x =
+                // 24 - 6 - 5.5 = 12.5 for an 11px glyph) in BOTH expanded and collapsed modes.
                 let chev = if collapsed {
                     IconName::ChevronRight
                 } else {
@@ -538,12 +590,14 @@ fn render_vertical_group_header(
                 };
                 p.icon(
                     chev,
-                    Rect::new(7.0, (h - 11.0) * 0.5, 11.0, 11.0),
+                    Rect::new((RAIL_ROW_BOX_W - 11.0) * 0.5, (h - 11.0) * 0.5, 11.0, 11.0),
                     ChromeColors::TEXT_MUTED,
                 );
 
-                // Crisp colored dot.
-                p.rounded(Rect::new(21.0, (h - 8.0) * 0.5, 8.0, 8.0), 4.0, group_color);
+                // Crisp colored dot centered on the shared x=24 icon spine (local 18 - radius
+                // 4 = 14 inside the 36px row box that starts at rail x=6), identical to the
+                // compact 48px group badge below so toggling never shifts the dot.
+                p.rounded(Rect::new(14.0, (h - 8.0) * 0.5, 8.0, 8.0), 4.0, group_color);
 
                 // Count badge on the right.
                 let count_str = tab_count.to_string();
@@ -563,7 +617,9 @@ fn render_vertical_group_header(
 
                 // Truncated group name.
                 let label_font = Font::ui(11.5);
-                let label_x = 34.0;
+                // Label starts 8px after the 8px dot that is centered on the x=24 spine
+                // (dot right edge = 14 + 8 = 22, label = 22 + 8 = 30).
+                let label_x = 30.0;
                 let avail = (bx - label_x - 6.0).max(12.0);
                 let (display_text, label_color) = if trimmed.is_empty() {
                     ("Unnamed Group", ChromeColors::TEXT_MUTED)
@@ -592,10 +648,9 @@ fn render_vertical_group_header(
                 p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, fill);
                 let font = Font::ui(10.5);
                 // Colored dot at the exact same screen (x, y) as the expanded group header's dot:
-                // expanded header canvas starts at the same x and draws the dot at local x=21,
-                // y=(h-8)/2; the compact badge canvas starts at the same x, so use the same local
-                // coordinates here.
-                p.rounded(Rect::new(21.0, (h - 8.0) * 0.5, 8.0, 8.0), 4.0, group_color);
+                // both canvases start at the same x and draw the 8px dot at local x=14 (center
+                // x = 6 + 14 + 4 = 24.0 on the shared icon spine), y=(h-8)/2.
+                p.rounded(Rect::new(14.0, (h - 8.0) * 0.5, 8.0, 8.0), 4.0, group_color);
                 let _ = font;
             })
     };
@@ -630,6 +685,7 @@ fn render_vertical_group_header(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Render one vertical rail tab row. Returns `(row_rect, icon_rect, badge_rect, active_bar_rect)`.
 fn render_vertical_tab_row(
     ui: &mut Ui<'_>,
     tab: &TabItemView,
@@ -644,7 +700,7 @@ fn render_vertical_tab_row(
     insert_edge: Option<InsertEdge>,
     actions: &mut Vec<TitlebarAction>,
     context_menu_open: &mut bool,
-) -> (Rect, Rect) {
+) -> (Rect, Rect, Option<Rect>, Option<Rect>) {
     let tag_color = tab.color.map(|c| Color::hex(c.hex()));
     let tint = tag_color.or(group_accent);
     let bg = match (tab.active, tint) {
@@ -657,23 +713,23 @@ fn render_vertical_tab_row(
         Some(tag) => ChromeColors::TAB_INACTIVE_HOVER.mix(tag, 0.14),
         None => ChromeColors::TAB_INACTIVE_HOVER,
     };
+    // Cutout ring color under the Design A1 status dot: the row's exact surface color,
+    // which becomes `hover_bg` while an inactive row is hovered (active rows never change bg).
+    let badge_surface_bg = |hovered: bool| {
+        if !tab.active && hovered { hover_bg } else { bg }
+    };
     let border_color = match (tab.active, tint) {
         (true, Some(tag)) => ChromeColors::TAB_BORDER.mix(tag, 0.45),
         (true, None) => ChromeColors::TAB_BORDER,
         (false, _) => Color::hex(0x000000).alpha(0.0),
     };
-    let text_color = if tab.active {
+    let status = TabStatusBadge::from_tab(tab);
+    // Disconnected / exited tabs dim their icon and title text slightly.
+    let text_color = status.style_icon_color(if tab.active {
         ChromeColors::TEXT_PRIMARY
     } else {
         ChromeColors::TEXT_MUTED
-    };
-    let dot_color = if tab.connecting {
-        ChromeColors::STATUS_CONNECTING
-    } else if tab.alive {
-        ChromeColors::STATUS_ONLINE
-    } else {
-        ChromeColors::STATUS_EXITED
-    };
+    });
     let session_icon = if tab.is_ssh {
         IconName::Lock
     } else {
@@ -687,6 +743,13 @@ fn render_vertical_tab_row(
     // Screen-space rect of the session icon inside the row body (identical in expanded and
     // collapsed modes so the icon never jumps when toggling the rail).
     let mut icon_rect_out = Rect::default();
+    // Screen-space rect of the Design A1 micro status badge anchored to the icon's
+    // bottom-right corner (same coordinates in both modes). `None` for a normally
+    // connected/alive tab, which is silent (no dot drawn at all).
+    let mut badge_rect_out: Option<Rect> = None;
+    // Screen-space rect of the Fluent-style active blue indicator bar (3x16, vertically
+    // centered, row-local x=1.5..4.5) — identical in both modes.
+    let mut active_bar_rect_out: Option<Rect> = None;
 
     let row_w: Sizing = if expanded_display {
         Sizing::FILL
@@ -737,28 +800,30 @@ fn render_vertical_tab_row(
                         .aria_label(&tab.title)
                         .paint(|p| {
                             let (w, h) = p.size();
-                            let icon_x = TAB_ICON_X;
-                            let icon_size = TAB_ICON_SIZE;
-                            let icon_color = if tab.active {
+                            let icon_rect = Rect::new(
+                                TAB_ICON_X,
+                                (h - TAB_ICON_SIZE) * 0.5,
+                                TAB_ICON_SIZE,
+                                TAB_ICON_SIZE,
+                            );
+                            let icon_color = status.style_icon_color(if tab.active {
                                 ChromeColors::TEXT_PRIMARY
                             } else {
                                 ChromeColors::TEXT_MUTED
-                            };
-                            p.icon(
-                                session_icon,
-                                Rect::new(icon_x, (h - icon_size) * 0.5, icon_size, icon_size),
-                                icon_color,
+                            });
+                            p.icon(session_icon, icon_rect, icon_color);
+                            // Design A1 micro status badge anchored to the icon's bottom-right
+                            // corner (silent when online; amber for connecting, red for
+                            // disconnected with dimmed icon/text). Replaces the old standalone
+                            // status dot column.
+                            paint_micro_status_badge(
+                                p,
+                                icon_rect,
+                                badge_surface_bg(p.response().hovered()),
+                                status,
                             );
 
-                            // Tiny live/exited status dot.
-                            let status_x = icon_x + icon_size + 5.0;
-                            p.rounded(
-                                Rect::new(status_x, (h - 6.0) * 0.5, 6.0, 6.0),
-                                3.0,
-                                dot_color,
-                            );
-
-                            let mut text_x = status_x + 11.0;
+                            let mut text_x = TAB_ICON_X + TAB_ICON_SIZE + 8.0;
                             if let Some(c) = tag_color {
                                 p.rounded(Rect::new(text_x, (h - 7.0) * 0.5, 7.0, 7.0), 3.5, c);
                                 text_x += 11.0;
@@ -778,6 +843,9 @@ fn render_vertical_tab_row(
                         TAB_ICON_SIZE,
                         TAB_ICON_SIZE,
                     );
+                    badge_rect_out = status
+                        .shows_badge()
+                        .then(|| micro_badge_geometry(icon_rect_out).0);
 
                     if !ui.is_dragging() {
                         ui.tooltip(&body_resp, format_args!("{} — {}", tab.title, tab.detail));
@@ -834,28 +902,30 @@ fn render_vertical_tab_row(
                         .canvas(Sizing::FILL, VERTICAL_TAB_ROW_HEIGHT as u32)
                         .aria_label(&tab.title)
                         .paint(|p| {
-                            let (w, h) = p.size();
-                            let icon_color = if tab.active {
+                            let (_w, h) = p.size();
+                            let icon_rect = Rect::new(
+                                TAB_ICON_X,
+                                (h - TAB_ICON_SIZE) * 0.5,
+                                TAB_ICON_SIZE,
+                                TAB_ICON_SIZE,
+                            );
+                            let icon_color = status.style_icon_color(if tab.active {
                                 ChromeColors::TEXT_PRIMARY
                             } else {
                                 ChromeColors::TEXT_MUTED
-                            };
+                            });
                             // Same icon geometry as the expanded 220px row: the icon stays at the
                             // exact same (x, y) when the rail is expanded or collapsed.
-                            p.icon(
-                                session_icon,
-                                Rect::new(
-                                    TAB_ICON_X,
-                                    (h - TAB_ICON_SIZE) * 0.5,
-                                    TAB_ICON_SIZE,
-                                    TAB_ICON_SIZE,
-                                ),
-                                icon_color,
+                            p.icon(session_icon, icon_rect, icon_color);
+                            // Same Design A1 micro status badge anchored to the icon's
+                            // bottom-right corner at the exact same (x, y) as expanded mode
+                            // (silent when online).
+                            paint_micro_status_badge(
+                                p,
+                                icon_rect,
+                                badge_surface_bg(p.response().hovered()),
+                                status,
                             );
-                            // Status dot directly right of the icon (expanded row's dot x + 2).
-                            let dot_x = TAB_ICON_X + TAB_ICON_SIZE + 7.0;
-                            p.rounded(Rect::new(dot_x, (h - 6.0) * 0.5, 6.0, 6.0), 3.0, dot_color);
-                            let _ = w;
                         });
 
                     let body_rect = body_resp.rect();
@@ -865,6 +935,9 @@ fn render_vertical_tab_row(
                         TAB_ICON_SIZE,
                         TAB_ICON_SIZE,
                     );
+                    badge_rect_out = status
+                        .shows_badge()
+                        .then(|| micro_badge_geometry(icon_rect_out).0);
 
                     if !ui.is_dragging() {
                         ui.tooltip(&body_resp, format_args!("{} — {}", tab.title, tab.detail));
@@ -888,14 +961,21 @@ fn render_vertical_tab_row(
                 }
 
                 if let Some((bar_color, _)) = bar_overlay {
-                    ui.stack().absolute().left(1.0).children(|ui| {
-                        ui.row()
-                            .w(3)
-                            .h(18)
-                            .rounded(2)
-                            .bg(bar_color)
-                            .children(|_| {});
-                    });
+                    // Fluent/Edge-style active indicator bar: 3px wide x 16px tall, vertically
+                    // centered, row-local x = 1.5..4.5 (never clips the card radius and stays
+                    // ~6.5px clear of the centered x=24 icon spine). Identical in both modes.
+                    ui.stack()
+                        .absolute()
+                        .left(ACTIVE_BAR_INSET_X)
+                        .top((VERTICAL_TAB_ROW_HEIGHT - ACTIVE_BAR_H) * 0.5)
+                        .children(|ui| {
+                            ui.row()
+                                .w(ACTIVE_BAR_W.round() as u32)
+                                .h(ACTIVE_BAR_H.round() as u32)
+                                .rounded(ACTIVE_BAR_RADIUS)
+                                .bg(bar_color)
+                                .children(|_| {});
+                        });
                 }
             });
             let _ = box_resp;
@@ -938,13 +1018,28 @@ fn render_vertical_tab_row(
         );
     }
 
+    let row_rect_final = row_resp.rect();
+    if active_bar_rect_out.is_none() && tab.active {
+        active_bar_rect_out = Some(Rect::new(
+            row_rect_final.x + ACTIVE_BAR_INSET_X,
+            row_rect_final.y + (row_rect_final.h - ACTIVE_BAR_H) * 0.5,
+            ACTIVE_BAR_W,
+            ACTIVE_BAR_H,
+        ));
+    }
+
     if close_clicked || middle_clicked {
         actions.push(TitlebarAction::CloseTab(tab.id));
     } else if tab_clicked {
         actions.push(TitlebarAction::SelectTab(tab.id));
     }
 
-    (row_resp.rect(), icon_rect_out)
+    (
+        row_rect_final,
+        icon_rect_out,
+        badge_rect_out,
+        active_bar_rect_out,
+    )
 }
 
 fn attach_vertical_drag_source(
@@ -1006,9 +1101,12 @@ fn render_rail_launcher_rows(
     } else {
         Sizing::Fixed(RAIL_LAUNCHER_ICON_W)
     };
-    // Left inset of the icon inside each row: 9px from the row's left edge in BOTH modes,
-    // which keeps the icon at the same rail X (6 + 9 = 15) as the bar widens.
-    const ICON_INSET_X: f32 = 9.0;
+    // Left inset of the 13px launcher icon inside each row: centered inside the 36px row box
+    // ((36 - 13) / 2 = 11.5px) in BOTH modes, which puts the icon center on the shared
+    // x = 24.0 icon spine (6 + 11.5 + 6.5 = 24.0) exactly like the tab rows.
+    const ICON_INSET_X: f32 = (RAIL_ROW_BOX_W - 13.0) * 0.5;
+    // Expanded-mode label starts 8px after the icon's right edge (11.5 + 13 + 8 = 32.5).
+    const LABEL_X: f32 = ICON_INSET_X + 13.0 + 8.0;
 
     let (_, column_resp) = ui
         .column()
@@ -1041,7 +1139,7 @@ fn render_rail_launcher_rows(
                     );
                     if expanded_display {
                         let font = Font::ui(12.0);
-                        p.text(font, (ICON_INSET_X + 20.0, (h - 15.0) * 0.5), "New Tab", fg);
+                        p.text(font, (LABEL_X, (h - 15.0) * 0.5), "New Tab", fg);
                     }
                 });
             new_tab_rect = new_tab.rect();
@@ -1079,12 +1177,7 @@ fn render_rail_launcher_rows(
                     );
                     if expanded_display {
                         let font = Font::ui(12.0);
-                        p.text(
-                            font,
-                            (ICON_INSET_X + 20.0, (h - 15.0) * 0.5),
-                            "New Session",
-                            fg,
-                        );
+                        p.text(font, (LABEL_X, (h - 15.0) * 0.5), "New Session", fg);
                     }
                 });
             picker_rect = picker.rect();
@@ -1121,6 +1214,9 @@ mod tests {
     use cpui::{App, Context, Offscreen, Theme};
 
     use crate::tabs::TabColor;
+    use crate::ui::titlebar::tab_pill::{
+        MICRO_BADGE_DIAMETER, MICRO_BADGE_RING, TabPillDragVisual,
+    };
 
     fn make_tab(id: u64, title: &str, active: bool) -> TabItemView {
         TabItemView {
@@ -1158,6 +1254,8 @@ mod tests {
         toggle_button_rect: Rect,
         group_header_canvas_rects: Vec<(TabGroupId, Rect)>,
         tab_icon_rects: Vec<(TabId, Rect)>,
+        tab_badge_rects: Vec<(TabId, Rect)>,
+        active_bar_rect: Option<Rect>,
         actions: Vec<TitlebarAction>,
     }
 
@@ -1196,6 +1294,8 @@ mod tests {
                 cap.toggle_button_rect = out.toggle_button_rect;
                 cap.group_header_canvas_rects = out.group_header_canvas_rects;
                 cap.tab_icon_rects = out.tab_icon_rects;
+                cap.tab_badge_rects = out.tab_badge_rects;
+                cap.active_bar_rect = out.active_bar_rect;
                 cap.actions.extend(out.actions);
             });
         }
@@ -1525,6 +1625,19 @@ mod tests {
         );
         assert!((e_toggle_icon.0 - c_toggle_icon.0).abs() < 0.01);
         assert!((e_toggle_icon.1 - c_toggle_icon.1).abs() < 0.01);
+        // The toggle icon is centered on the shared x = 24 icon spine in BOTH modes.
+        assert!(
+            (e_toggle.x + e_toggle.w * 0.5 - RAIL_ICON_SPINE_X).abs() < 0.01,
+            "expanded toggle center x {} != spine {}",
+            e_toggle.x + e_toggle.w * 0.5,
+            RAIL_ICON_SPINE_X
+        );
+        assert!(
+            (c_toggle.x + c_toggle.w * 0.5 - RAIL_ICON_SPINE_X).abs() < 0.01,
+            "collapsed toggle center x {} != spine {}",
+            c_toggle.x + c_toggle.w * 0.5,
+            RAIL_ICON_SPINE_X
+        );
         // Collapsed toggle fits inside the 48px rail.
         assert!(c_toggle.x >= c.rail_rect.x);
         assert!(c_toggle.x + c_toggle.w <= c.rail_rect.x + c.rail_rect.w - 1.0);
@@ -1571,7 +1684,54 @@ mod tests {
             // Icon fits inside the 48px collapsed rail.
             assert!(c_icon.x >= c.rail_rect.x);
             assert!(c_icon.x + c_icon.w <= c.rail_rect.x + c.rail_rect.w - 1.0);
+            // Icon is horizontally centered on the shared x = 24 icon spine in BOTH modes
+            // (equal horizontal margins inside the 36px row box x = 6..42).
+            for (mode, icon) in [("expanded", e_icon), ("collapsed", c_icon)] {
+                assert!(
+                    (icon.x + icon.w * 0.5 - RAIL_ICON_SPINE_X).abs() < 0.01,
+                    "{mode} tab icon {e_id:?} center x {} != spine {}",
+                    icon.x + icon.w * 0.5,
+                    RAIL_ICON_SPINE_X
+                );
+            }
         }
+
+        // (3b) Design A1 micro status badges: normally connected sample tabs are silent
+        // (no dot), and the active blue indicator bar is 3x16, vertically centered,
+        // row-local x = 1.5..4.5, identical in both modes.
+        assert!(
+            e.tab_badge_rects.is_empty() && c.tab_badge_rects.is_empty(),
+            "connected tabs must be silent (no badge): expanded={:?} collapsed={:?}",
+            e.tab_badge_rects,
+            c.tab_badge_rects
+        );
+        let e_bar = e.active_bar_rect.expect("expanded active bar");
+        let c_bar = c.active_bar_rect.expect("collapsed active bar");
+        assert!((e_bar.x - c_bar.x).abs() < 0.01 && (e_bar.y - c_bar.y).abs() < 0.01);
+        assert!((e_bar.w - ACTIVE_BAR_W).abs() < 0.01 && (e_bar.h - ACTIVE_BAR_H).abs() < 0.01);
+        let active_row = e
+            .tab_rects
+            .iter()
+            .find(|(id, _)| *id == TabId(1))
+            .map(|(_, r)| *r)
+            .expect("active row");
+        assert!((e_bar.x - (active_row.x + ACTIVE_BAR_INSET_X)).abs() < 0.01);
+        assert!((e_bar.y - (active_row.y + (active_row.h - ACTIVE_BAR_H) * 0.5)).abs() < 0.01);
+        // Vertical centering: equal 8px above and below inside the 32px row.
+        assert!((e_bar.y - active_row.y - 8.0).abs() < 0.01);
+        // The bar stays clear of the centered icon spine.
+        let active_icon = e
+            .tab_icon_rects
+            .iter()
+            .find(|(id, _)| *id == TabId(1))
+            .map(|(_, r)| *r)
+            .expect("active icon");
+        assert!(
+            e_bar.x + e_bar.w <= active_icon.x,
+            "active bar must not overlap icon: bar right {} icon left {}",
+            e_bar.x + e_bar.w,
+            active_icon.x
+        );
 
         // (4) Group header canvas: same (x, y) in both modes, fits in the 48px rail.
         assert_eq!(
@@ -1607,6 +1767,442 @@ mod tests {
         let c_picker = c.launcher_rect.unwrap();
         assert!((e_plus.x - c_plus.x).abs() < 0.01 && (e_plus.y - c_plus.y).abs() < 0.01);
         assert!((e_picker.x - c_picker.x).abs() < 0.01 && (e_picker.y - c_picker.y).abs() < 0.01);
+        // The 13px "+" and "▾" launcher icons are centered on the shared x = 24 icon
+        // spine inside their rows in BOTH modes (inset (36 - 13) / 2 = 11.5px).
+        for (mode, row) in [
+            ("expanded plus", e_plus),
+            ("collapsed plus", c_plus),
+            ("expanded picker", e_picker),
+            ("collapsed picker", c_picker),
+        ] {
+            let inset = (RAIL_ROW_BOX_W - 13.0) * 0.5;
+            let center_x = row.x + inset + 13.0 * 0.5;
+            assert!(
+                (center_x - RAIL_ICON_SPINE_X).abs() < 0.01,
+                "{mode} icon center x {center_x} != spine {RAIL_ICON_SPINE_X}"
+            );
+        }
+    }
+
+    /// Count pixels within `rect` (logical coordinates, 1x scale) whose RGB is close to `target`.
+    fn count_near(snapshot: &cpui::Snapshot, rect: Rect, target: Color, tol: i32) -> usize {
+        let tr = (target.r * 255.0).round() as i32;
+        let tg = (target.g * 255.0).round() as i32;
+        let tb = (target.b * 255.0).round() as i32;
+        let x0 = rect.x.floor().max(0.0) as u32;
+        let y0 = rect.y.floor().max(0.0) as u32;
+        let x1 = (rect.x + rect.w).ceil() as u32;
+        let y1 = (rect.y + rect.h).ceil() as u32;
+        let mut count = 0;
+        for y in y0..y1.min(snapshot.height) {
+            for x in x0..x1.min(snapshot.width) {
+                let px = snapshot.pixels[(y * snapshot.width + x) as usize];
+                let r = ((px >> 16) & 0xff) as i32;
+                let g = ((px >> 8) & 0xff) as i32;
+                let b = (px & 0xff) as i32;
+                if (r - tr).abs() <= tol && (g - tg).abs() <= tol && (b - tb).abs() <= tol {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn render_with_pointer(
+        captured: Rc<RefCell<Captured>>,
+        tabs: Vec<TabItemView>,
+        groups: Vec<TabGroupView>,
+        expanded: bool,
+        pointer: Option<(f32, f32)>,
+    ) -> (Offscreen, Context) {
+        let mut app = RailHarness {
+            tabs,
+            groups,
+            expanded,
+            collapsed_pinned: !expanded,
+            shell: shell(),
+            captured,
+        };
+        let mut target = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Feedback, false));
+        ctx.input.pointer = pointer;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        (target, ctx)
+    }
+
+    #[test]
+    fn vertical_rail_offscreen_pixels_show_a1_badges_and_centered_active_bar() {
+        // Offscreen pixel assertions in BOTH collapsed (48px) and expanded (220px) modes:
+        // - the active tab's Fluent blue bar is painted inside the rounded card (3px wide,
+        //   vertically centered, never clipped at the top-left corner);
+        // - a normally connected/alive tab renders a completely clean icon (no green dot);
+        // - only connecting (amber) and disconnected (red) tabs show the bottom-right badge,
+        //   at the exact same screen position in both modes (zero jump on expand/collapse).
+        let make_tabs = || {
+            vec![
+                make_tab(1, "Active", true),
+                TabItemView {
+                    connecting: true,
+                    ..make_tab(2, "Connecting", false)
+                },
+                TabItemView {
+                    alive: false,
+                    ..make_tab(3, "Exited", false)
+                },
+            ]
+        };
+        let mut bars = Vec::new();
+        for expanded in [true, false] {
+            let cap = Rc::new(RefCell::new(Captured::default()));
+            let (target, _ctx) =
+                render_with_pointer(cap.clone(), make_tabs(), vec![], expanded, None);
+            let cap = cap.borrow();
+            let snap = target.snapshot();
+
+            // Active bar: 3x16 at row-local x=1.5..4.5, vertically centered in the 32px row.
+            let bar = cap.active_bar_rect.expect("active bar rect");
+            let row = cap
+                .tab_rects
+                .iter()
+                .find(|(id, _)| *id == TabId(1))
+                .map(|(_, r)| *r)
+                .expect("active row");
+            let blue_in_bar = count_near(snap, bar, ChromeColors::TAB_ACCENT, 24);
+            assert!(
+                blue_in_bar >= 24,
+                "expanded={expanded}: active blue bar must be painted ({blue_in_bar} blue px in {bar:?})"
+            );
+            // Nothing blue at the top-left corner above the bar (old bug: bar started at y=0
+            // and was clipped by the rounded card corner).
+            let above = Rect::new(row.x, row.y, 6.0, (bar.y - row.y).max(0.0));
+            assert_eq!(
+                count_near(snap, above, ChromeColors::TAB_ACCENT, 24),
+                0,
+                "expanded={expanded}: active bar must not start at the row top (y=0)"
+            );
+            // Equal vertical margins above/below the bar inside the row.
+            let top_gap = bar.y - row.y;
+            let bottom_gap = (row.y + row.h) - (bar.y + bar.h);
+            assert!(
+                (top_gap - bottom_gap).abs() < 0.51,
+                "expanded={expanded}: bar not vertically centered ({top_gap} vs {bottom_gap})"
+            );
+            bars.push(bar);
+
+            // Design A1: online tab -> no green dot, and active tab icon is NOT dimmed.
+            let online_icon = cap.tab_icon_rects[0].1;
+            let (_online_dot, online_ring) = micro_badge_geometry(online_icon);
+            assert_eq!(
+                count_near(snap, online_ring, ChromeColors::STATUS_ONLINE, 40),
+                0,
+                "expanded={expanded}: online tab must not draw a green badge dot"
+            );
+            // Inactive connected tabs (none here) would also be clean; the connecting tab's
+            // amber badge and the exited tab's red badge ARE painted at the icon corner.
+            let connecting_icon = cap.tab_icon_rects[1].1;
+            let (amber_dot, _) = micro_badge_geometry(connecting_icon);
+            let amber_px = count_near(snap, amber_dot, ChromeColors::STATUS_CONNECTING, 40);
+            assert!(
+                amber_px >= 8,
+                "expanded={expanded}: connecting tab must show amber badge ({amber_px} px)"
+            );
+            let exited_icon = cap.tab_icon_rects[2].1;
+            let (red_dot, _) = micro_badge_geometry(exited_icon);
+            let red_px = count_near(snap, red_dot, ChromeColors::STATUS_EXITED, 40);
+            assert!(
+                red_px >= 8,
+                "expanded={expanded}: exited tab must show red badge ({red_px} px)"
+            );
+            // The exited (disconnected) tab is dimmed: its icon pixels carry noticeably
+            // less luminance than the full-contrast connecting tab's icon.
+            let ink = |rect: Rect| -> f32 {
+                let x0 = rect.x.floor() as u32;
+                let y0 = rect.y.floor() as u32;
+                let x1 = (rect.x + rect.w).ceil() as u32;
+                let y1 = (rect.y + rect.h).ceil() as u32;
+                let mut sum = 0.0;
+                for y in y0..y1.min(snap.height) {
+                    for x in x0..x1.min(snap.width) {
+                        let px = snap.pixels[(y * snap.width + x) as usize];
+                        let r = ((px >> 16) & 0xff) as f32;
+                        let g = ((px >> 8) & 0xff) as f32;
+                        let b = (px & 0xff) as f32;
+                        sum += r + g + b;
+                    }
+                }
+                sum
+            };
+            let connecting_ink = ink(connecting_icon);
+            let exited_ink = ink(exited_icon);
+            assert!(
+                exited_ink < connecting_ink * 0.92,
+                "expanded={expanded}: disconnected tab icon/text must be dimmed ({exited_ink} vs {connecting_ink})"
+            );
+        }
+        assert!((bars[0].x - bars[1].x).abs() < 0.01 && (bars[0].y - bars[1].y).abs() < 0.01);
+
+        // Horizontal tab pills share the same Design A1 badge: connected pill is clean,
+        // connecting pill shows amber, exited pill shows red at the icon's bottom-right.
+        let make_pills = || {
+            [
+                make_tab(1, "Online", false),
+                TabItemView {
+                    connecting: true,
+                    ..make_tab(2, "Connecting", false)
+                },
+                TabItemView {
+                    alive: false,
+                    ..make_tab(3, "Exited", false)
+                },
+            ]
+        };
+        let pill_cap = Rc::new(RefCell::new(Vec::<Rect>::new()));
+        struct PillHarness {
+            tabs: Vec<TabItemView>,
+            cap: Rc<RefCell<Vec<Rect>>>,
+        }
+        impl App for PillHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.row().gap(4).p(4).children(|ui| {
+                    let mut rects = Vec::new();
+                    for tab in &self.tabs {
+                        let mut actions = Vec::new();
+                        let mut pending = None;
+                        let r = crate::ui::titlebar::tab_pill::render_tab_pill(
+                            ui,
+                            tab,
+                            110,
+                            1,
+                            false,
+                            &[],
+                            None,
+                            &[],
+                            &mut pending,
+                            TabPillDragVisual::default(),
+                            &mut actions,
+                        );
+                        rects.push(r);
+                    }
+                    *self.cap.borrow_mut() = rects;
+                });
+            }
+        }
+        let mut pill_app = PillHarness {
+            tabs: make_pills().into_iter().collect(),
+            cap: pill_cap.clone(),
+        };
+        let mut ptarget = Offscreen::new(500.0, 60.0, 1.0).expect("offscreen");
+        let mut pctx = Context::new(Theme::dark());
+        pctx.frame(&mut ptarget, &mut pill_app);
+        pctx.frame(&mut ptarget, &mut pill_app);
+        let psnap = ptarget.snapshot();
+        let prects = pill_cap.borrow().clone();
+        assert_eq!(prects.len(), 3);
+        for (i, prect) in prects.iter().enumerate() {
+            // Icon sits at the pill's left inset; compute the icon rect the same way the
+            // renderer does (body canvas starts after the 2px accent bar, at the pill x).
+            let icon = Rect::new(
+                prect.x + crate::ui::titlebar::tab_pill::TAB_ICON_X + 1.0,
+                prect.y + 2.0 + (24.0 - crate::ui::titlebar::tab_pill::TAB_ICON_SIZE) * 0.5,
+                crate::ui::titlebar::tab_pill::TAB_ICON_SIZE,
+                crate::ui::titlebar::tab_pill::TAB_ICON_SIZE,
+            );
+            let (dot, ring) = micro_badge_geometry(icon);
+            match i {
+                0 => assert_eq!(
+                    count_near(psnap, ring, ChromeColors::STATUS_ONLINE, 40),
+                    0,
+                    "horizontal online pill must not draw a green badge"
+                ),
+                1 => assert!(
+                    count_near(psnap, dot, ChromeColors::STATUS_CONNECTING, 40) >= 8,
+                    "horizontal connecting pill must show amber badge"
+                ),
+                _ => assert!(
+                    count_near(psnap, dot, ChromeColors::STATUS_EXITED, 40) >= 8,
+                    "horizontal exited pill must show red badge"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_rail_badge_cutout_ring_follows_row_hover_bg() {
+        // On hover, the inactive row paints `hover_bg`, so the Design A1 cutout ring around
+        // the amber badge must match that hover bg (not the base bg), otherwise a faint
+        // base-color sliver appears around the badge.
+        let tabs = || {
+            vec![
+                make_tab(1, "Active", true),
+                TabItemView {
+                    connecting: true,
+                    ..make_tab(2, "Connecting", false)
+                },
+            ]
+        };
+        let cap = Rc::new(RefCell::new(Captured::default()));
+        let (target, _ctx) = render_with_pointer(cap.clone(), tabs(), vec![], true, None);
+        let cap = cap.borrow();
+        let row_rect = cap.tab_rects[1].1;
+        let badge = cap
+            .tab_badge_rects
+            .iter()
+            .find(|(id, _)| *id == TabId(2))
+            .map(|(_, r)| *r)
+            .expect("badge");
+        let hover_bg = ChromeColors::TAB_INACTIVE_HOVER;
+
+        // Not hovered: the row around the badge is the plain titlebar bg, ring is base bg.
+        let snap = target.snapshot();
+        let sample = Rect::new(
+            row_rect.x + 2.0,
+            row_rect.y + row_rect.h * 0.5 - 1.0,
+            1.0,
+            2.0,
+        );
+        assert_eq!(
+            count_near(snap, sample, hover_bg, 6),
+            0,
+            "unhovered row must not show hover bg"
+        );
+        drop(cap);
+        drop(target);
+
+        // Hovered: the row bg is hover_bg; ring pixels just outside the amber dot are hover_bg.
+        let cap2 = Rc::new(RefCell::new(Captured::default()));
+        let (target2, ctx2) = render_with_pointer(
+            cap2.clone(),
+            tabs(),
+            vec![],
+            true,
+            Some((row_rect.x + 120.0, row_rect.y + row_rect.h * 0.5)),
+        );
+        let snap2 = target2.snapshot();
+        let _ = ctx2;
+        let hover_row = cap2.borrow().tab_rects[1].1;
+        let hovered_patch = Rect::new(
+            hover_row.x + 2.0,
+            hover_row.y + hover_row.h * 0.5 - 1.0,
+            1.0,
+            2.0,
+        );
+        assert!(
+            count_near(snap2, hovered_patch, hover_bg, 6) >= 1,
+            "hovered inactive row must paint hover bg (patch {:?}, row {:?})",
+            hovered_patch,
+            hover_row
+        );
+        // The 1.5px ring shows hover_bg right next to the dot (ring outer band, not the dot).
+        let ring_band = Rect::new(badge.x - 1.0, badge.y + badge.h * 0.5 - 1.0, 1.0, 1.0);
+        assert!(
+            count_near(snap2, ring_band, hover_bg, 8) >= 1,
+            "badge cutout ring must be painted in the hover bg while hovered (band {:?})",
+            ring_band
+        );
+        // Still amber in the dot center.
+        assert!(
+            count_near(snap2, badge, ChromeColors::STATUS_CONNECTING, 40) >= 8,
+            "amber dot must remain on top of the hover-bg ring"
+        );
+    }
+
+    #[test]
+    fn vertical_rail_active_bar_and_badge_geometry_identical_across_modes() {
+        // A connecting tab, a disconnected tab, and a connected active tab: the amber/red
+        // A1 micro badges live on the icon's bottom-right corner with the exact same
+        // (x, y) in expanded and collapsed modes, and the active bar is a crisp 3x16
+        // vertically centered bar at row-local x = 1.5..4.5 in both modes.
+        let make_tabs = || {
+            vec![
+                make_tab(1, "Active", true),
+                TabItemView {
+                    connecting: true,
+                    ..make_tab(2, "Connecting", false)
+                },
+                TabItemView {
+                    alive: false,
+                    ..make_tab(3, "Exited", false)
+                },
+            ]
+        };
+        let expanded_cap = Rc::new(RefCell::new(Captured::default()));
+        let (_te, _ce) = render(expanded_cap.clone(), make_tabs(), true);
+        let collapsed_cap = Rc::new(RefCell::new(Captured::default()));
+        let (_tc, _cc) = render(collapsed_cap.clone(), make_tabs(), false);
+        let e = expanded_cap.borrow();
+        let c = collapsed_cap.borrow();
+
+        for (name, cap) in [("expanded", &*e), ("collapsed", &*c)] {
+            // Connected/alive active tab is silent: no badge.
+            assert!(
+                !cap.tab_badge_rects.iter().any(|(id, _)| *id == TabId(1)),
+                "{name}: online tab must not draw a badge"
+            );
+            // Connecting and disconnected tabs each draw a 5px badge.
+            assert_eq!(cap.tab_badge_rects.len(), 2, "{name}: badge count");
+            for id in [TabId(2), TabId(3)] {
+                let icon = cap
+                    .tab_icon_rects
+                    .iter()
+                    .find(|(tid, _)| *tid == id)
+                    .map(|(_, r)| *r)
+                    .expect("icon rect");
+                let badge = cap
+                    .tab_badge_rects
+                    .iter()
+                    .find(|(tid, _)| *tid == id)
+                    .map(|(_, r)| *r)
+                    .expect("badge rect");
+                let (expected_dot, expected_ring) = micro_badge_geometry(icon);
+                assert!((badge.x - expected_dot.x).abs() < 0.01);
+                assert!((badge.y - expected_dot.y).abs() < 0.01);
+                assert!((badge.w - MICRO_BADGE_DIAMETER).abs() < 0.01);
+                assert!((badge.h - MICRO_BADGE_DIAMETER).abs() < 0.01);
+                // Badge is centered on the icon's bottom-right corner.
+                assert!((badge.x + badge.w * 0.5 - (icon.x + icon.w)).abs() < 0.01);
+                assert!((badge.y + badge.h * 0.5 - (icon.y + icon.h)).abs() < 0.01);
+                assert!(
+                    (expected_ring.w - (MICRO_BADGE_DIAMETER + 2.0 * MICRO_BADGE_RING)).abs()
+                        < 0.01
+                );
+            }
+        }
+        // Badge coordinates are identical across collapsed and expanded modes.
+        assert_eq!(e.tab_badge_rects.len(), c.tab_badge_rects.len());
+        for ((e_id, e_b), (c_id, c_b)) in e.tab_badge_rects.iter().zip(c.tab_badge_rects.iter()) {
+            assert_eq!(e_id, c_id);
+            assert!((e_b.x - c_b.x).abs() < 0.01, "badge x drift for {e_id:?}");
+            assert!((e_b.y - c_b.y).abs() < 0.01, "badge y drift for {e_id:?}");
+        }
+        // Active bar identical across modes and matching the documented 3x16 geometry.
+        let e_bar = e.active_bar_rect.expect("expanded bar");
+        let c_bar = c.active_bar_rect.expect("collapsed bar");
+        assert!((e_bar.x - c_bar.x).abs() < 0.01 && (e_bar.y - c_bar.y).abs() < 0.01);
+        for (name, cap, bar) in [("expanded", &*e, e_bar), ("collapsed", &*c, c_bar)] {
+            let row = cap
+                .tab_rects
+                .iter()
+                .find(|(id, _)| *id == TabId(1))
+                .map(|(_, r)| *r)
+                .expect("active row");
+            assert!(
+                (bar.x - (row.x + ACTIVE_BAR_INSET_X)).abs() < 0.01,
+                "{name}"
+            );
+            assert!(
+                (bar.y - (row.y + (row.h - ACTIVE_BAR_H) * 0.5)).abs() < 0.01,
+                "{name}"
+            );
+            assert!(
+                (bar.w - 3.0).abs() < 0.01 && (bar.h - 16.0).abs() < 0.01,
+                "{name}"
+            );
+            // Row-local inset 1.5..4.5: clear of the rounded card edge and the x=24 icon.
+            assert!(bar.x - row.x >= 1.0, "{name}");
+            assert_eq!(ACTIVE_BAR_RADIUS, 1.5);
+        }
     }
 
     #[test]

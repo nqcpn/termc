@@ -13,6 +13,12 @@ use crate::ui::titlebar::{
 };
 use crate::ui::{ChromeColors, truncate_for_width};
 
+/// Session icon geometry inside every horizontal tab pill (mirrors the vertical rail's
+/// `TAB_ICON_X` / `TAB_ICON_SIZE` so both layouts render the icon at the same size and the
+/// micro badge sits on the same icon edge).
+pub(crate) const TAB_ICON_X: f32 = 7.0;
+pub(crate) const TAB_ICON_SIZE: f32 = 13.0;
+
 /// Visual drag state applied to an individual tab pill during an active drag.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TabPillDragVisual {
@@ -20,8 +26,115 @@ pub(crate) struct TabPillDragVisual {
     pub insert_edge: Option<InsertEdge>,
 }
 
-/// Render a single horizontal tab pill with status dot, truncated title, close
-/// button, drag source (when `can_drag`), insertion indicator, and context menu.
+/// Design A1 micro status badge (Discord / VS Code style, silent when online): only
+/// abnormal / transitional states get a 5px-diameter dot anchored to the bottom-right
+/// corner of the tab's terminal/SSH icon, with a ~1.5px cutout ring painted in the tab
+/// surface color underneath the dot. A normally connected / alive tab draws NOTHING (the
+/// icon stays completely clean). Shared by horizontal tab pills and vertical rail tab rows
+/// so both layouts render one cohesive badge anchored directly to the icon rect.
+pub(crate) const MICRO_BADGE_DIAMETER: f32 = 5.0;
+pub(crate) const MICRO_BADGE_RADIUS: f32 = MICRO_BADGE_DIAMETER * 0.5;
+/// Cutout ring width painted in the tab surface color around the status dot.
+pub(crate) const MICRO_BADGE_RING: f32 = 1.5;
+
+/// Which visual status the Design A1 micro badge represents. `Connected` is silent (no
+/// badge drawn at all); only `Connecting` and `Disconnected` render a dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabStatusBadge {
+    /// Session is alive and connected: silent, no badge is drawn and the icon/text is clean.
+    Connected,
+    /// Session is connecting / reconnecting (amber/yellow dot).
+    Connecting,
+    /// Session is disconnected / exited / errored (red dot, slightly dimmed icon + text).
+    Disconnected,
+}
+
+impl TabStatusBadge {
+    /// Resolve the badge state from the tab view flags: connecting -> amber, alive ->
+    /// silent (no badge), anything else (exited / disconnected / error) -> red.
+    pub(crate) fn from_tab(tab: &TabItemView) -> Self {
+        if tab.connecting {
+            TabStatusBadge::Connecting
+        } else if tab.alive {
+            TabStatusBadge::Connected
+        } else {
+            TabStatusBadge::Disconnected
+        }
+    }
+
+    /// Status dot color for the states that actually render a badge: connecting =
+    /// amber/yellow, disconnected = red. `Connected` is silent and returns `None`.
+    pub(crate) fn dot_color(self) -> Option<Color> {
+        match self {
+            TabStatusBadge::Connected => None,
+            TabStatusBadge::Connecting => Some(ChromeColors::STATUS_CONNECTING),
+            TabStatusBadge::Disconnected => Some(ChromeColors::STATUS_EXITED),
+        }
+    }
+
+    /// Whether a badge dot is drawn for this state (Design A1: silent when online).
+    pub(crate) fn shows_badge(self) -> bool {
+        self.dot_color().is_some()
+    }
+
+    /// Whether the tab icon / title should be slightly dimmed (disconnected / exited).
+    pub(crate) fn is_dimmed(self) -> bool {
+        matches!(self, TabStatusBadge::Disconnected)
+    }
+
+    /// Apply the disconnected dim to an icon/text color; connected/connecting keep full
+    /// contrast.
+    pub(crate) fn style_icon_color(self, color: Color) -> Color {
+        if self.is_dimmed() {
+            color.alpha(color.a * 0.6)
+        } else {
+            color
+        }
+    }
+}
+
+/// Screen-space geometry of the Design A1 micro status badge anchored to `icon_rect`:
+/// returns `(dot_rect, ring_rect)`. The 5px dot is centered on the icon's bottom-right
+/// corner, and the 8px ring rect (`5 + 2 * 1.5`) is centered on the same point. Pure
+/// geometry helper shared by the renderer and the alignment tests.
+pub(crate) fn micro_badge_geometry(icon_rect: Rect) -> (Rect, Rect) {
+    let center = (icon_rect.x + icon_rect.w, icon_rect.y + icon_rect.h);
+    let dot = Rect::new(
+        center.0 - MICRO_BADGE_RADIUS,
+        center.1 - MICRO_BADGE_RADIUS,
+        MICRO_BADGE_DIAMETER,
+        MICRO_BADGE_DIAMETER,
+    );
+    let ring_r = MICRO_BADGE_RADIUS + MICRO_BADGE_RING;
+    let ring = Rect::new(
+        center.0 - ring_r,
+        center.1 - ring_r,
+        ring_r * 2.0,
+        ring_r * 2.0,
+    );
+    (dot, ring)
+}
+
+/// Paint the Design A1 micro status badge at `icon_rect`'s bottom-right corner: first the
+/// cutout ring in the tab surface color (`surface_bg`), then the status dot on top. A
+/// normally connected (`Connected`) tab draws nothing at all — the icon stays clean.
+pub(crate) fn paint_micro_status_badge(
+    painter: &mut cpui::Painter<'_>,
+    icon_rect: Rect,
+    surface_bg: Color,
+    status: TabStatusBadge,
+) {
+    let Some(dot_color) = status.dot_color() else {
+        return;
+    };
+    let (dot, ring) = micro_badge_geometry(icon_rect);
+    let ring_r = ring.w * 0.5;
+    painter.rounded(ring, ring_r, surface_bg);
+    painter.rounded(dot, MICRO_BADGE_RADIUS, dot_color);
+}
+
+/// Render a single horizontal tab pill with Design A1 icon micro badge, truncated title,
+/// close button, drag source (when `can_drag`), insertion indicator, and context menu.
 ///
 /// Returns the pill's outer bounding [`Rect`] in window logical coordinates.
 #[allow(clippy::too_many_arguments)]
@@ -56,18 +169,12 @@ pub(crate) fn render_tab_pill(
         (false, Some(tag)) => ChromeColors::TITLEBAR_BG.mix(tag, 0.24),
         (false, None) => ChromeColors::TITLEBAR_BG,
     };
-    let text_color = if tab.active {
+    let status = TabStatusBadge::from_tab(tab);
+    let text_color = status.style_icon_color(if tab.active {
         ChromeColors::TEXT_PRIMARY
     } else {
         ChromeColors::TEXT_MUTED
-    };
-    let dot_color = if tab.connecting {
-        ChromeColors::STATUS_CONNECTING
-    } else if tab.alive {
-        ChromeColors::STATUS_ONLINE
-    } else {
-        ChromeColors::STATUS_EXITED
-    };
+    });
 
     let mut close_clicked = false;
     let mut tab_clicked = false;
@@ -113,18 +220,38 @@ pub(crate) fn render_tab_pill(
                 .pr(6)
                 .gap(4)
                 .children(|ui| {
-                    // Status dot + clickable/draggable/right-clickable title region.
+                    // Icon + Design A1 micro status badge (silent when online) + clickable/draggable/right-clickable
+                    // title region. The standalone status dot column is gone: the badge is
+                    // anchored to the icon's bottom-right corner instead.
                     let body_resp = ui
                         .canvas(Sizing::FILL, 24)
                         .aria_label(&tab.title)
                         .paint(|p| {
                             let (w, h) = p.size();
-                            let dot_x = 10.0;
-                            let dot_y = (h - 7.0) * 0.5;
-                            p.rounded(Rect::new(dot_x, dot_y, 7.0, 7.0), 3.5, dot_color);
+                            const ICON_X: f32 = TAB_ICON_X;
+                            const ICON_SIZE: f32 = TAB_ICON_SIZE;
+                            let icon_rect =
+                                Rect::new(ICON_X, (h - ICON_SIZE) * 0.5, ICON_SIZE, ICON_SIZE);
+                            let icon_color = status.style_icon_color(if tab.active {
+                                ChromeColors::TEXT_PRIMARY
+                            } else {
+                                ChromeColors::TEXT_MUTED
+                            });
+                            let icon_name = if tab.is_ssh {
+                                IconName::Lock
+                            } else {
+                                IconName::Terminal
+                            };
+                            p.icon(icon_name, icon_rect, icon_color);
+                            let surface_bg = if !tab.active && p.response().hovered() {
+                                inactive_hover_bg
+                            } else {
+                                bg
+                            };
+                            paint_micro_status_badge(p, icon_rect, surface_bg, status);
 
                             let font = cpui::Font::ui(12.0);
-                            let text_x = dot_x + 14.0;
+                            let text_x = ICON_X + ICON_SIZE + 6.0;
                             let avail = (w - text_x).max(12.0);
                             let label =
                                 truncate_for_width(&tab.title, avail, |s| p.measure(font, s));
@@ -438,6 +565,64 @@ fn build_swatch_bitmap(hex: u32) -> Bitmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn micro_status_badge_is_silent_when_online_and_anchored_to_icon_corner() {
+        use crate::tabs::TabId;
+
+        let tab = |alive: bool, connecting: bool| TabItemView {
+            id: TabId(1),
+            title: "t".to_string(),
+            detail: "d".to_string(),
+            color: None,
+            group_id: None,
+            is_ssh: false,
+            active: false,
+            alive,
+            connecting,
+            hidden: false,
+        };
+        // Design A1: a normally connected/alive tab draws NO badge at all.
+        let connected = TabStatusBadge::from_tab(&tab(true, false));
+        assert_eq!(connected, TabStatusBadge::Connected);
+        assert!(!connected.shows_badge());
+        assert_eq!(connected.dot_color(), None);
+        assert!(!connected.is_dimmed());
+        let base = Color::hex(0x808080);
+        assert_eq!(connected.style_icon_color(base).a, base.a);
+
+        // Connecting / reconnecting -> amber badge, full-contrast icon.
+        let connecting = TabStatusBadge::from_tab(&tab(true, true));
+        assert_eq!(connecting, TabStatusBadge::Connecting);
+        assert!(connecting.shows_badge());
+        assert_eq!(
+            connecting.dot_color(),
+            Some(ChromeColors::STATUS_CONNECTING)
+        );
+        assert!(!connecting.is_dimmed());
+
+        // Disconnected / exited / error -> red badge, dimmed icon/text.
+        let exited = TabStatusBadge::from_tab(&tab(false, false));
+        assert_eq!(exited, TabStatusBadge::Disconnected);
+        assert!(exited.shows_badge());
+        assert_eq!(exited.dot_color(), Some(ChromeColors::STATUS_EXITED));
+        assert!(exited.is_dimmed());
+        assert!(exited.style_icon_color(base).a < base.a);
+
+        // Badge geometry: 5px dot centered on the icon's bottom-right corner with an 8px
+        // cutout ring (5 + 2 * 1.5) on the same center.
+        let icon = Rect::new(11.5, 9.5, 13.0, 13.0);
+        let (dot, ring) = micro_badge_geometry(icon);
+        assert_eq!(dot.w, 5.0);
+        assert_eq!(dot.h, 5.0);
+        assert_eq!(MICRO_BADGE_RADIUS, 2.5);
+        assert!((dot.x + 2.5 - (icon.x + icon.w)).abs() < 1e-4);
+        assert!((dot.y + 2.5 - (icon.y + icon.h)).abs() < 1e-4);
+        assert!((ring.w - 8.0).abs() < 1e-4);
+        assert!((ring.h - 8.0).abs() < 1e-4);
+        assert!((ring.x + ring.w * 0.5 - (dot.x + dot.w * 0.5)).abs() < 1e-4);
+        assert!((ring.y + ring.h * 0.5 - (dot.y + dot.h * 0.5)).abs() < 1e-4);
+    }
 
     #[test]
     fn tab_color_swatches_are_valid_16x16_circles() {

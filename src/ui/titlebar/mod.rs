@@ -323,19 +323,18 @@ pub fn render_titlebar(
                     .items_center()
                     .children(|ui| {
                         if let Some(tab) = active_tab {
-                            let dot_color = if tab.connecting {
-                                ChromeColors::STATUS_CONNECTING
-                            } else if tab.alive {
-                                ChromeColors::STATUS_ONLINE
-                            } else {
-                                ChromeColors::STATUS_EXITED
-                            };
-                            ui.canvas(8, 8).pointer_events_none().paint(|p| {
-                                p.rounded(Rect::new(0.5, 0.5, 7.0, 7.0), 3.5, dot_color);
-                            });
-                            ui.text(&tab.title)
-                                .text_size(12.5)
-                                .text_color(ChromeColors::TEXT_PRIMARY);
+                            // Design A1: a normally connected/alive tab is silent (no dot at
+                            // all); only connecting (amber) and disconnected (red) states
+                            // show a status dot here, matching the tab pill / rail badge.
+                            let status = tab_pill::TabStatusBadge::from_tab(tab);
+                            if let Some(dot_color) = status.dot_color() {
+                                ui.canvas(8, 8).pointer_events_none().paint(|p| {
+                                    p.rounded(Rect::new(0.5, 0.5, 7.0, 7.0), 3.5, dot_color);
+                                });
+                            }
+                            ui.text(&tab.title).text_size(12.5).text_color(
+                                status.style_icon_color(ChromeColors::TEXT_PRIMARY),
+                            );
                             if tab.detail != tab.title {
                                 ui.text("·")
                                     .text_size(11.5)
