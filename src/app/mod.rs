@@ -243,6 +243,10 @@ pub struct TermcApp {
     /// Window to bring to foreground in the next [`App::update`] tick (e.g.
     /// after merging a tab into an existing window).
     pending_focus_window: Option<Window>,
+    /// Deferred outbound Windows OLE drag-and-drop request initiated from an
+    /// SFTP sidebar row and executed in [`App::update`] outside `App::ui`.
+    #[cfg(windows)]
+    pending_sftp_drag: Option<crate::windows_sftp_drag::OutboundSftpDrag>,
 }
 
 impl TermcApp {
@@ -257,6 +261,8 @@ impl TermcApp {
             cross_window_hover: None,
             drag_hover_raise: DragHoverRaiseState::default(),
             pending_focus_window: None,
+            #[cfg(windows)]
+            pending_sftp_drag: None,
         }
     }
 
@@ -377,6 +383,11 @@ impl App for TermcApp {
             && open_windows.contains(&win)
         {
             app.focus_window(win);
+        }
+
+        #[cfg(windows)]
+        if let Some(drag) = self.pending_sftp_drag.take() {
+            crate::windows_sftp_drag::start_outbound_drag(drag);
         }
 
         self.window.poll_sessions_and_sync_blink();

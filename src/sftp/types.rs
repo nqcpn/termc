@@ -22,6 +22,27 @@ pub struct SftpEntry {
     pub permissions: Option<u32>,
 }
 
+/// One entry discovered when recursively listing a remote directory for
+/// outbound drag-and-drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTreeEntry {
+    /// Relative POSIX path segments starting with the dragged root folder name.
+    pub relative_segments: Vec<String>,
+    /// Full POSIX path on the remote host.
+    pub remote_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime: Option<u64>,
+}
+
+/// Resolved target metadata for a remote path (following symlinks via `stat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteEntryMetadata {
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime: Option<u64>,
+}
+
 /// Sort key for [`super::sort_and_filter_entries`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SftpSortKey {

@@ -694,6 +694,26 @@ impl TermcApp {
                         }
                     }
                 }
+                SftpSidebarAction::StartOutboundDrag(entry) => {
+                    #[cfg(windows)]
+                    if let Some(transfer) = self
+                        .window
+                        .sftp_states
+                        .get(&pane_id)
+                        .and_then(|s| s.client.as_ref())
+                        .map(SftpClient::transfer_handle)
+                    {
+                        self.pending_sftp_drag = Some(crate::windows_sftp_drag::OutboundSftpDrag {
+                            entry,
+                            transfer,
+                            source_hwnd: self.window.geometry.native_hwnd,
+                            scale: self.window.geometry.scale,
+                        });
+                        ui.waker().wake();
+                    }
+                    #[cfg(not(windows))]
+                    let _ = entry;
+                }
             }
         }
     }
