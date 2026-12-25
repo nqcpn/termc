@@ -23,11 +23,16 @@ use crate::profile::{
 };
 use crate::session::ssh::HostKeyStore;
 use crate::session::{ShellProfile, default_local_shell, detect_local_shells};
-use crate::tabs::{PaneId, TabId, TabManager};
+use crate::tabs::{PaneId, TabGroupId, TabId, TabManager};
 use crate::terminal::palette::TerminalPalette;
+use crate::ui::notifications::NotificationCenter;
 use crate::ui::sftp::PaneSftpState;
-use crate::ui::titlebar::CrossWindowDropTarget;
+use crate::ui::titlebar::{
+    CrossWindowDropTarget, TITLEBAR_HEIGHT, TabStripDropZone, VERTICAL_RAIL_COLLAPSED_WIDTH,
+    VERTICAL_RAIL_EXPANDED_WIDTH,
+};
 
+use self::chrome::DragHoverRaiseState;
 use self::overlays::OverlayState;
 use self::session_ops::FileHostKeyStore;
 use self::viewport::{DEFAULT_FONT_SIZE, TERMINAL_AREA_TAG, ViewportState};
@@ -123,15 +128,39 @@ struct WindowState {
     /// True once this window donated its final tab to another window and is
     /// waiting for CPUI to finish closing it.
     closing_after_transfer: bool,
+    /// Edge-style Vertical Tabs layout preference (false = Horizontal, true = Vertical).
+    vertical_tabs: bool,
+    /// When `vertical_tabs` is true, whether the left rail is collapsed to compact icon mode.
+    vertical_rail_collapsed: bool,
+    /// Transient hover-peek expansion while `vertical_rail_collapsed` is true.
+    vertical_rail_hover_peek: bool,
+    /// True while any menu hosted by the EXPANDED (hover-peek overlay) rail — tab/group
+    /// right-click context menus, the launcher dropdown, or any nested submenu — is open;
+    /// keeps hover-peek expanded so the menu host stays mounted while the pointer is on
+    /// menu/submenu items outside the 220px rail band.
+    vertical_rail_expanded_menu_open: bool,
+    /// Suppresses immediate hover-peek right after clicking Collapse until the pointer leaves
+    /// the collapsed 48px rail (kept so the collapse click does not instantly re-expand peek).
+    vertical_rail_peek_suppressed: bool,
     viewport: ViewportState,
     overlays: OverlayState,
-    /// Last laid-out tab pill rectangles in window logical coordinates for
-    /// drag reordering and cross-window merge hit-testing.
+    /// Last laid-out visible tab pill/row rectangles in window logical coordinates
+    /// for drag reordering and cross-window merge hit-testing.
     tab_strip_rects: Vec<(TabId, Rect)>,
-    /// Exact pointer coordinates captured on mouse-down over a tab pill so
+    /// Last laid-out tab group pill/header rectangles in window logical coordinates.
+    group_header_rects: Vec<(TabGroupId, Rect)>,
+    /// Last laid-out vertical rail bounding rect when in vertical tabs mode.
+    vertical_rail_rect: Option<Rect>,
+    #[cfg(test)]
+    vertical_rail_launcher_button_rect: Option<Rect>,
+    /// Exact pointer coordinates captured on mouse-down over a tab so
     /// single-tab window drags preserve the grab offset cleanly.
     pending_tab_grab: Option<(TabId, (f32, f32))>,
     geometry: WindowGeometry,
+    notifications: NotificationCenter,
+    notification_bell_rect: Rect,
+    notification_error_status_rect: Option<Rect>,
+    notification_panel_rect: Option<Rect>,
 }
 
 impl WindowState {
@@ -146,11 +175,48 @@ impl WindowState {
             font_size: DEFAULT_FONT_SIZE,
             initialized: false,
             closing_after_transfer: false,
+            vertical_tabs: false,
+            vertical_rail_collapsed: false,
+            vertical_rail_hover_peek: false,
+            vertical_rail_expanded_menu_open: false,
+            vertical_rail_peek_suppressed: false,
             viewport: ViewportState::new(),
             overlays: OverlayState::default(),
             tab_strip_rects: Vec::new(),
+            group_header_rects: Vec::new(),
+            vertical_rail_rect: None,
+            #[cfg(test)]
+            vertical_rail_launcher_button_rect: None,
             pending_tab_grab: None,
             geometry: WindowGeometry::default(),
+            notifications: NotificationCenter::new(),
+            notification_bell_rect: Rect::default(),
+            notification_error_status_rect: None,
+            notification_panel_rect: None,
+        }
+    }
+
+    pub(super) fn effective_vertical_rail_width(&self) -> f32 {
+        if !self.vertical_rail_collapsed || self.vertical_rail_hover_peek {
+            VERTICAL_RAIL_EXPANDED_WIDTH
+        } else {
+            VERTICAL_RAIL_COLLAPSED_WIDTH
+        }
+    }
+
+    pub(super) fn active_drop_zone(&self) -> TabStripDropZone {
+        if self.vertical_tabs {
+            let rail_width = self
+                .vertical_rail_rect
+                .map_or_else(|| self.effective_vertical_rail_width(), |r| r.w);
+            let bottom = self.geometry.bounds.h.max(TITLEBAR_HEIGHT);
+            TabStripDropZone::VerticalRail {
+                rail_width,
+                top: 0.0,
+                bottom,
+            }
+        } else {
+            TabStripDropZone::HorizontalTitlebar
         }
     }
 }
@@ -171,6 +237,9 @@ pub struct TermcApp {
     z_order_seq: u64,
     /// Live cross-window drag hover state shared across windows.
     cross_window_hover: Option<CrossWindowHover>,
+    /// Deduplication & boundary-hysteresis state for raising whichever Termc window
+    /// is hovered during an active tab drag without stealing focus/capture.
+    drag_hover_raise: DragHoverRaiseState,
     /// Window to bring to foreground in the next [`App::update`] tick (e.g.
     /// after merging a tab into an existing window).
     pending_focus_window: Option<Window>,
@@ -186,6 +255,7 @@ impl TermcApp {
             next_window_id: 2,
             z_order_seq: 0,
             cross_window_hover: None,
+            drag_hover_raise: DragHoverRaiseState::default(),
             pending_focus_window: None,
         }
     }
@@ -275,6 +345,13 @@ impl App for TermcApp {
             .filter(|w| !open_windows.contains(w))
             .collect();
         for win in stale {
+            self.drag_hover_raise.on_window_closed(win);
+            if self
+                .cross_window_hover
+                .is_some_and(|h| h.source_window == win || h.target.target_window == win)
+            {
+                self.cross_window_hover = None;
+            }
             if let Some(mut state) = self.inactive_windows.remove(&win) {
                 state.close_all_sessions();
             }
@@ -282,6 +359,13 @@ impl App for TermcApp {
         if !open_windows.contains(&self.active_window)
             && let Some(&next_win) = self.inactive_windows.keys().next()
         {
+            let closed_active = self.active_window;
+            self.drag_hover_raise.on_window_closed(closed_active);
+            if self.cross_window_hover.is_some_and(|h| {
+                h.source_window == closed_active || h.target.target_window == closed_active
+            }) {
+                self.cross_window_hover = None;
+            }
             self.window.close_all_sessions();
             if let Some(next_state) = self.inactive_windows.remove(&next_win) {
                 self.active_window = next_win;
@@ -346,10 +430,39 @@ impl App for TermcApp {
             .bg(self.window.palette.background)
             .children_with_response(|ui| {
                 self.render_top_titlebar(ui);
-                ui.row().fill().children(|ui| {
-                    self.render_terminal_viewport(ui, consumed_shortcut);
-                    self.render_active_sftp_sidebar(ui);
-                });
+                if self.window.vertical_tabs {
+                    self.sync_vertical_rail_hover_peek(ui);
+                    let is_peek_overlay =
+                        self.window.vertical_rail_collapsed && self.window.vertical_rail_hover_peek;
+                    ui.stack().fill().children(|ui| {
+                        ui.row().fill().children(|ui| {
+                            if is_peek_overlay {
+                                ui.column()
+                                    .w(VERTICAL_RAIL_COLLAPSED_WIDTH)
+                                    .h_fill()
+                                    .children(|_| {});
+                            } else {
+                                self.render_left_vertical_rail(ui, false);
+                            }
+                            self.render_terminal_viewport(ui, consumed_shortcut);
+                            self.render_active_sftp_sidebar(ui);
+                        });
+                        if is_peek_overlay {
+                            ui.row().absolute().left(0).top(0).bottom(0).children(|ui| {
+                                self.render_left_vertical_rail(ui, true);
+                            });
+                        }
+                    });
+                } else {
+                    self.window.vertical_rail_rect = None;
+                    self.window.vertical_rail_hover_peek = false;
+                    self.window.vertical_rail_expanded_menu_open = false;
+                    self.window.vertical_rail_peek_suppressed = false;
+                    ui.row().fill().children(|ui| {
+                        self.render_terminal_viewport(ui, consumed_shortcut);
+                        self.render_active_sftp_sidebar(ui);
+                    });
+                }
                 self.render_bottom_statusbar(ui);
             });
 
@@ -364,6 +477,7 @@ impl App for TermcApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
+        self.drag_hover_raise.on_window_closed(window);
         self.close_window_state(window);
         true
     }
@@ -1275,5 +1389,1747 @@ mod tests {
         assert_eq!(closes_b.load(Ordering::SeqCst), 1);
         assert_eq!(closes_c.load(Ordering::SeqCst), 1);
         assert_eq!(closes_d.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offscreen_vertical_tabs_toggle_collapsed_rail_and_hover_peek() {
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, c1, _) = TrackingBackend::new();
+        let (b2, c2, _) = TrackingBackend::new();
+        let _t1 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Local 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        let _t2 = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Local 2".to_string(), GridSize::new(80, 24), b2),
+        );
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+
+        // Starts in horizontal mode.
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_tabs);
+        assert!(app.window.vertical_rail_rect.is_none());
+
+        // Toggle to vertical tabs via Ctrl+Shift+, shortcut.
+        ctx.input.push_shortcut(Shortcut::command(',').shift());
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_tabs);
+        assert!(!app.window.vertical_rail_collapsed);
+        let expanded_rect = app.window.vertical_rail_rect.expect("vertical rail rect");
+        assert!(
+            (expanded_rect.w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5,
+            "expanded rail should be ~220px, got {}",
+            expanded_rect.w
+        );
+        assert_eq!(app.window.tab_strip_rects.len(), 2);
+
+        // Click the Collapse Rail button at the top-left of the vertical rail (x=22, y=TITLEBAR_HEIGHT+18).
+        ctx.input.pointer = Some((22.0, TITLEBAR_HEIGHT + 18.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+
+        assert!(app.window.vertical_rail_collapsed);
+        assert!(!app.window.vertical_rail_hover_peek);
+        let collapsed_rect = app.window.vertical_rail_rect.expect("collapsed rail rect");
+        assert!(
+            (collapsed_rect.w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5,
+            "collapsed rail should be ~48px, got {}",
+            collapsed_rect.w
+        );
+
+        // Move pointer into terminal area to clear hover-peek suppression, then hover collapsed rail -> peeks to 220px.
+        ctx.input.pointer = Some((500.0, 200.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_hover_peek);
+
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_collapsed);
+        assert!(app.window.vertical_rail_hover_peek);
+        let peek_rect = app.window.vertical_rail_rect.expect("peek rail rect");
+        assert!(
+            (peek_rect.w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5,
+            "hover-peek overlay should expand to ~220px, got {}",
+            peek_rect.w
+        );
+
+        // Move pointer back out -> returns immediately to 48px compact icon rail.
+        ctx.input.pointer = Some((400.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_hover_peek);
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5
+        );
+
+        // Click top-left toggle button in titlebar -> switches back to horizontal mode.
+        ctx.input.pointer = Some((18.0, 19.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_tabs);
+        assert!(app.window.vertical_rail_rect.is_none());
+
+        app.window.tabs.close_all();
+        assert_eq!(c1.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(c2.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offscreen_collapse_then_immediate_hover_on_collapsed_rail_peeks_without_delay() {
+        // Regression: after clicking Collapse, moving the pointer anywhere inside the old
+        // 220px band (e.g. x~190) must count as leaving the 48px collapsed rail so that
+        // immediately hovering the 48px rail again re-expands hover-peek on the very next
+        // frame, with no multi-second (or any) delay.
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, c1, _) = TrackingBackend::new();
+        let (b2, c2, _) = TrackingBackend::new();
+        let _t1 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Local 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        let _t2 = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Local 2".to_string(), GridSize::new(80, 24), b2),
+        );
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+
+        // Switch to vertical tabs and settle the expanded rail.
+        ctx.input.push_shortcut(Shortcut::command(',').shift());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_tabs);
+        assert!(!app.window.vertical_rail_collapsed);
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5
+        );
+
+        // Click the Collapse button at the top-left of the rail (x=22, y=TITLEBAR_HEIGHT+18):
+        // the rail must collapse to 48px and must not flicker back open on the same/next frame
+        // while the pointer is still over the collapse button.
+        ctx.input.pointer = Some((22.0, TITLEBAR_HEIGHT + 18.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_collapsed);
+        assert!(!app.window.vertical_rail_hover_peek);
+        assert!(app.window.vertical_rail_peek_suppressed);
+        let collapsed_w = app.window.vertical_rail_rect.unwrap().w;
+        assert!(
+            (collapsed_w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5,
+            "collapsed rail should be ~48px, got {collapsed_w}"
+        );
+
+        // Stay over the collapsed rail without leaving it -> still no peek (no flicker).
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_hover_peek);
+        assert!(app.window.vertical_rail_peek_suppressed);
+
+        // Move right of the 48px rail but inside the old 220px expanded band (e.g. x~190):
+        // this must lift the post-collapse suppression.
+        ctx.input.pointer = Some((190.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_hover_peek);
+        assert!(
+            !app.window.vertical_rail_peek_suppressed,
+            "moving out of the 48px collapsed rail must re-arm hover-peek"
+        );
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5
+        );
+
+        // Move left onto the 48px collapsed rail -> hover-peek expands on that very frame.
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.window.vertical_rail_hover_peek,
+            "hovering the 48px collapsed rail after collapse must expand hover-peek immediately"
+        );
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5,
+            "hover-peek overlay should be ~220px"
+        );
+
+        // Moving back out onto the terminal collapses peek again immediately.
+        ctx.input.pointer = Some((190.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+        ctx.input.pointer = Some((500.0, 200.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_hover_peek);
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5
+        );
+
+        app.window.tabs.close_all();
+        assert_eq!(c1.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(c2.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offscreen_context_menu_stays_open_when_pointer_leaves_tab_area() {
+        // Covers horizontal titlebar, expanded vertical rail, and collapsed vertical rail
+        // hover-peek: moving the pointer off the tab (e.g. onto menu items or the terminal
+        // area) must never auto-close the tab/group right-click context menu.
+        for mode in 0..4 {
+            let mut app = TermcApp::new();
+            app.window.initialized = true;
+            app.window.vertical_tabs = mode != 0;
+            app.window.vertical_rail_collapsed = mode >= 2;
+            let shell = ShellProfile {
+                id: "pwsh".to_string(),
+                name: "PowerShell".to_string(),
+                program: "pwsh".to_string(),
+                args: Vec::new(),
+                cwd: None,
+            };
+            let (b1, _, _) = TrackingBackend::new();
+            let (b2, _, _) = TrackingBackend::new();
+            let t1 = app.window.tabs.add_tab(
+                shell.clone(),
+                TerminalState::new("Tab 1".to_string(), GridSize::new(80, 24), b1),
+            );
+            let _t2 = app.window.tabs.add_tab(
+                shell.clone(),
+                TerminalState::new("Tab 2".to_string(), GridSize::new(80, 24), b2),
+            );
+            let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+            let mut ctx =
+                Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+            ctx.frame(&mut target, &mut app);
+            if app.window.vertical_rail_collapsed {
+                // Hover into the collapsed rail to trigger peek expansion.
+                ctx.input.pointer = Some((20.0, 150.0));
+                ctx.frame(&mut target, &mut app);
+                ctx.frame(&mut target, &mut app);
+                assert!(
+                    app.window.vertical_rail_hover_peek,
+                    "mode {mode}: hovering collapsed rail should peek"
+                );
+            }
+            let tab_rect = app
+                .window
+                .tab_strip_rects
+                .iter()
+                .find(|(id, _)| *id == t1)
+                .map(|(_, r)| *r)
+                .expect("tab 1 rect");
+            let click_pt = (tab_rect.x + 40.0, tab_rect.y + tab_rect.h * 0.5);
+
+            // Right-click the tab -> context menu opens.
+            ctx.input.pointer = Some(click_pt);
+            ctx.input.secondary = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.secondary = false;
+            ctx.frame(&mut target, &mut app);
+            let snap_open = target.snapshot().pixels.clone();
+
+            // Move the pointer outside the tab/rail area into the terminal viewport.
+            ctx.input.pointer = Some((800.0, 500.0));
+            ctx.frame(&mut target, &mut app);
+            let snap_after = target.snapshot().pixels.clone();
+            let changed = snap_open
+                .iter()
+                .zip(snap_after.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                changed, 0,
+                "mode {mode}: context menu must stay rendered when pointer leaves the tab area"
+            );
+            if app.window.vertical_rail_collapsed {
+                assert!(
+                    app.window.vertical_rail_hover_peek,
+                    "mode {mode}: hover-peek must stay expanded while a rail context menu is open"
+                );
+            }
+
+            // Clicking the first menu item ("Rename…") below the right-click point opens the
+            // rename dialog, proving the menu is still live and interactive.
+            ctx.input.pointer = Some((click_pt.0 + 30.0, click_pt.1 + 14.0));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            assert!(
+                app.window.overlays.rename_tab.is_some(),
+                "mode {mode}: clicking Rename… in the still-open menu should open the rename dialog"
+            );
+            app.window.overlays.rename_tab = None;
+            ctx.frame(&mut target, &mut app);
+
+            // Once the menu is closed, moving out of the collapsed rail collapses peek again.
+            ctx.input.pointer = Some((800.0, 500.0));
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            if app.window.vertical_rail_collapsed {
+                assert!(
+                    !app.window.vertical_rail_hover_peek,
+                    "mode {mode}: peek should collapse again after the menu closes"
+                );
+            }
+            app.window.tabs.close_all();
+        }
+    }
+
+    #[test]
+    fn offscreen_group_context_menu_stays_open_in_collapsed_peek_rail() {
+        use crate::tabs::TabColor;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+        app.window.vertical_rail_collapsed = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, _, _) = TrackingBackend::new();
+        let (b2, _, _) = TrackingBackend::new();
+        let t1 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Tab 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        let _t2 = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Tab 2".to_string(), GridSize::new(80, 24), b2),
+        );
+        let gid = app
+            .window
+            .tabs
+            .create_group_with_tab(t1, "Backend", Some(TabColor::Purple))
+            .unwrap();
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+        ctx.frame(&mut target, &mut app);
+
+        // Peek the collapsed rail, then right-click the group badge/header.
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+        let header_rect = app
+            .window
+            .group_header_rects
+            .iter()
+            .find(|(id, _)| *id == gid)
+            .map(|(_, r)| *r)
+            .expect("group header rect");
+        ctx.input.pointer = Some((header_rect.x + 20.0, header_rect.y + header_rect.h * 0.5));
+        ctx.input.secondary = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.secondary = false;
+        ctx.frame(&mut target, &mut app);
+        // Moving out of the rail onto the terminal must keep the group menu and peek open.
+        // (Pixels can differ because hover highlight fades, so verify via peek state and by
+        // activating a menu item below.)
+        ctx.input.pointer = Some((800.0, 500.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.window.vertical_rail_hover_peek,
+            "hover-peek must stay expanded while the rail group context menu is open"
+        );
+
+        // Click the first item ("Rename Group…") -> edit group dialog opens.
+        let item_pt = (
+            header_rect.x + 20.0 + 30.0,
+            header_rect.y + header_rect.h * 0.5 + 14.0,
+        );
+        ctx.input.pointer = Some(item_pt);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        assert!(
+            app.window
+                .overlays
+                .edit_group
+                .as_ref()
+                .is_some_and(|s| s.group_id == gid),
+            "clicking Rename Group… should open the edit group dialog"
+        );
+        app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_collapsed_peek_launcher_ssh_group_submenu_stays_open_outside_rail() {
+        use crate::profile::{ProfileStore, SshAuthMethod, SshProfile};
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "termc-peek-launcher-submenu-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&temp_path);
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+        app.window.vertical_rail_collapsed = true;
+        app.services.profile_store = ProfileStore::load(temp_path.clone());
+        for (i, group) in ["Prod", "Prod", "Prod", "Staging", "Staging", "Staging"]
+            .iter()
+            .enumerate()
+        {
+            app.services.profile_store.upsert(SshProfile {
+                id: format!("ssh-{i}"),
+                name: format!("node-{i}"),
+                group: Some((*group).to_string()),
+                host: format!("10.0.0.{}", i + 1),
+                port: 22,
+                username: "deploy".to_string(),
+                auth: SshAuthMethod::Password,
+                keepalive_secs: 30,
+            });
+        }
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, _, _) = TrackingBackend::new();
+        app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Tab 1".to_string(), GridSize::new(80, 24), b1),
+        );
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+        ctx.frame(&mut target, &mut app);
+
+        // 1. Hover into the collapsed 48px rail -> hover-peek expands to 220px.
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+        let launcher_rect = app
+            .window
+            .vertical_rail_launcher_button_rect
+            .expect("launcher button rect");
+
+        // 2. Click the launcher dropdown button -> level-1 dropdown opens.
+        let picker_center = (
+            launcher_rect.x + launcher_rect.w * 0.5,
+            launcher_rect.y + launcher_rect.h * 0.5,
+        );
+        ctx.input.pointer = Some(picker_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+
+        assert!(
+            app.window.vertical_rail_expanded_menu_open,
+            "launcher dropdown open must set vertical_rail_expanded_menu_open"
+        );
+        assert!(app.window.vertical_rail_hover_peek);
+        let snap_level1 = target.snapshot().pixels.clone();
+
+        // Helper: find pixel center of the level-2 submenu opened strictly to the right of the
+        // level-1 dropdown (which extends up to ~280px because of "Manage SSH Profiles…").
+        let find_submenu_pixel_outside_rail =
+            |before: &[u32], after: &[u32], width: u32, height: u32| -> Option<(f32, f32)> {
+                let mut sum_x = 0.0f64;
+                let mut sum_y = 0.0f64;
+                let mut count = 0usize;
+                for y in (launcher_rect.bottom().round() as u32)..height.saturating_sub(20) {
+                    for x in 320..(width.min(600)) {
+                        let idx = (y * width + x) as usize;
+                        if before[idx] != after[idx] {
+                            sum_x += x as f64;
+                            sum_y += y as f64;
+                            count += 1;
+                        }
+                    }
+                }
+                if count >= 100 {
+                    Some(((sum_x / count as f64) as f32, (sum_y / count as f64) as f32))
+                } else {
+                    None
+                }
+            };
+
+        // 3. Hover down the level-1 dropdown until an SSH group level-2 submenu opens outside x=220.
+        let mut submenu_pt = None;
+        let mut y = launcher_rect.bottom() + 24.0;
+        while y < 500.0 {
+            ctx.input.pointer = Some((launcher_rect.x + 60.0, y));
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            let snap_now = target.snapshot();
+            if let Some(pt) = find_submenu_pixel_outside_rail(
+                &snap_level1,
+                &snap_now.pixels,
+                snap_now.width,
+                snap_now.height,
+            ) {
+                submenu_pt = Some(pt);
+                break;
+            }
+            y += 14.0;
+        }
+        let submenu_pt = submenu_pt.expect("expected SSH group level-2 submenu to open past x=220");
+        assert!(
+            submenu_pt.0 > crate::ui::titlebar::VERTICAL_RAIL_EXPANDED_WIDTH,
+            "submenu point {submenu_pt:?} must lie outside the 220px rail"
+        );
+        let snap_with_submenu = target.snapshot().pixels.clone();
+
+        // 4. Move the pointer onto the level-2 SSH group submenu outside x=220.
+        ctx.input.pointer = Some(submenu_pt);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        assert!(
+            app.window.vertical_rail_hover_peek,
+            "hover-peek rail must stay expanded when pointer moves onto SSH group submenu at {submenu_pt:?}"
+        );
+        assert!(
+            app.window.vertical_rail_expanded_menu_open,
+            "menu open flag must remain true while pointer is on SSH group submenu"
+        );
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w
+                - crate::ui::titlebar::VERTICAL_RAIL_EXPANDED_WIDTH)
+                .abs()
+                < 1.0,
+            "rail width must remain expanded (220px)"
+        );
+        // Verify pixels inside the level-2 submenu at x > 220 are still rendered (not collapsed).
+        let snap_hover_submenu = target.snapshot();
+        let still_differs_from_level1 = find_submenu_pixel_outside_rail(
+            &snap_level1,
+            &snap_hover_submenu.pixels,
+            snap_hover_submenu.width,
+            snap_hover_submenu.height,
+        )
+        .is_some();
+        assert!(
+            still_differs_from_level1,
+            "level-2 SSH group submenu must remain rendered outside x=220"
+        );
+        let _ = snap_with_submenu;
+
+        // 5. Press Escape once: closes only the level-2 submenu; level-1 & peek stay open.
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_expanded_menu_open);
+        assert!(app.window.vertical_rail_hover_peek);
+
+        // Press Escape a second time: closes level-1 dropdown and collapses peek back to 48px.
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_expanded_menu_open);
+        assert!(
+            !app.window.vertical_rail_hover_peek,
+            "hover-peek must collapse once all menus close and pointer is outside x=220"
+        );
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w
+                - crate::ui::titlebar::VERTICAL_RAIL_COLLAPSED_WIDTH)
+                .abs()
+                < 1.0
+        );
+
+        // 6. Re-open peek + launcher dropdown + submenu, then click outside -> closes & collapses.
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+
+        ctx.input.pointer = Some(picker_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_expanded_menu_open);
+
+        ctx.input.pointer = Some((800.0, 500.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_expanded_menu_open);
+        assert!(!app.window.vertical_rail_hover_peek);
+
+        let _ = std::fs::remove_file(&temp_path);
+        app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_collapsed_peek_tab_context_submenu_stays_open_outside_rail() {
+        use crate::tabs::TabColor;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+        app.window.vertical_rail_collapsed = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, _, _) = TrackingBackend::new();
+        let (b2, _, _) = TrackingBackend::new();
+        let t1 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Tab 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        let t2 = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Tab 2".to_string(), GridSize::new(80, 24), b2),
+        );
+        let _gid = app
+            .window
+            .tabs
+            .create_group_with_tab(t2, "Group", Some(TabColor::Blue))
+            .unwrap();
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+        ctx.frame(&mut target, &mut app);
+
+        // Hover into collapsed rail -> peek expands, then right-click Tab 1.
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+
+        let tab_rect = app
+            .window
+            .tab_strip_rects
+            .iter()
+            .find(|(id, _)| *id == t1)
+            .map(|(_, r)| *r)
+            .expect("tab 1 rect");
+        let right_click_pt = (tab_rect.x + 40.0, tab_rect.y + tab_rect.h * 0.5);
+        ctx.input.pointer = Some(right_click_pt);
+        ctx.input.secondary = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.secondary = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_expanded_menu_open);
+        let snap_level1 = target.snapshot().pixels.clone();
+
+        // Hover "Color" submenu item (second item in tab context menu) to open level-2 submenu
+        // to the right of x=220, then move pointer onto the submenu outside x=220.
+        let mut submenu_pt = None;
+        for &dy in &[36.0, 44.0, 52.0] {
+            ctx.input.pointer = Some((right_click_pt.0 + 40.0, right_click_pt.1 + dy));
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            let snap_now = target.snapshot();
+            let mut sum_x = 0.0f64;
+            let mut sum_y = 0.0f64;
+            let mut count = 0usize;
+            for y in 0..snap_now.height {
+                for x in 285..snap_now.width.min(550) {
+                    let idx = (y * snap_now.width + x) as usize;
+                    if snap_level1[idx] != snap_now.pixels[idx] {
+                        sum_x += x as f64;
+                        sum_y += y as f64;
+                        count += 1;
+                    }
+                }
+            }
+            if count >= 100 {
+                submenu_pt = Some(((sum_x / count as f64) as f32, (sum_y / count as f64) as f32));
+                break;
+            }
+        }
+        let submenu_pt = submenu_pt.expect("expected tab context submenu to open past x=220");
+        assert!(submenu_pt.0 > crate::ui::titlebar::VERTICAL_RAIL_EXPANDED_WIDTH);
+
+        ctx.input.pointer = Some(submenu_pt);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+        assert!(app.window.vertical_rail_expanded_menu_open);
+
+        // Clicking an item inside the level-2 submenu (or clicking outside) closes and collapses.
+        ctx.input.pointer = Some((800.0, 500.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_expanded_menu_open);
+        assert!(!app.window.vertical_rail_hover_peek);
+
+        app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_tab_groups_crud_collapse_dialog_and_vertical_drag_into_group() {
+        use crate::tabs::TabColor;
+        use std::sync::atomic::Ordering;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, c1, _) = TrackingBackend::new();
+        let (b2, c2, _) = TrackingBackend::new();
+        let (b3, c3, _) = TrackingBackend::new();
+        let t1 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Tab 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        let t2 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Tab 2".to_string(), GridSize::new(80, 24), b2),
+        );
+        let t3 = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Tab 3".to_string(), GridSize::new(80, 24), b3),
+        );
+
+        let g1 = app
+            .window
+            .tabs
+            .create_group_with_tab(t1, "Backend", Some(TabColor::Purple))
+            .unwrap();
+        assert!(app.window.tabs.add_tab_to_group(t2, g1));
+        assert!(app.window.tabs.select_tab(t3));
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+
+        // Frame 1: expanded group shows header + all 3 tabs.
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.window.group_header_rects.len(), 1);
+        assert_eq!(app.window.tab_strip_rects.len(), 3);
+        let header_rect = app.window.group_header_rects[0].1;
+
+        // Click vertical group header -> collapses group, hiding t1 and t2 (t3 stays visible).
+        ctx.input.pointer = Some((
+            header_rect.x + header_rect.w * 0.5,
+            header_rect.y + header_rect.h * 0.5,
+        ));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+
+        assert!(app.window.tabs.group(g1).unwrap().collapsed);
+        assert_eq!(
+            app.window.tab_strip_rects.len(),
+            1,
+            "collapsed group members should be hidden when active tab is outside group"
+        );
+
+        // Drag ungrouped t3 onto the collapsed group header -> joins group and auto-expands!
+        let t3_rect = app.window.tab_strip_rects[0].1;
+        let header_rect = app.window.group_header_rects[0].1;
+        ctx.input.pointer = Some((t3_rect.x + 60.0, t3_rect.y + t3_rect.h * 0.5));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.pressed = false;
+        ctx.input.pointer = Some((
+            header_rect.x + header_rect.w * 0.5,
+            header_rect.y + header_rect.h * 0.5,
+        ));
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+
+        assert_eq!(app.window.tabs.tab_group_id(t3), Some(g1));
+        assert_eq!(app.window.tabs.group_tab_count(g1), 3);
+        assert!(!app.window.tabs.group(g1).unwrap().collapsed);
+
+        // Open Edit Group dialog, update name & color via dialog state + Enter submit.
+        app.window.overlays.edit_group = Some(crate::ui::titlebar::EditGroupState {
+            group_id: g1,
+            name: "Core Infra".to_string(),
+            color: TabColor::Cyan,
+            select_all_pending: false,
+        });
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.overlays.edit_group.is_some());
+
+        // Rename & recolor directly via TabManager and verify horizontal group rendering too.
+        app.window.overlays.edit_group = None;
+        assert!(app.window.tabs.rename_group(g1, "Core Infra"));
+        assert!(app.window.tabs.set_group_color(g1, TabColor::Cyan));
+        app.window.vertical_tabs = false;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.window.group_header_rects.len(), 1);
+        assert_eq!(app.window.tab_strip_rects.len(), 3);
+
+        // Ungroup leaves all 3 sessions open; close_group closes members cleanly.
+        assert!(app.window.tabs.ungroup(g1));
+        assert!(app.window.tabs.groups().is_empty());
+        assert_eq!(c1.load(Ordering::SeqCst), 0);
+        assert_eq!(c2.load(Ordering::SeqCst), 0);
+        assert_eq!(c3.load(Ordering::SeqCst), 0);
+
+        let g2 = app
+            .window
+            .tabs
+            .create_group_with_tab(t1, "Temp", Some(TabColor::Red))
+            .unwrap();
+        assert!(app.window.tabs.add_tab_to_group(t2, g2));
+        let closed = app.window.tabs.close_group(g2);
+        assert_eq!(closed.len(), 2);
+        assert_eq!(c1.load(Ordering::SeqCst), 1);
+        assert_eq!(c2.load(Ordering::SeqCst), 1);
+        assert_eq!(c3.load(Ordering::SeqCst), 0);
+
+        app.window.tabs.close_all();
+        assert_eq!(c3.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offscreen_vertical_rail_tear_off_inherits_layout_and_cross_window_merges_into_vertical_rail()
+    {
+        use crate::session::SessionEvent;
+        use crate::tabs::TabColor;
+        use crate::ui::titlebar::CrossWindowDropTarget;
+        use std::sync::atomic::Ordering;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+        app.window.vertical_rail_collapsed = false;
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        let (ba, ca, _ina) = TrackingBackend::new();
+        let (bb, cb, inb) = TrackingBackend::new();
+        let tab_a = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Vert A".to_string(), GridSize::new(80, 24), ba),
+        );
+        let tab_b = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Vert B".to_string(), GridSize::new(80, 24), bb),
+        );
+        app.window.tabs.set_tab_color(tab_b, Some(TabColor::Orange));
+
+        let mut target_main = Offscreen::new(900.0, 640.0, 1.0).expect("main target");
+        let mut ctx_main = Context::new(Theme::dark());
+        ctx_main.set_window_position(Some((0.0, 0.0)));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.window.tab_strip_rects.len(), 2);
+
+        // 1. Vertical reorder in rail: drag Vert A below Vert B.
+        let rect_a = app.window.tab_strip_rects[0].1;
+        let rect_b = app.window.tab_strip_rects[1].1;
+        ctx_main.input.pointer = Some((rect_a.x + 60.0, rect_a.y + rect_a.h * 0.5));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((rect_b.x + 60.0, rect_b.y + rect_b.h + 12.0));
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        let reorder_out = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+        assert!(reorder_out.open_windows.is_empty());
+        assert_eq!(app.window.tabs.tabs()[0].id, tab_b);
+        assert_eq!(app.window.tabs.tabs()[1].id, tab_a);
+
+        // Settle layout after vertical reorder.
+        ctx_main.frame(&mut target_main, &mut app);
+
+        // 2. Tear Vert B out of the vertical rail by dragging rightward past rail + threshold!
+        let rect_b_now = app.window.tab_strip_rects[0].1;
+        ctx_main.input.pointer = Some((rect_b_now.x + 60.0, rect_b_now.y + rect_b_now.h * 0.5));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((460.0, rect_b_now.y + rect_b_now.h * 0.5));
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        let detach_out = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+
+        assert_eq!(detach_out.open_windows.len(), 1);
+        let (win2, _) = detach_out.open_windows[0].clone();
+        assert_eq!(app.window_count(), 2);
+        assert_eq!(cb.load(Ordering::SeqCst), 0);
+
+        // Render win2 at (950, 0) and confirm it inherited vertical_tabs == true!
+        let mut target_win2 = Offscreen::new(900.0, 640.0, 1.0).expect("win2 target");
+        let mut ctx_win2 = Context::new(Theme::dark());
+        ctx_win2.set_windows(win2, &[Window::MAIN, win2]);
+        ctx_win2.set_window_position(Some((950.0, 0.0)));
+        ctx_win2.frame(&mut target_win2, &mut app);
+        assert!(
+            app.window.vertical_tabs,
+            "torn-off window must inherit vertical_tabs preference"
+        );
+        assert_eq!(app.window.tabs.len(), 1);
+        let win2_tab_rect = app.window.tab_strip_rects[0].1;
+
+        // 3. Switch MAIN to Horizontal mode and drag MAIN's sole tab (Vert A) onto
+        //    win2's LEFT VERTICAL RAIL -> cross-window hover & live merge!
+        ctx_main.set_windows(Window::MAIN, &[Window::MAIN, win2]);
+        ctx_main.frame(&mut target_main, &mut app);
+        app.window.vertical_tabs = false;
+        ctx_main.frame(&mut target_main, &mut app);
+        assert!(!app.window.vertical_tabs);
+
+        let main_tab_rect = app.window.tab_strip_rects[0].1;
+        ctx_main.input.pointer = Some((main_tab_rect.x + 50.0, main_tab_rect.y + 14.0));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        // Move cursor over win2's left vertical rail below win2's first tab (screen x=1030 -> local_x=80 in win2).
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((950.0 + 80.0, win2_tab_rect.y + win2_tab_rect.h + 15.0));
+        ctx_main.frame(&mut target_main, &mut app);
+
+        assert_eq!(
+            app.cross_window_hover,
+            Some(CrossWindowHover {
+                source_window: Window::MAIN,
+                target: CrossWindowDropTarget {
+                    target_window: win2,
+                    insert_slot: 1,
+                },
+            })
+        );
+
+        // Render win2 with incoming vertical drop highlight.
+        ctx_win2.frame(&mut target_win2, &mut app);
+
+        // Release in MAIN -> merges live Vert A into win2's vertical rail at slot 1 & closes MAIN.
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        let merge_out = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+        assert!(merge_out.request_close);
+        assert_eq!(ca.load(Ordering::SeqCst), 0);
+        assert_eq!(cb.load(Ordering::SeqCst), 0);
+
+        assert!(app.close_requested(Window::MAIN));
+        assert_eq!(ca.load(Ordering::SeqCst), 0);
+
+        inb.lock()
+            .unwrap()
+            .push_back(SessionEvent::Output(b"alive-in-vertical-rail\r\n".to_vec()));
+        ctx_win2.set_windows(win2, &[win2]);
+        ctx_win2.frame(&mut target_win2, &mut app);
+        assert_eq!(app.window.tabs.len(), 2);
+        let titles: Vec<String> = app
+            .window
+            .tabs
+            .tabs()
+            .iter()
+            .map(|t| app.window.tabs.tab_title(t))
+            .collect();
+        assert_eq!(titles, vec!["Vert B", "Vert A"]);
+        assert_eq!(app.window.tabs.active_index(), 1);
+
+        assert!(app.close_requested(win2));
+        assert_eq!(ca.load(Ordering::SeqCst), 1);
+        assert_eq!(cb.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ssh_error_routes_to_notification_center_bell_esc_and_click_outside() {
+        use crate::profile::{SshAuthMethod, SshProfile};
+        use crate::session::{PtySize, SessionBackend, SessionEvent};
+        use crate::terminal::state::{GridSize, TerminalState};
+        use crate::ui::notifications::NotificationLevel;
+        use parking_lot::Mutex;
+        use std::collections::VecDeque;
+
+        struct RecordingEventBackend {
+            events: Arc<Mutex<VecDeque<SessionEvent>>>,
+            written: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl SessionBackend for RecordingEventBackend {
+            fn write(&self, data: &[u8]) -> std::io::Result<()> {
+                self.written.lock().push(data.to_vec());
+                Ok(())
+            }
+            fn resize(&self, _size: PtySize) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn try_recv(&self) -> Option<SessionEvent> {
+                self.events.lock().pop_front()
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn close(&self) {}
+        }
+
+        let ssh_events = Arc::new(Mutex::new(VecDeque::new()));
+        let ssh_written = Arc::new(Mutex::new(Vec::new()));
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+
+        let profile = SshProfile {
+            id: "prod-db".to_string(),
+            name: "prod-db".to_string(),
+            group: None,
+            host: "10.0.0.5".to_string(),
+            port: 22,
+            username: "root".to_string(),
+            auth: SshAuthMethod::Password,
+            keepalive_secs: 30,
+        };
+        let ssh_term = TerminalState::new(
+            "prod-db".to_string(),
+            GridSize::new(80, 24),
+            Box::new(RecordingEventBackend {
+                events: Arc::clone(&ssh_events),
+                written: Arc::clone(&ssh_written),
+            }),
+        );
+        app.window.tabs.add_ssh_tab(profile, ssh_term);
+
+        let verbose_err = "SSH connect to 10.0.0.5:22 failed: Connection refused (os error 10061)";
+        ssh_events
+            .lock()
+            .push_back(SessionEvent::Error(verbose_err.to_string()));
+        ssh_events.lock().push_back(SessionEvent::Exited(None));
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        // Exactly one Error notification; no duplicate "SSH Disconnected" warning.
+        assert_eq!(app.window.notifications.len(), 1);
+        let item = &app.window.notifications.items()[0];
+        assert_eq!(item.level, NotificationLevel::Error);
+        assert_eq!(item.title, "SSH Connection Failed");
+        assert_eq!(item.message, verbose_err);
+        assert_eq!(item.source.as_deref(), Some("prod-db"));
+        assert_eq!(app.window.notifications.unread_count(), 1);
+        assert_eq!(app.window.notifications.visible_toasts().len(), 1);
+
+        let bell = app.window.notification_bell_rect;
+        assert!(bell.right() >= 1080.0, "bell must be far right: {bell:?}");
+        let err_rect = app
+            .window
+            .notification_error_status_rect
+            .expect("bottom-left Error badge rect");
+        assert!(
+            err_rect.x < 100.0,
+            "Error badge must be far left: {err_rect:?}"
+        );
+
+        // Add a live local tab so Esc leakage into the PTY is actively checked.
+        let local_events = Arc::new(Mutex::new(VecDeque::new()));
+        let local_written = Arc::new(Mutex::new(Vec::new()));
+        let local_term = TerminalState::new(
+            "local".to_string(),
+            GridSize::new(80, 24),
+            Box::new(RecordingEventBackend {
+                events: Arc::clone(&local_events),
+                written: Arc::clone(&local_written),
+            }),
+        );
+        app.window
+            .tabs
+            .add_tab(app.services.default_shell.clone(), local_term);
+        ctx.frame(&mut target, &mut app);
+        local_written.lock().clear();
+
+        // Click the Bell button to open the Notification Center panel.
+        let bell_center = (bell.x + bell.w * 0.5, bell.y + bell.h * 0.5);
+        ctx.input.pointer = Some(bell_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+
+        assert!(app.window.notifications.is_panel_open());
+        assert_eq!(app.window.notifications.unread_count(), 0);
+        assert!(app.window.notifications.visible_toasts().is_empty());
+        assert!(app.window.notification_panel_rect.is_some());
+
+        // Press Escape while panel is open: closes panel without leaking `\x1b` to the PTY.
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.notifications.is_panel_open());
+        assert!(
+            local_written.lock().is_empty(),
+            "Escape closing notifications must not leak bytes to PTY, got {:?}",
+            local_written.lock()
+        );
+
+        // Re-open via Bell button, then click outside on terminal viewport to close.
+        ctx.input.pointer = Some(bell_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.notifications.is_panel_open());
+
+        ctx.input.pointer = Some((300.0, 200.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            !app.window.notifications.is_panel_open(),
+            "panel stayed open; panel_rect={:?} bell_rect={:?} err_rect={:?}",
+            app.window.notification_panel_rect,
+            app.window.notification_bell_rect,
+            app.window.notification_error_status_rect
+        );
+
+        app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn sftp_notices_route_into_notification_center() {
+        use crate::profile::{SshAuthMethod, SshProfile};
+        use crate::session::{PtySize, SessionBackend, SessionEvent};
+        use crate::sftp::TransferDirection;
+        use crate::terminal::state::{GridSize, TerminalState};
+        use crate::ui::notifications::NotificationLevel;
+        use crate::ui::sftp::SftpNotice;
+
+        struct NoopBackend;
+        impl SessionBackend for NoopBackend {
+            fn write(&self, _data: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn resize(&self, _size: PtySize) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn try_recv(&self) -> Option<SessionEvent> {
+                None
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn close(&self) {}
+        }
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let profile = SshProfile {
+            id: "files-srv".to_string(),
+            name: "files-srv".to_string(),
+            group: None,
+            host: "10.0.0.9".to_string(),
+            port: 22,
+            username: "deploy".to_string(),
+            auth: SshAuthMethod::Password,
+            keepalive_secs: 30,
+        };
+        let term = TerminalState::new(
+            "files-srv".to_string(),
+            GridSize::new(80, 24),
+            Box::new(NoopBackend),
+        );
+        app.window.tabs.add_ssh_tab(profile, term);
+        let pane_id = app.window.tabs.active_pane().unwrap().id;
+        let sftp_state = app.window.sftp_states.entry(pane_id).or_default();
+        sftp_state.pending_notices.push(SftpNotice::Error(
+            "Permission denied listing /root".to_string(),
+        ));
+        sftp_state.pending_notices.push(SftpNotice::TransferFailed {
+            direction: TransferDirection::Upload,
+            file_name: "app.bin".to_string(),
+            reason: "Disk quota exceeded".to_string(),
+        });
+
+        app.poll_sessions_and_sync_blink();
+
+        assert_eq!(app.window.notifications.len(), 2);
+        let items = app.window.notifications.items();
+        assert_eq!(items[0].level, NotificationLevel::Error);
+        assert_eq!(items[0].title, "SFTP Upload Failed");
+        assert_eq!(items[0].message, "app.bin: Disk quota exceeded");
+        assert_eq!(items[0].source.as_deref(), Some("files-srv"));
+
+        assert_eq!(items[1].level, NotificationLevel::Error);
+        assert_eq!(items[1].title, "SFTP Error");
+        assert_eq!(items[1].message, "Permission denied listing /root");
+        assert_eq!(items[1].source.as_deref(), Some("files-srv"));
+
+        app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn cross_window_tab_drag_raises_hovered_full_window_and_supports_overlap_merge_and_return_to_source()
+     {
+        use std::sync::atomic::Ordering;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        // Window 1 (MAIN) at (0, 0) size (800, 600): Tab A + Tab B.
+        let (ba, ca, _) = TrackingBackend::new();
+        let (bb, cb, _) = TrackingBackend::new();
+        let _tab_a = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Main A".to_string(), GridSize::new(80, 24), ba),
+        );
+        let _tab_b = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Main B".to_string(), GridSize::new(80, 24), bb),
+        );
+
+        // Window 2 at (500, 0) size (800, 600) — overlaps MAIN across x in [500, 800)!
+        let win2 = Window::named(("termc-window", 2u64));
+        let mut state2 = WindowState::new(2);
+        state2.initialized = true;
+        let (bc, cc, _) = TrackingBackend::new();
+        state2.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Win2 C".to_string(), GridSize::new(80, 24), bc),
+        );
+        app.inactive_windows.insert(win2, state2);
+
+        // Window 3 at (1000, 0) size (800, 600) — overlaps win2 across x in [1000, 1300)!
+        let win3 = Window::named(("termc-window", 3u64));
+        let mut state3 = WindowState::new(3);
+        state3.initialized = true;
+        let (bd, cd, _) = TrackingBackend::new();
+        state3.tabs.add_tab(
+            shell,
+            TerminalState::new("Win3 D".to_string(), GridSize::new(80, 24), bd),
+        );
+        app.inactive_windows.insert(win3, state3);
+        app.next_window_id = 4;
+
+        let all_wins = [Window::MAIN, win2, win3];
+        let mut target_main = Offscreen::new(800.0, 600.0, 1.0).expect("main");
+        let mut ctx_main = Context::new(Theme::dark());
+        ctx_main.set_windows(Window::MAIN, &all_wins);
+        ctx_main.set_window_position(Some((0.0, 0.0)));
+
+        let mut target_win2 = Offscreen::new(800.0, 600.0, 1.0).expect("win2");
+        let mut ctx_win2 = Context::new(Theme::dark());
+        ctx_win2.set_windows(win2, &all_wins);
+        ctx_win2.set_window_position(Some((500.0, 0.0)));
+
+        let mut target_win3 = Offscreen::new(800.0, 600.0, 1.0).expect("win3");
+        let mut ctx_win3 = Context::new(Theme::dark());
+        ctx_win3.set_windows(win3, &all_wins);
+        ctx_win3.set_window_position(Some((1000.0, 0.0)));
+
+        // Lay out win3 -> win2 -> MAIN so initial Z-order is MAIN > win2 > win3.
+        ctx_win3.frame(&mut target_win3, &mut app);
+        ctx_win2.frame(&mut target_win2, &mut app);
+        ctx_main.frame(&mut target_main, &mut app);
+        let z_main_init = app.window.geometry.z_order;
+        let z_win2_init = app.inactive_windows[&win2].geometry.z_order;
+        let z_win3_init = app.inactive_windows[&win3].geometry.z_order;
+        assert!(z_main_init > z_win2_init && z_win2_init > z_win3_init);
+
+        // Start dragging Tab B inside MAIN (x~280, y=18 -> drag 20px inside MAIN).
+        ctx_main.input.pointer = Some((280.0, 18.0));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((300.0, 18.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert!(app.drag_hover_raise.is_active_for(Window::MAIN));
+        assert_eq!(
+            app.drag_hover_raise.last_raised_window(),
+            Some(Window::MAIN)
+        );
+        assert_eq!(
+            app.window.geometry.z_order, z_main_init,
+            "dragging inside source window must not redundantly bump Z-order"
+        );
+
+        // 1. Hover win2's exposed TERMINAL BODY (screen (900, 420), far below titlebar!):
+        //    win2 must rise above MAIN even though cursor is not in win2's titlebar yet!
+        ctx_main.input.pointer = Some((900.0, 420.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win2));
+        assert_eq!(app.cross_window_hover, None);
+        let z_win2_raised = app.inactive_windows[&win2].geometry.z_order;
+        assert!(
+            z_win2_raised > app.window.geometry.z_order,
+            "hovering win2's full body must raise win2 above source window MAIN"
+        );
+
+        // Rendering a frame on win2 while MAIN is mid-drag must NOT reset MAIN's drag state.
+        ctx_win2.frame(&mut target_win2, &mut app);
+        assert!(app.drag_hover_raise.is_active_for(Window::MAIN));
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win2));
+
+        // 2. Move into the overlap region over win2's titlebar (screen (600, 18), previously
+        //    occluded by MAIN!). Because win2 was raised, win2 is now topmost and accepts drop!
+        ctx_main.input.pointer = Some((600.0, 18.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(
+            app.cross_window_hover.map(|h| h.target.target_window),
+            Some(win2)
+        );
+        assert_eq!(
+            app.inactive_windows[&win2].geometry.z_order, z_win2_raised,
+            "staying over win2 must be deduplicated with zero extra raises"
+        );
+
+        // 3. Switch hover onto win3's body (screen (1450, 350)) -> win3 rises above win2!
+        ctx_main.input.pointer = Some((1450.0, 350.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win3));
+        let z_win3_raised = app.inactive_windows[&win3].geometry.z_order;
+        assert!(z_win3_raised > z_win2_raised);
+
+        // 4. Move back onto MAIN's exposed body (screen (200, 350)) -> MAIN rises back on top!
+        ctx_main.input.pointer = Some((200.0, 350.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(
+            app.drag_hover_raise.last_raised_window(),
+            Some(Window::MAIN)
+        );
+        assert!(app.window.geometry.z_order > z_win3_raised);
+
+        // 5. Hover win2's exposed titlebar (screen (900, 18)) and release -> merges Tab B into win2!
+        ctx_main.input.pointer = Some((900.0, 18.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win2));
+        assert_eq!(
+            app.cross_window_hover.map(|h| h.target.target_window),
+            Some(win2)
+        );
+
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+
+        assert!(!app.drag_hover_raise.is_active_for(Window::MAIN));
+        assert_eq!(app.drag_hover_raise.last_raised_window(), None);
+        assert_eq!(app.window.tabs.len(), 1);
+        assert_eq!(app.inactive_windows[&win2].tabs.len(), 2);
+        assert_eq!(cb.load(Ordering::SeqCst), 0);
+
+        assert!(app.close_requested(Window::MAIN));
+        assert!(app.close_requested(win2));
+        assert!(app.close_requested(win3));
+        assert_eq!(ca.load(Ordering::SeqCst), 1);
+        assert_eq!(cb.load(Ordering::SeqCst), 1);
+        assert_eq!(cc.load(Ordering::SeqCst), 1);
+        assert_eq!(cd.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn single_tab_drag_raises_hovered_window_preserves_drop_and_restores_source_on_move() {
+        use std::sync::atomic::Ordering;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        // Single-tab MAIN at (0, 0) size (800, 600).
+        let (ba, ca, _) = TrackingBackend::new();
+        app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Sole A".to_string(), GridSize::new(80, 24), ba),
+        );
+
+        // Overlapping win2 at (500, 0) size (800, 600).
+        let win2 = Window::named(("termc-window", 2u64));
+        let mut state2 = WindowState::new(2);
+        state2.initialized = true;
+        let (bb, cb, _) = TrackingBackend::new();
+        state2.tabs.add_tab(
+            shell,
+            TerminalState::new("Win2 B".to_string(), GridSize::new(80, 24), bb),
+        );
+        app.inactive_windows.insert(win2, state2);
+        app.next_window_id = 3;
+
+        let all_wins = [Window::MAIN, win2];
+        let mut target_main = Offscreen::new(800.0, 600.0, 1.0).expect("main");
+        let mut ctx_main = Context::new(Theme::dark());
+        ctx_main.set_windows(Window::MAIN, &all_wins);
+        ctx_main.set_window_position(Some((0.0, 0.0)));
+
+        let mut target_win2 = Offscreen::new(800.0, 600.0, 1.0).expect("win2");
+        let mut ctx_win2 = Context::new(Theme::dark());
+        ctx_win2.set_windows(win2, &all_wins);
+        ctx_win2.set_window_position(Some((500.0, 0.0)));
+
+        // Lay out win2 then MAIN so MAIN starts on top.
+        ctx_win2.frame(&mut target_win2, &mut app);
+        ctx_main.frame(&mut target_main, &mut app);
+        assert!(app.window.geometry.z_order > app.inactive_windows[&win2].geometry.z_order);
+
+        // 1. Start dragging MAIN's sole tab onto win2's body (screen (900, 350)):
+        //    win2 rises above MAIN without aborting the drag.
+        ctx_main.input.pointer = Some((100.0, 18.0));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((900.0, 350.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win2));
+        assert!(app.inactive_windows[&win2].geometry.z_order > app.window.geometry.z_order);
+
+        // 2. Drag back onto MAIN's exposed area (screen (200, 350)) -> MAIN rises back on top!
+        ctx_main.input.pointer = Some((200.0, 350.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(
+            app.drag_hover_raise.last_raised_window(),
+            Some(Window::MAIN)
+        );
+        assert!(app.window.geometry.z_order > app.inactive_windows[&win2].geometry.z_order);
+
+        // 3. Hover win2's body again (win2 rises) and release on win2's body (not titlebar):
+        //    MoveWindow moves MAIN AND restores MAIN back on top of win2!
+        ctx_main.input.pointer = Some((900.0, 350.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert!(app.inactive_windows[&win2].geometry.z_order > app.window.geometry.z_order);
+
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        let move_out = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+        assert!(move_out.window_position.is_some());
+        assert!(!move_out.request_close);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), None);
+        assert!(
+            app.window.geometry.z_order > app.inactive_windows[&win2].geometry.z_order,
+            "moving a single-tab window must restore it on top instead of leaving it behind win2"
+        );
+        let moved_pos = move_out.window_position.unwrap();
+        ctx_main.set_window_position(Some(moved_pos));
+        ctx_main.frame(&mut target_main, &mut app);
+
+        // 4. Drag MAIN's sole tab onto win2's titlebar (screen (620, 18) -> local in MAIN
+        //    (620 - moved_pos.0, 18 - moved_pos.1)) and release -> raises win2 and merges cleanly!
+        ctx_main.input.pointer = Some((100.0, 18.0));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((620.0 - moved_pos.0, 18.0 - moved_pos.1));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win2));
+        assert_eq!(
+            app.cross_window_hover.map(|h| h.target.target_window),
+            Some(win2)
+        );
+
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        let merge_out = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+        assert!(merge_out.request_close);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), None);
+        assert_eq!(app.inactive_windows[&win2].tabs.len(), 2);
+        assert_eq!(ca.load(Ordering::SeqCst), 0);
+
+        assert!(app.close_requested(Window::MAIN));
+        assert!(app.close_requested(win2));
+        assert_eq!(ca.load(Ordering::SeqCst), 1);
+        assert_eq!(cb.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offscreen_drag_ungrouped_tab_into_group_middle_joins_and_boundary_stays_ungrouped() {
+        use crate::tabs::TabColor;
+        use std::sync::atomic::Ordering;
+
+        for vertical in [false, true] {
+            let mut app = TermcApp::new();
+            app.window.initialized = true;
+            app.window.vertical_tabs = vertical;
+            let shell = ShellProfile {
+                id: "pwsh".to_string(),
+                name: "PowerShell".to_string(),
+                program: "pwsh".to_string(),
+                args: Vec::new(),
+                cwd: None,
+            };
+
+            let (bu0, cu0, _) = TrackingBackend::new();
+            let (bg0, cg0, _) = TrackingBackend::new();
+            let (bg1, cg1, _) = TrackingBackend::new();
+            let (bu1, cu1, _) = TrackingBackend::new();
+            let u0 = app.window.tabs.add_tab(
+                shell.clone(),
+                TerminalState::new("U0".to_string(), GridSize::new(80, 24), bu0),
+            );
+            let g0 = app.window.tabs.add_tab(
+                shell.clone(),
+                TerminalState::new("G0".to_string(), GridSize::new(80, 24), bg0),
+            );
+            let g1 = app.window.tabs.add_tab(
+                shell.clone(),
+                TerminalState::new("G1".to_string(), GridSize::new(80, 24), bg1),
+            );
+            let u1 = app.window.tabs.add_tab(
+                shell,
+                TerminalState::new("U1".to_string(), GridSize::new(80, 24), bu1),
+            );
+            let gid = app
+                .window
+                .tabs
+                .create_group_with_tab(g0, "Prod", Some(TabColor::Green))
+                .unwrap();
+            assert!(app.window.tabs.add_tab_to_group(g1, gid));
+            // Order: [u0, g0(G), g1(G), u1]
+
+            let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+            let mut ctx = Context::new(Theme::dark());
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+
+            let rect_of = |app: &TermcApp, id: TabId| -> Rect {
+                app.window
+                    .tab_strip_rects
+                    .iter()
+                    .find(|(tid, _)| *tid == id)
+                    .map(|(_, r)| *r)
+                    .expect("tab rect")
+            };
+
+            // 1. Drag u0 strictly between g0 and g1 (midpoint between g0 center and g1 center) -> joins G!
+            let ru0 = rect_of(&app, u0);
+            let rg0 = rect_of(&app, g0);
+            let rg1 = rect_of(&app, g1);
+            let start_u0 = (ru0.x + ru0.w * 0.5, ru0.y + ru0.h * 0.5);
+            let mid_group = if vertical {
+                (
+                    rg0.x + rg0.w * 0.5,
+                    (rg0.y + rg0.h * 0.5 + rg1.y + rg1.h * 0.5) * 0.5,
+                )
+            } else {
+                (
+                    (rg0.x + rg0.w * 0.5 + rg1.x + rg1.w * 0.5) * 0.5,
+                    rg0.y + rg0.h * 0.5,
+                )
+            };
+            ctx.input.pointer = Some(start_u0);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.pointer = Some(mid_group);
+            ctx.frame(&mut target, &mut app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            ctx.frame(&mut target, &mut app);
+
+            let ids: Vec<TabId> = app.window.tabs.tabs().iter().map(|t| t.id).collect();
+            assert_eq!(
+                ids,
+                vec![g0, u0, g1, u1],
+                "vertical={vertical}: u0 must join G strictly between g0 and g1"
+            );
+            assert_eq!(app.window.tabs.tab_group_id(u0), Some(gid));
+
+            // 2. Drag u0 out past u1 (to the end) -> leaves G cleanly!
+            let ru0_now = rect_of(&app, u0);
+            let ru1_now = rect_of(&app, u1);
+            let end_pt = if vertical {
+                (ru1_now.x + ru1_now.w * 0.5, ru1_now.y + ru1_now.h * 0.85)
+            } else {
+                (ru1_now.x + ru1_now.w * 0.85, ru1_now.y + ru1_now.h * 0.5)
+            };
+            ctx.input.pointer = Some((ru0_now.x + ru0_now.w * 0.5, ru0_now.y + ru0_now.h * 0.5));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.pointer = Some(end_pt);
+            ctx.frame(&mut target, &mut app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            ctx.frame(&mut target, &mut app);
+
+            let ids: Vec<TabId> = app.window.tabs.tabs().iter().map(|t| t.id).collect();
+            assert_eq!(
+                ids,
+                vec![g0, g1, u1, u0],
+                "vertical={vertical}: dragging u0 out past u1 must leave G"
+            );
+            assert_eq!(app.window.tabs.tab_group_id(u0), None);
+
+            // 3. Drag u0 to the outer boundary before g0 -> stays ungrouped!
+            let ru0_end = rect_of(&app, u0);
+            let rg0_now = rect_of(&app, g0);
+            let before_group = if vertical {
+                (rg0_now.x + rg0_now.w * 0.5, rg0_now.y + 4.0)
+            } else {
+                (rg0_now.x + 4.0, rg0_now.y + rg0_now.h * 0.5)
+            };
+            ctx.input.pointer = Some((ru0_end.x + ru0_end.w * 0.5, ru0_end.y + ru0_end.h * 0.5));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.pointer = Some(before_group);
+            ctx.frame(&mut target, &mut app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            ctx.frame(&mut target, &mut app);
+
+            let ids: Vec<TabId> = app.window.tabs.tabs().iter().map(|t| t.id).collect();
+            assert_eq!(
+                ids,
+                vec![u0, g0, g1, u1],
+                "vertical={vertical}: dropping u0 before g0 boundary must stay ungrouped"
+            );
+            assert_eq!(app.window.tabs.tab_group_id(u0), None);
+
+            assert!(app.close_requested(Window::MAIN));
+            assert_eq!(cu0.load(Ordering::SeqCst), 1);
+            assert_eq!(cg0.load(Ordering::SeqCst), 1);
+            assert_eq!(cg1.load(Ordering::SeqCst), 1);
+            assert_eq!(cu1.load(Ordering::SeqCst), 1);
+        }
     }
 }

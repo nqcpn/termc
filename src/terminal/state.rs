@@ -154,6 +154,17 @@ impl EventListener for TermEventProxy {
     }
 }
 
+/// One-shot lifecycle or error notice drained by the app into the Notification Center.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalNotice {
+    Error(String),
+    Exited {
+        exit_code: Option<u32>,
+        was_connected: bool,
+        had_error: bool,
+    },
+}
+
 /// Runtime state of a single terminal pane.
 pub struct TerminalState {
     pub term: Term<TermEventProxy>,
@@ -169,6 +180,7 @@ pub struct TerminalState {
     pending_host_key: Option<HostKeyPrompt>,
     exit_code: Option<u32>,
     last_error: Option<String>,
+    pending_notices: Vec<TerminalNotice>,
     /// Monotonically incremented whenever visible state changes, passed to
     /// `Ui::custom_area(...).revision(...)` for zero-overhead idle frames.
     revision: u64,
@@ -207,6 +219,7 @@ impl TerminalState {
             pending_host_key: None,
             exit_code: None,
             last_error: None,
+            pending_notices: Vec::new(),
             revision: 1,
             pending_output: false,
             preedit: String::new(),
@@ -238,6 +251,7 @@ impl TerminalState {
         self.bump_revision();
     }
 
+    #[allow(dead_code)]
     pub fn status_message(&self) -> Option<&str> {
         self.status_message.as_deref()
     }
@@ -256,12 +270,17 @@ impl TerminalState {
         self.session.ssh_client_handle()
     }
 
+    #[allow(dead_code)]
     pub fn exit_code(&self) -> Option<u32> {
         self.exit_code
     }
 
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    pub fn drain_notices(&mut self) -> Vec<TerminalNotice> {
+        std::mem::take(&mut self.pending_notices)
     }
 
     pub fn revision(&self) -> u64 {
@@ -357,14 +376,23 @@ impl TerminalState {
                     changed = true;
                 }
                 SessionEvent::Exited(code) => {
+                    let was_connected = self.connected;
+                    let had_error = self.last_error.is_some();
                     self.alive = false;
                     self.connected = false;
                     self.status_message = None;
                     self.pending_host_key = None;
                     self.exit_code = code;
+                    self.pending_notices.push(TerminalNotice::Exited {
+                        exit_code: code,
+                        was_connected,
+                        had_error,
+                    });
                     changed = true;
                 }
                 SessionEvent::Error(err) => {
+                    self.pending_notices
+                        .push(TerminalNotice::Error(err.clone()));
                     self.last_error = Some(err);
                     changed = true;
                 }
@@ -421,7 +449,10 @@ impl TerminalState {
             self.bump_revision();
         }
         if let Err(err) = self.session.write(bytes) {
-            self.last_error = Some(err.to_string());
+            let msg = err.to_string();
+            self.pending_notices
+                .push(TerminalNotice::Error(msg.clone()));
+            self.last_error = Some(msg);
             self.bump_revision();
         }
     }
@@ -433,7 +464,10 @@ impl TerminalState {
             return;
         }
         if let Err(err) = self.session.write(bytes) {
-            self.last_error = Some(err.to_string());
+            let msg = err.to_string();
+            self.pending_notices
+                .push(TerminalNotice::Error(msg.clone()));
+            self.last_error = Some(msg);
             self.bump_revision();
         }
     }

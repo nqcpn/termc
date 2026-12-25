@@ -1,14 +1,14 @@
-//! Pure drag-threshold, horizontal reorder slot, cross-window merge hit-testing,
-//! and detached/moved window placement logic for Chrome-like bidirectional tab
-//! tear-off and re-docking.
+//! Pure drag-threshold, horizontal/vertical reorder slot, cross-window merge
+//! hit-testing, and detached/moved window placement logic for Chrome/Edge-like
+//! bidirectional tab tear-off and re-docking in both horizontal and vertical modes.
 
 use cpui::{Rect, Window};
 
-use crate::tabs::{TabColor, TabId};
+use crate::tabs::{TabColor, TabGroupId, TabId};
 
 use super::{BRAND_WIDTH, TITLEBAR_HEIGHT};
 
-/// Vertical distance below the bottom of the titlebar (`TITLEBAR_HEIGHT`)
+/// Vertical distance below the bottom of the horizontal titlebar (`TITLEBAR_HEIGHT`)
 /// required to switch from in-bar tab reordering to detaching into a new window.
 ///
 /// Gives ~1 titlebar height of vertical forgiveness so fast horizontal tab
@@ -22,9 +22,17 @@ pub const DETACH_UP_THRESHOLD: f32 = 24.0;
 /// Horizontal distance past the left or right edge of the window required to detach.
 pub const DETACH_SIDE_THRESHOLD: f32 = 24.0;
 
+/// Horizontal distance past the right edge of the vertical tab rail required to
+/// switch from vertical in-rail reordering to detaching into a new window.
+pub const DETACH_RAIL_RIGHT_THRESHOLD: f32 = 40.0;
+
 /// Vertical hit-test height from the top of another Termc window's client area
-/// that accepts cross-window tab drops (titlebar height + forgiving bottom band).
+/// that accepts cross-window tab drops in horizontal mode (titlebar + forgiving band).
 pub const TARGET_TITLEBAR_DROP_HEIGHT: f32 = TITLEBAR_HEIGHT + 16.0;
+
+/// Horizontal forgiveness beyond a vertical rail's right edge when accepting
+/// cross-window tab drops onto another window's vertical rail.
+pub const TARGET_RAIL_DROP_FORGIVENESS: f32 = 24.0;
 
 /// Default cascade offset when detaching via the "Move to New Window" menu item.
 const CASCADE_OFFSET: f32 = 32.0;
@@ -32,6 +40,27 @@ const CASCADE_OFFSET: f32 = 32.0;
 /// Approximate horizontal offset from a new window's left edge to the center of
 /// its first tab pill, used to anchor a drag-detached window under the cursor.
 const DETACH_CURSOR_ANCHOR_X: f32 = BRAND_WIDTH + 64.0;
+
+/// Orientation of a window's active tab strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabStripOrientation {
+    Horizontal,
+    Vertical,
+}
+
+/// Active drop-target zone for a Termc window during cross-window drag-to-merge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TabStripDropZone {
+    /// Horizontal top titlebar tab strip (`y in 0..=TARGET_TITLEBAR_DROP_HEIGHT`).
+    HorizontalTitlebar,
+    /// Left vertical tab rail (`x in 0..=rail_width + TARGET_RAIL_DROP_FORGIVENESS`,
+    /// `y in top..=bottom`).
+    VerticalRail {
+        rail_width: f32,
+        top: f32,
+        bottom: f32,
+    },
+}
 
 /// Payload carried by CPUI's drag system while a tab is being dragged.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,11 +73,13 @@ pub struct TabDragPayload {
     pub grab_offset: (f32, f32),
 }
 
-/// Which edge of a tab pill should display a vertical reorder/merge insertion bar.
+/// Which edge of a tab pill or vertical row should display a reorder/merge insertion bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertEdge {
     Left,
     Right,
+    Top,
+    Bottom,
 }
 
 /// Snapshot of an open Termc window used for pure-Rust cross-window drop hit-testing.
@@ -61,30 +92,36 @@ pub struct WindowDropCandidate {
     /// Scale factor converting from `tab_rects` logical coordinates to `bounds`
     /// coordinates (`1.0` for logical screen space; DPI scale for Win32 physical space).
     pub scale: f32,
-    /// Laid-out tab pill rectangles in this window's local logical coordinates.
+    /// Laid-out visible tab pill/row rectangles in this window's local logical coordinates.
     pub tab_rects: Vec<(TabId, Rect)>,
+    /// Active drop zone (horizontal titlebar or left vertical rail).
+    pub drop_zone: TabStripDropZone,
     /// Higher value means closer to the front in Z-order (used when no OS Z-order
     /// list is available, e.g. offscreen tests and non-Windows hosts).
     pub z_order: u64,
 }
 
-/// Live cross-window drop target when dragging a tab over another window's titlebar.
+/// Live cross-window drop target when dragging a tab over another window's tab strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CrossWindowDropTarget {
     pub target_window: Window,
-    /// Insertion index (`0..=target_tab_count`) where the dragged tab will land.
+    /// Visual insertion index (`0..=target_visible_tab_count`) where the dragged tab will land.
     pub insert_slot: usize,
 }
 
 /// Resolved action when a dragged tab is released.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TabDropOutcome {
-    /// Reorder the dragged tab from `from` to `to` within the current window.
+    /// Reorder the dragged tab within the current window (from/to are visible indices,
+    /// `visual_slot` is the gap index in `0..=visible_count`).
     Reorder {
         tab_id: TabId,
         from: usize,
         to: usize,
+        visual_slot: usize,
     },
+    /// Drop the dragged tab directly onto a group header/pill to join that group.
+    DropOnGroup { tab_id: TabId, group_id: TabGroupId },
     /// Merge the live tab into another existing Termc window at `insert_slot`.
     MergeIntoWindow {
         tab_id: TabId,
@@ -106,8 +143,8 @@ pub enum TabDropOutcome {
     NoOp,
 }
 
-/// Returns whether releasing a dragged tab at `pointer` should detach it into a
-/// new window rather than reordering it within the titlebar.
+/// Returns whether releasing a dragged tab at `pointer` in horizontal mode should
+/// detach it into a new window rather than reordering it within the titlebar.
 ///
 /// Always returns `false` when `tab_count <= 1` so the last tab of a window can
 /// never be torn out into a duplicate window.
@@ -117,15 +154,42 @@ pub fn should_detach_tab(
     outside_window: bool,
     tab_count: usize,
 ) -> bool {
+    should_detach_tab_for_mode(
+        pointer,
+        window_size,
+        outside_window,
+        tab_count,
+        TabStripOrientation::Horizontal,
+        0.0,
+    )
+}
+
+/// Mode-aware detach threshold check for both Horizontal Titlebar and Vertical Rail.
+pub fn should_detach_tab_for_mode(
+    pointer: Option<(f32, f32)>,
+    window_size: (f32, f32),
+    outside_window: bool,
+    tab_count: usize,
+    orientation: TabStripOrientation,
+    rail_width: f32,
+) -> bool {
     if tab_count <= 1 {
         return false;
     }
     let Some((px, py)) = pointer else {
         return outside_window;
     };
-    let (win_w, _win_h) = window_size;
-    !(-DETACH_UP_THRESHOLD..=TITLEBAR_HEIGHT + DETACH_DOWN_THRESHOLD).contains(&py)
-        || !(-DETACH_SIDE_THRESHOLD..=win_w + DETACH_SIDE_THRESHOLD).contains(&px)
+    let (win_w, win_h) = window_size;
+    match orientation {
+        TabStripOrientation::Horizontal => {
+            !(-DETACH_UP_THRESHOLD..=TITLEBAR_HEIGHT + DETACH_DOWN_THRESHOLD).contains(&py)
+                || !(-DETACH_SIDE_THRESHOLD..=win_w + DETACH_SIDE_THRESHOLD).contains(&px)
+        }
+        TabStripOrientation::Vertical => {
+            !(-DETACH_SIDE_THRESHOLD..=rail_width + DETACH_RAIL_RIGHT_THRESHOLD).contains(&px)
+                || !(-DETACH_UP_THRESHOLD..=win_h + DETACH_DOWN_THRESHOLD).contains(&py)
+        }
+    }
 }
 
 /// Compute the insertion gap index (`0..=tab_rects.len()`) for a horizontal
@@ -137,8 +201,40 @@ pub fn compute_insert_slot(pointer_x: f32, tab_rects: &[(TabId, Rect)]) -> usize
         .count()
 }
 
+/// Compute the insertion gap index (`0..=tab_rects.len()`) for a vertical
+/// drag at `pointer_y`, comparing against each tab row's vertical midpoint.
+pub fn compute_vertical_insert_slot(pointer_y: f32, tab_rects: &[(TabId, Rect)]) -> usize {
+    tab_rects
+        .iter()
+        .filter(|(_, rect)| pointer_y >= rect.y + rect.h * 0.5)
+        .count()
+}
+
+/// Compute the insertion gap index (`0..=tab_rects.len()`) along the active axis.
+pub fn compute_insert_slot_for_mode(
+    pointer: (f32, f32),
+    tab_rects: &[(TabId, Rect)],
+    orientation: TabStripOrientation,
+) -> usize {
+    match orientation {
+        TabStripOrientation::Horizontal => compute_insert_slot(pointer.0, tab_rects),
+        TabStripOrientation::Vertical => compute_vertical_insert_slot(pointer.1, tab_rects),
+    }
+}
+
+/// Return the group id whose pill or header rect contains `pointer`, if any.
+pub fn hit_test_group_header(
+    pointer: (f32, f32),
+    group_rects: &[(TabGroupId, Rect)],
+) -> Option<TabGroupId> {
+    group_rects
+        .iter()
+        .find(|(_, rect)| rect.w > 0.0 && rect.h > 0.0 && rect.contains(pointer.0, pointer.1))
+        .map(|(gid, _)| *gid)
+}
+
 /// Convert a visual `insert_slot` (`0..=tab_count`) for a tab originally at
-/// `from` into the destination index for `TabManager::move_tab(from, to)`.
+/// `from` into the destination index for reordering.
 ///
 /// Returns `None` when dropping at `insert_slot` would leave the tab in place
 /// (`insert_slot == from` or `insert_slot == from + 1`).
@@ -154,7 +250,7 @@ pub fn slot_to_move_index(from: usize, insert_slot: usize, tab_count: usize) -> 
     Some(to.min(tab_count - 1))
 }
 
-/// Determine whether a tab pill at `index` should render a left or right
+/// Determine whether a horizontal tab pill at `index` should render a left or right
 /// insertion bar for an in-window reorder drag of `from` targeting `insert_slot`.
 pub fn pill_insert_edge(
     index: usize,
@@ -166,8 +262,8 @@ pub fn pill_insert_edge(
     incoming_pill_insert_edge(index, insert_slot, tab_count)
 }
 
-/// Determine whether a tab pill at `index` in a target window should render a
-/// left or right insertion bar for an incoming cross-window tab drop at `insert_slot`.
+/// Determine whether a horizontal tab pill at `index` in a target window should render
+/// a left or right insertion bar for an incoming cross-window tab drop at `insert_slot`.
 pub fn incoming_pill_insert_edge(
     index: usize,
     insert_slot: usize,
@@ -186,16 +282,105 @@ pub fn incoming_pill_insert_edge(
     }
 }
 
+/// Determine whether a vertical tab row at `index` should render a top or bottom
+/// horizontal insertion bar for an in-window reorder drag of `from` targeting `insert_slot`.
+pub fn row_insert_edge(
+    index: usize,
+    from: usize,
+    insert_slot: usize,
+    tab_count: usize,
+) -> Option<InsertEdge> {
+    slot_to_move_index(from, insert_slot, tab_count)?;
+    incoming_row_insert_edge(index, insert_slot, tab_count)
+}
+
+/// Determine whether a vertical tab row at `index` in a target window should render
+/// a top or bottom horizontal insertion bar for an incoming cross-window drop at `insert_slot`.
+pub fn incoming_row_insert_edge(
+    index: usize,
+    insert_slot: usize,
+    tab_count: usize,
+) -> Option<InsertEdge> {
+    if tab_count == 0 {
+        return None;
+    }
+    let slot = insert_slot.min(tab_count);
+    if slot == index {
+        Some(InsertEdge::Top)
+    } else if slot == tab_count && index + 1 == tab_count {
+        Some(InsertEdge::Bottom)
+    } else {
+        None
+    }
+}
+
+/// If `insert_slot` (`0..=visible_tabs.len()`) lies strictly between two visible
+/// members of the same group, return that group's id so both the insertion
+/// indicator and drop handler treat it as joining/reordering inside the group.
+pub(crate) fn interior_group_for_slot(
+    visible_tabs: &[&super::TabItemView],
+    insert_slot: usize,
+) -> Option<TabGroupId> {
+    let prev_gid = insert_slot
+        .checked_sub(1)
+        .and_then(|i| visible_tabs.get(i))?
+        .group_id?;
+    let next_gid = visible_tabs.get(insert_slot)?.group_id?;
+    (prev_gid == next_gid).then_some(prev_gid)
+}
+
+/// Compute the active group-join highlight target (`join_group`) and group-colored
+/// insertion bar tint (`insert_color`) for the current drag preview slot.
+pub(crate) fn preview_group_feedback(
+    visible_tabs: &[&super::TabItemView],
+    groups: &[super::TabGroupView],
+    incoming_drop_slot: Option<usize>,
+    reorder_preview: Option<(usize, usize)>,
+) -> (Option<TabGroupId>, Option<cpui::Color>) {
+    let (slot, dragged_group) = if let Some(slot) = incoming_drop_slot {
+        (slot, None)
+    } else if let Some((from, slot)) = reorder_preview {
+        if slot_to_move_index(from, slot, visible_tabs.len()).is_none() {
+            return (None, None);
+        }
+        (slot, visible_tabs.get(from).and_then(|t| t.group_id))
+    } else {
+        return (None, None);
+    };
+
+    let Some(gid) = interior_group_for_slot(visible_tabs, slot) else {
+        return (None, None);
+    };
+    let color = groups
+        .iter()
+        .find(|g| g.id == gid)
+        .map(|g| cpui::Color::hex(g.color.hex()));
+    let join_group = (dragged_group != Some(gid)).then_some(gid);
+    (join_group, color)
+}
+
+/// Half-open rectangle containment (`x in [rect.x, rect.x + rect.w)` and
+/// `y in [rect.y, rect.y + rect.h)`), matching Win32 `RECT` semantics so
+/// adjacent snapped windows hand off cleanly at their shared seam boundary.
+pub(crate) fn rect_contains_half_open(rect: Rect, x: f32, y: f32) -> bool {
+    rect.w > 0.0
+        && rect.h > 0.0
+        && x >= rect.x
+        && x < rect.x + rect.w
+        && y >= rect.y
+        && y < rect.y + rect.h
+}
+
 /// Test whether `cursor` (in `candidate.bounds` coordinate space) falls inside
-/// `candidate`'s titlebar tab-strip drop zone, returning the computed insertion
-/// slot in `0..=candidate.tab_rects.len()`.
-pub fn hit_test_window_titlebar_drop(
+/// `candidate`'s active tab-strip drop zone (horizontal titlebar OR left vertical
+/// rail), returning the computed visual insertion slot in `0..=candidate.tab_rects.len()`.
+pub fn hit_test_window_tab_strip_drop(
     cursor: (f32, f32),
     candidate: &WindowDropCandidate,
 ) -> Option<CrossWindowDropTarget> {
     let (cx, cy) = cursor;
     let b = candidate.bounds;
-    if b.w <= 0.0 || b.h <= 0.0 || !b.contains(cx, cy) {
+    if !rect_contains_half_open(b, cx, cy) {
         return None;
     }
     let scale = if candidate.scale > 0.0 {
@@ -205,10 +390,25 @@ pub fn hit_test_window_titlebar_drop(
     };
     let local_x = (cx - b.x) / scale;
     let local_y = (cy - b.y) / scale;
-    if !(0.0..=TARGET_TITLEBAR_DROP_HEIGHT).contains(&local_y) {
-        return None;
-    }
-    let insert_slot = compute_insert_slot(local_x, &candidate.tab_rects);
+    let insert_slot = match candidate.drop_zone {
+        TabStripDropZone::HorizontalTitlebar => {
+            if !(0.0..=TARGET_TITLEBAR_DROP_HEIGHT).contains(&local_y) {
+                return None;
+            }
+            compute_insert_slot(local_x, &candidate.tab_rects)
+        }
+        TabStripDropZone::VerticalRail {
+            rail_width,
+            top,
+            bottom,
+        } => {
+            let max_x = rail_width + TARGET_RAIL_DROP_FORGIVENESS;
+            if !(0.0..=max_x).contains(&local_x) || !(top..=bottom).contains(&local_y) {
+                return None;
+            }
+            compute_vertical_insert_slot(local_y, &candidate.tab_rects)
+        }
+    };
     Some(CrossWindowDropTarget {
         target_window: candidate.window,
         insert_slot,
@@ -222,7 +422,8 @@ pub fn hit_test_window_titlebar_drop(
 /// - If that topmost window is `source_window`, returns `None` (the cursor is
 ///   still on the source window, not an unoccluded target window).
 /// - If that topmost window is another Termc window and the cursor lies within
-///   its titlebar drop zone, returns `Some(CrossWindowDropTarget)`.
+///   its active tab strip drop zone (horizontal titlebar or vertical rail),
+///   returns `Some(CrossWindowDropTarget)`.
 /// - Otherwise returns `None`.
 pub fn hit_test_cross_window_target(
     source_window: Window,
@@ -231,20 +432,17 @@ pub fn hit_test_cross_window_target(
 ) -> Option<CrossWindowDropTarget> {
     let topmost = candidates
         .iter()
-        .filter(|c| {
-            c.bounds.w > 0.0
-                && c.bounds.h > 0.0
-                && c.bounds.contains(cursor_screen.0, cursor_screen.1)
-        })
+        .filter(|c| rect_contains_half_open(c.bounds, cursor_screen.0, cursor_screen.1))
         .max_by_key(|c| c.z_order)?;
     if topmost.window == source_window {
         return None;
     }
-    hit_test_window_titlebar_drop(cursor_screen, topmost)
+    hit_test_window_tab_strip_drop(cursor_screen, topmost)
 }
 
-/// Resolve a completed tab drag release into `MergeIntoWindow`, `MoveWindow`,
-/// `Detach`, `Reorder`, or `NoOp`.
+/// Resolve a completed tab drag release in horizontal mode (convenience wrapper
+/// over [`evaluate_tab_drop_for_mode`]).
+#[cfg(test)]
 pub fn evaluate_tab_drop(
     payload: &TabDragPayload,
     pointer: Option<(f32, f32)>,
@@ -253,8 +451,38 @@ pub fn evaluate_tab_drop(
     tab_rects: &[(TabId, Rect)],
     cross_window_target: Option<CrossWindowDropTarget>,
 ) -> TabDropOutcome {
+    evaluate_tab_drop_for_mode(
+        payload,
+        pointer,
+        window_size,
+        outside_window,
+        tab_rects,
+        &[],
+        tab_rects.len(),
+        TabStripOrientation::Horizontal,
+        0.0,
+        cross_window_target,
+    )
+}
+
+/// Resolve a completed tab drag release into `MergeIntoWindow`, `MoveWindow`,
+/// `Detach`, `DropOnGroup`, `Reorder`, or `NoOp` for either horizontal or
+/// vertical tab layouts.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_tab_drop_for_mode(
+    payload: &TabDragPayload,
+    pointer: Option<(f32, f32)>,
+    window_size: (f32, f32),
+    outside_window: bool,
+    tab_rects: &[(TabId, Rect)],
+    group_rects: &[(TabGroupId, Rect)],
+    total_tab_count: usize,
+    orientation: TabStripOrientation,
+    rail_width: f32,
+    cross_window_target: Option<CrossWindowDropTarget>,
+) -> TabDropOutcome {
     let tab_id = payload.tab_id;
-    let tab_count = tab_rects.len();
+    let visible_count = tab_rects.len();
     let Some(from) = tab_rects.iter().position(|(id, _)| *id == tab_id) else {
         return TabDropOutcome::NoOp;
     };
@@ -267,7 +495,7 @@ pub fn evaluate_tab_drop(
         };
     }
 
-    if tab_count <= 1 {
+    if total_tab_count <= 1 {
         return match pointer {
             Some(pt) => TabDropOutcome::MoveWindow {
                 drop_pointer: Some(pt),
@@ -277,18 +505,36 @@ pub fn evaluate_tab_drop(
         };
     }
 
-    if should_detach_tab(pointer, window_size, outside_window, tab_count) {
+    if should_detach_tab_for_mode(
+        pointer,
+        window_size,
+        outside_window,
+        total_tab_count,
+        orientation,
+        rail_width,
+    ) {
         return TabDropOutcome::Detach {
             tab_id,
             drop_pointer: pointer,
         };
     }
-    let Some((px, _)) = pointer else {
+
+    let Some(pt) = pointer else {
         return TabDropOutcome::NoOp;
     };
-    let slot = compute_insert_slot(px, tab_rects);
-    match slot_to_move_index(from, slot, tab_count) {
-        Some(to) => TabDropOutcome::Reorder { tab_id, from, to },
+
+    if let Some(group_id) = hit_test_group_header(pt, group_rects) {
+        return TabDropOutcome::DropOnGroup { tab_id, group_id };
+    }
+
+    let visual_slot = compute_insert_slot_for_mode(pt, tab_rects, orientation);
+    match slot_to_move_index(from, visual_slot, visible_count) {
+        Some(to) => TabDropOutcome::Reorder {
+            tab_id,
+            from,
+            to,
+            visual_slot,
+        },
         None => TabDropOutcome::NoOp,
     }
 }
@@ -296,13 +542,6 @@ pub fn evaluate_tab_drop(
 /// Compute the initial logical screen position `(x, y)` for a newly detached
 /// window, clamping against available monitor work areas so the titlebar always
 /// remains reachable on screen.
-///
-/// - When `drop_pointer` is `Some((px, py))` (drag tear-off), places the new
-///   window so its first tab lands directly beneath the release cursor.
-/// - When `drop_pointer` is `None` (context-menu "Move to New Window"), offsets
-///   cleanly by `(32, 32)` from the source window.
-/// - Returns `None` when `source_pos` is unavailable (caller falls back to
-///   centered placement).
 pub fn compute_detached_window_position(
     source_pos: Option<(f32, f32)>,
     window_size: (f32, f32),
@@ -373,8 +612,6 @@ fn clamp_window_position(
         return (raw_x, raw_y);
     }
 
-    // Prefer the monitor whose work area contains the cursor/anchor; otherwise
-    // pick the closest monitor work area by clamped distance.
     let area = monitor_work_areas
         .iter()
         .copied()
@@ -393,8 +630,6 @@ fn clamp_window_position(
     let max_x = (area.right() - win_w.min(area.w)).max(area.x);
     let max_y = (area.bottom() - win_h.min(area.h).max(TITLEBAR_HEIGHT)).max(area.y);
     let clamped_x = if drag_placed {
-        // For drag placement, keep at least 160px of the titlebar visible on
-        // screen while honoring the user's horizontal drop position closely.
         let min_visible_x = area.x - (win_w - 160.0).max(0.0);
         let max_visible_x = (area.right() - 160.0).max(area.x);
         raw_x.clamp(min_visible_x, max_visible_x)
@@ -430,6 +665,14 @@ mod tests {
         ]
     }
 
+    fn sample_vertical_tabs() -> Vec<(TabId, Rect)> {
+        vec![
+            (TabId(0), Rect::new(6.0, 76.0, 208.0, 32.0)), // mid_y = 92
+            (TabId(1), Rect::new(6.0, 111.0, 208.0, 32.0)), // mid_y = 127
+            (TabId(2), Rect::new(6.0, 146.0, 208.0, 32.0)), // mid_y = 162
+        ]
+    }
+
     fn payload(tab_id: TabId) -> TabDragPayload {
         TabDragPayload {
             tab_id,
@@ -446,14 +689,20 @@ mod tests {
         assert!(!should_detach_tab(Some((200.0, -100.0)), win, true, 1));
         assert!(!should_detach_tab(None, win, true, 1));
         assert!(!should_detach_tab(Some((500.0, 500.0)), win, false, 0));
+        assert!(!should_detach_tab_for_mode(
+            Some((500.0, 200.0)),
+            win,
+            false,
+            1,
+            TabStripOrientation::Vertical,
+            220.0
+        ));
     }
 
     #[test]
     fn drag_within_titlebar_and_vertical_forgiveness_band_does_not_detach() {
         let win = (1100.0, 700.0);
-        // Inside titlebar.
         assert!(!should_detach_tab(Some((300.0, 18.0)), win, false, 2));
-        // Just below titlebar, within forgiveness threshold (TITLEBAR_HEIGHT + 40 = 78).
         assert!(!should_detach_tab(Some((300.0, 60.0)), win, false, 2));
         assert!(!should_detach_tab(
             Some((300.0, TITLEBAR_HEIGHT + DETACH_DOWN_THRESHOLD)),
@@ -461,7 +710,6 @@ mod tests {
             false,
             2
         ));
-        // Slightly past top/left/right edges within forgiveness margin.
         assert!(!should_detach_tab(Some((300.0, -10.0)), win, true, 2));
         assert!(!should_detach_tab(Some((-12.0, 20.0)), win, true, 2));
         assert!(!should_detach_tab(Some((1112.0, 20.0)), win, true, 2));
@@ -470,21 +718,18 @@ mod tests {
     #[test]
     fn drag_beyond_vertical_or_outside_thresholds_triggers_detach() {
         let win = (1100.0, 700.0);
-        // Pulled downward past threshold.
         assert!(should_detach_tab(
             Some((300.0, TITLEBAR_HEIGHT + DETACH_DOWN_THRESHOLD + 1.0)),
             win,
             false,
             2
         ));
-        // Pulled upward past threshold.
         assert!(should_detach_tab(
             Some((300.0, -DETACH_UP_THRESHOLD - 1.0)),
             win,
             true,
             2
         ));
-        // Pulled horizontally past left or right window edge.
         assert!(should_detach_tab(
             Some((-DETACH_SIDE_THRESHOLD - 1.0, 18.0)),
             win,
@@ -497,51 +742,87 @@ mod tests {
             true,
             2
         ));
-        // Pointer completely lost outside window.
         assert!(should_detach_tab(None, win, true, 2));
         assert!(!should_detach_tab(None, win, false, 2));
+
+        // Vertical rail mode: inside rail + forgiveness stays in-rail; dragging rightward detaches.
+        assert!(!should_detach_tab_for_mode(
+            Some((120.0, 180.0)),
+            win,
+            false,
+            2,
+            TabStripOrientation::Vertical,
+            220.0
+        ));
+        assert!(!should_detach_tab_for_mode(
+            Some((250.0, 180.0)),
+            win,
+            false,
+            2,
+            TabStripOrientation::Vertical,
+            220.0
+        ));
+        assert!(should_detach_tab_for_mode(
+            Some((220.0 + DETACH_RAIL_RIGHT_THRESHOLD + 1.0, 180.0)),
+            win,
+            false,
+            2,
+            TabStripOrientation::Vertical,
+            220.0
+        ));
     }
 
     #[test]
-    fn insert_slot_and_move_index_cover_all_reorder_directions() {
+    fn insert_slot_and_move_index_cover_horizontal_and_vertical_reorder_directions() {
         let tabs = sample_tabs();
         assert_eq!(compute_insert_slot(50.0, &tabs), 0);
         assert_eq!(compute_insert_slot(200.0, &tabs), 1);
         assert_eq!(compute_insert_slot(350.0, &tabs), 2);
         assert_eq!(compute_insert_slot(600.0, &tabs), 3);
 
-        // Dragging tab 0: slots 0 and 1 are no-ops; slot 2 -> index 1; slot 3 -> index 2.
+        let vtabs = sample_vertical_tabs();
+        assert_eq!(compute_vertical_insert_slot(80.0, &vtabs), 0);
+        assert_eq!(compute_vertical_insert_slot(105.0, &vtabs), 1);
+        assert_eq!(compute_vertical_insert_slot(140.0, &vtabs), 2);
+        assert_eq!(compute_vertical_insert_slot(200.0, &vtabs), 3);
+
         assert_eq!(slot_to_move_index(0, 0, 3), None);
         assert_eq!(slot_to_move_index(0, 1, 3), None);
         assert_eq!(slot_to_move_index(0, 2, 3), Some(1));
         assert_eq!(slot_to_move_index(0, 3, 3), Some(2));
 
-        // Dragging tab 2: slots 2 and 3 are no-ops; slot 1 -> index 1; slot 0 -> index 0.
         assert_eq!(slot_to_move_index(2, 3, 3), None);
         assert_eq!(slot_to_move_index(2, 2, 3), None);
         assert_eq!(slot_to_move_index(2, 1, 3), Some(1));
         assert_eq!(slot_to_move_index(2, 0, 3), Some(0));
 
-        // Insertion edge indicators match the target gap without shifting layout.
         assert_eq!(pill_insert_edge(0, 2, 0, 3), Some(InsertEdge::Left));
         assert_eq!(pill_insert_edge(2, 0, 3, 3), Some(InsertEdge::Right));
         assert_eq!(pill_insert_edge(2, 0, 2, 3), Some(InsertEdge::Left));
         assert_eq!(pill_insert_edge(1, 0, 1, 3), None);
 
-        // Incoming cross-window insertion edges cover every slot 0..=tab_count.
+        assert_eq!(row_insert_edge(0, 2, 0, 3), Some(InsertEdge::Top));
+        assert_eq!(row_insert_edge(2, 0, 3, 3), Some(InsertEdge::Bottom));
+        assert_eq!(row_insert_edge(2, 0, 2, 3), Some(InsertEdge::Top));
+        assert_eq!(row_insert_edge(1, 0, 1, 3), None);
+
         assert_eq!(incoming_pill_insert_edge(0, 0, 2), Some(InsertEdge::Left));
         assert_eq!(incoming_pill_insert_edge(1, 1, 2), Some(InsertEdge::Left));
         assert_eq!(incoming_pill_insert_edge(1, 2, 2), Some(InsertEdge::Right));
         assert_eq!(incoming_pill_insert_edge(0, 2, 2), None);
+
+        assert_eq!(incoming_row_insert_edge(0, 0, 2), Some(InsertEdge::Top));
+        assert_eq!(incoming_row_insert_edge(1, 1, 2), Some(InsertEdge::Top));
+        assert_eq!(incoming_row_insert_edge(1, 2, 2), Some(InsertEdge::Bottom));
+        assert_eq!(incoming_row_insert_edge(0, 2, 2), None);
     }
 
     #[test]
-    fn evaluate_tab_drop_dispatches_merge_move_reorder_detach_and_noop() {
+    fn evaluate_tab_drop_dispatches_merge_move_reorder_group_detach_and_noop() {
         let tabs = sample_tabs();
         let win = (1100.0, 700.0);
         let other = Window::named(("termc-window", 2u64));
 
-        // Cross-window target takes precedence over detach/reorder.
         let target = CrossWindowDropTarget {
             target_window: other,
             insert_slot: 1,
@@ -562,7 +843,6 @@ mod tests {
             }
         );
 
-        // Single-tab window dropped outside any other window moves the window instead of detaching.
         let single = vec![(TabId(0), Rect::new(36.0, 4.0, 190.0, 30.0))];
         assert_eq!(
             evaluate_tab_drop(
@@ -579,7 +859,6 @@ mod tests {
             }
         );
 
-        // Reorder tab 0 past tab 2 inside titlebar.
         assert_eq!(
             evaluate_tab_drop(
                 &payload(TabId(0)),
@@ -593,10 +872,74 @@ mod tests {
                 tab_id: TabId(0),
                 from: 0,
                 to: 2,
+                visual_slot: 3,
             }
         );
 
-        // Release tab 0 over its own slot -> NoOp.
+        // Dropping onto a group header pill emits DropOnGroup.
+        let group_rects = vec![(TabGroupId(7), Rect::new(10.0, 48.0, 200.0, 28.0))];
+        let vtabs = sample_vertical_tabs();
+        assert_eq!(
+            evaluate_tab_drop_for_mode(
+                &payload(TabId(2)),
+                Some((100.0, 60.0)),
+                win,
+                false,
+                &vtabs,
+                &group_rects,
+                vtabs.len(),
+                TabStripOrientation::Vertical,
+                220.0,
+                None,
+            ),
+            TabDropOutcome::DropOnGroup {
+                tab_id: TabId(2),
+                group_id: TabGroupId(7),
+            }
+        );
+
+        // Vertical reorder of tab 0 below tab 2.
+        assert_eq!(
+            evaluate_tab_drop_for_mode(
+                &payload(TabId(0)),
+                Some((100.0, 180.0)),
+                win,
+                false,
+                &vtabs,
+                &[],
+                vtabs.len(),
+                TabStripOrientation::Vertical,
+                220.0,
+                None,
+            ),
+            TabDropOutcome::Reorder {
+                tab_id: TabId(0),
+                from: 0,
+                to: 2,
+                visual_slot: 3,
+            }
+        );
+
+        // Vertical drag far right into terminal viewport triggers Detach.
+        assert_eq!(
+            evaluate_tab_drop_for_mode(
+                &payload(TabId(0)),
+                Some((400.0, 120.0)),
+                win,
+                false,
+                &vtabs,
+                &[],
+                vtabs.len(),
+                TabStripOrientation::Vertical,
+                220.0,
+                None,
+            ),
+            TabDropOutcome::Detach {
+                tab_id: TabId(0),
+                drop_pointer: Some((400.0, 120.0)),
+            }
+        );
+
         assert_eq!(
             evaluate_tab_drop(
                 &payload(TabId(0)),
@@ -609,7 +952,6 @@ mod tests {
             TabDropOutcome::NoOp
         );
 
-        // Release tab 1 pulled down into terminal area -> Detach.
         assert_eq!(
             evaluate_tab_drop(
                 &payload(TabId(1)),
@@ -625,7 +967,6 @@ mod tests {
             }
         );
 
-        // Release tab 2 outside window -> Detach.
         assert_eq!(
             evaluate_tab_drop(
                 &payload(TabId(2)),
@@ -641,7 +982,6 @@ mod tests {
             }
         );
 
-        // Unknown tab id -> NoOp.
         assert_eq!(
             evaluate_tab_drop(
                 &payload(TabId(99)),
@@ -656,10 +996,11 @@ mod tests {
     }
 
     #[test]
-    fn cross_window_hit_test_respects_z_order_titlebar_band_and_dpi_scale() {
+    fn cross_window_hit_test_respects_z_order_horizontal_vertical_zones_and_dpi_scale() {
         let win_a = Window::MAIN;
         let win_b = Window::named(("termc-window", 1u64));
         let win_c = Window::named(("termc-window", 2u64));
+        let win_v = Window::named(("termc-window", 3u64));
 
         let candidates = vec![
             WindowDropCandidate {
@@ -667,6 +1008,7 @@ mod tests {
                 bounds: Rect::new(0.0, 0.0, 900.0, 600.0),
                 scale: 1.0,
                 tab_rects: sample_tabs(),
+                drop_zone: TabStripDropZone::HorizontalTitlebar,
                 z_order: 2,
             },
             WindowDropCandidate {
@@ -674,6 +1016,7 @@ mod tests {
                 bounds: Rect::new(500.0, 0.0, 900.0, 600.0),
                 scale: 1.0,
                 tab_rects: sample_tabs(),
+                drop_zone: TabStripDropZone::HorizontalTitlebar,
                 z_order: 1,
             },
             WindowDropCandidate {
@@ -681,17 +1024,28 @@ mod tests {
                 bounds: Rect::new(1000.0, 100.0, 900.0, 600.0),
                 scale: 1.0,
                 tab_rects: sample_tabs(),
+                drop_zone: TabStripDropZone::HorizontalTitlebar,
                 z_order: 3,
+            },
+            WindowDropCandidate {
+                window: win_v,
+                bounds: Rect::new(2000.0, 0.0, 900.0, 600.0),
+                scale: 1.0,
+                tab_rects: sample_vertical_tabs(),
+                drop_zone: TabStripDropZone::VerticalRail {
+                    rail_width: 220.0,
+                    top: 0.0,
+                    bottom: 600.0,
+                },
+                z_order: 4,
             },
         ];
 
-        // Overlap region (x=600, y=20): win_a (source, z=2) is in front of win_b (z=1) -> None.
         assert_eq!(
             hit_test_cross_window_target(win_a, (600.0, 20.0), &candidates),
             None
         );
 
-        // Unoccluded win_b titlebar (x=950, y=20 -> local_x=450, between tab 1 mid=325 and tab 2 mid=519 -> slot 2).
         assert_eq!(
             hit_test_cross_window_target(win_a, (950.0, 20.0), &candidates),
             Some(CrossWindowDropTarget {
@@ -700,13 +1054,11 @@ mod tests {
             })
         );
 
-        // Below win_b's titlebar drop zone (y=120 -> local_y=120 > TARGET_TITLEBAR_DROP_HEIGHT) -> None.
         assert_eq!(
             hit_test_cross_window_target(win_a, (950.0, 120.0), &candidates),
             None
         );
 
-        // Overlap of win_c (z=3) over win_b (z=1) at (1100, 120): win_c wins (local_x=100 < tab 0 mid=131 -> slot 0).
         assert_eq!(
             hit_test_cross_window_target(win_a, (1100.0, 120.0), &candidates),
             Some(CrossWindowDropTarget {
@@ -715,20 +1067,67 @@ mod tests {
             })
         );
 
+        // Vertical-tabs target window accepts drops along its left rail (x in 0..=244),
+        // computing vertical insertion slot from y!
+        assert_eq!(
+            hit_test_cross_window_target(win_a, (2100.0, 135.0), &candidates),
+            Some(CrossWindowDropTarget {
+                target_window: win_v,
+                insert_slot: 2,
+            })
+        );
+        // Far to the right in the vertical-tabs window's terminal area -> None.
+        assert_eq!(
+            hit_test_cross_window_target(win_a, (2500.0, 135.0), &candidates),
+            None
+        );
+
         // Scaled (150% DPI) physical-pixel hit-test divides by scale accurately.
         let hidpi_candidate = WindowDropCandidate {
             window: win_b,
-            bounds: Rect::new(1500.0, 300.0, 1350.0, 900.0), // 900x600 logical at 1.5x
+            bounds: Rect::new(1500.0, 300.0, 1350.0, 900.0),
             scale: 1.5,
             tab_rects: sample_tabs(),
+            drop_zone: TabStripDropZone::HorizontalTitlebar,
             z_order: 5,
         };
-        // Physical (1500 + 350*1.5, 300 + 20*1.5) = (2025, 330) -> logical (350, 20) -> slot 2.
         assert_eq!(
-            hit_test_window_titlebar_drop((2025.0, 330.0), &hidpi_candidate),
+            hit_test_window_tab_strip_drop((2025.0, 330.0), &hidpi_candidate),
             Some(CrossWindowDropTarget {
                 target_window: win_b,
                 insert_slot: 2,
+            })
+        );
+
+        // Half-open [x, x+w) x [y, y+h) bounds ensure adjacent snapped windows hand off
+        // cleanly at their shared seam pixel without double-matching the left window.
+        let snapped = vec![
+            WindowDropCandidate {
+                window: win_a,
+                bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+                scale: 1.0,
+                tab_rects: sample_tabs(),
+                drop_zone: TabStripDropZone::HorizontalTitlebar,
+                z_order: 2,
+            },
+            WindowDropCandidate {
+                window: win_b,
+                bounds: Rect::new(800.0, 0.0, 800.0, 600.0),
+                scale: 1.0,
+                tab_rects: sample_tabs(),
+                drop_zone: TabStripDropZone::HorizontalTitlebar,
+                z_order: 1,
+            },
+        ];
+        assert_eq!(
+            hit_test_window_tab_strip_drop((800.0, 20.0), &snapped[0]),
+            None
+        );
+        assert_eq!(
+            hit_test_cross_window_target(win_a, (800.0, 20.0), &snapped),
+            Some(CrossWindowDropTarget {
+                target_window: win_b,
+                insert_slot: 0,
             })
         );
     }
@@ -739,24 +1138,20 @@ mod tests {
         let secondary = Rect::new(1920.0, 0.0, 1920.0, 1040.0);
         let monitors = [primary, secondary];
 
-        // Context menu cascade offsets by (32, 32).
         let pos =
             compute_detached_window_position(Some((100.0, 80.0)), (1100.0, 700.0), None, &monitors);
         assert_eq!(pos, Some((132.0, 112.0)));
 
-        // Drag onto second monitor keeps position on the second monitor.
         let drag_pos = compute_detached_window_position(
             Some((1500.0, 100.0)),
             (1100.0, 700.0),
-            Some((700.0, 120.0)), // screen (2200, 220) on secondary monitor
+            Some((700.0, 120.0)),
             &monitors,
         )
         .expect("position");
         assert!((drag_pos.0 - (2200.0 - DETACH_CURSOR_ANCHOR_X)).abs() < 0.01);
         assert!((drag_pos.1 - (220.0 - TITLEBAR_HEIGHT * 0.5)).abs() < 0.01);
 
-        // Single-tab move preserves exact grab offset: source (200, 100), pointer (450, 260),
-        // grab (100, 18) -> screen (650, 360) -> new pos (550, 342).
         let moved = compute_moved_window_position(
             Some((200.0, 100.0)),
             (1100.0, 700.0),
@@ -766,7 +1161,6 @@ mod tests {
         );
         assert_eq!(moved, Some((550.0, 342.0)));
 
-        // Drag above top of monitor clamps y to monitor work_area top so titlebar is reachable.
         let top_clamped = compute_detached_window_position(
             Some((200.0, 20.0)),
             (1100.0, 700.0),
@@ -776,10 +1170,110 @@ mod tests {
         .expect("clamped");
         assert_eq!(top_clamped.1, primary.y);
 
-        // Missing source position falls back to None (centered).
         assert_eq!(
             compute_detached_window_position(None, (1100.0, 700.0), None, &monitors),
             None
+        );
+    }
+
+    #[test]
+    fn interior_group_slot_and_preview_feedback_cover_join_boundary_and_modes() {
+        use super::super::{TabGroupView, TabItemView};
+
+        let gid = TabGroupId(10);
+        let group = TabGroupView {
+            id: gid,
+            name: "Prod".to_string(),
+            color: TabColor::Green,
+            collapsed: false,
+            tab_count: 3,
+            contains_active: false,
+        };
+        let make_view = |id: u64, group_id: Option<TabGroupId>| TabItemView {
+            id: TabId(id),
+            title: format!("T{id}"),
+            detail: String::new(),
+            color: None,
+            group_id,
+            is_ssh: false,
+            active: id == 0,
+            alive: true,
+            connecting: false,
+            hidden: false,
+        };
+        // [u0(0), g0(1, G), g1(2, G), g2(3, G), u1(4)]
+        let owned = [
+            make_view(0, None),
+            make_view(1, Some(gid)),
+            make_view(2, Some(gid)),
+            make_view(3, Some(gid)),
+            make_view(4, None),
+        ];
+        let refs: Vec<&TabItemView> = owned.iter().collect();
+        let groups = [group];
+        let expected_color = cpui::Color::hex(TabColor::Green.hex());
+
+        // Strictly interior slots (between g0/g1 and g1/g2) infer G; boundary slots return None.
+        assert_eq!(interior_group_for_slot(&refs, 0), None);
+        assert_eq!(interior_group_for_slot(&refs, 1), None);
+        assert_eq!(interior_group_for_slot(&refs, 2), Some(gid));
+        assert_eq!(interior_group_for_slot(&refs, 3), Some(gid));
+        assert_eq!(interior_group_for_slot(&refs, 4), None);
+        assert_eq!(interior_group_for_slot(&refs, 5), None);
+
+        // Dragging ungrouped u0 (index 0) into interior slot 2 highlights G and colors the bar.
+        assert_eq!(
+            preview_group_feedback(&refs, &groups, None, Some((0, 2))),
+            (Some(gid), Some(expected_color))
+        );
+        // Dragging u0 to boundary slot 4 (after g2) leaves join_group & insert_color None.
+        assert_eq!(
+            preview_group_feedback(&refs, &groups, None, Some((0, 4))),
+            (None, None)
+        );
+        // Reordering member g0 (index 1) within G to slot 3 tints the bar without join_group highlight.
+        assert_eq!(
+            preview_group_feedback(&refs, &groups, None, Some((1, 3))),
+            (None, Some(expected_color))
+        );
+        // Incoming cross-window drop into interior slot 3 highlights G and colors the bar.
+        assert_eq!(
+            preview_group_feedback(&refs, &groups, Some(3), None),
+            (Some(gid), Some(expected_color))
+        );
+        // Incoming cross-window drop at boundary slot 1 stays ungrouped.
+        assert_eq!(
+            preview_group_feedback(&refs, &groups, Some(1), None),
+            (None, None)
+        );
+
+        // Vertical mode drop between two members resolves Reorder with that exact visual_slot.
+        let v_rects = vec![
+            (TabId(0), Rect::new(6.0, 40.0, 208.0, 32.0)),
+            (TabId(1), Rect::new(6.0, 106.0, 208.0, 32.0)),
+            (TabId(2), Rect::new(6.0, 140.0, 208.0, 32.0)),
+            (TabId(3), Rect::new(6.0, 174.0, 208.0, 32.0)),
+            (TabId(4), Rect::new(6.0, 210.0, 208.0, 32.0)),
+        ];
+        assert_eq!(
+            evaluate_tab_drop_for_mode(
+                &payload(TabId(0)),
+                Some((80.0, 150.0)), // between g0(mid=122) and g1(mid=156) -> slot 2
+                (1100.0, 700.0),
+                false,
+                &v_rects,
+                &[(gid, Rect::new(6.0, 76.0, 208.0, 28.0))],
+                5,
+                TabStripOrientation::Vertical,
+                220.0,
+                None,
+            ),
+            TabDropOutcome::Reorder {
+                tab_id: TabId(0),
+                from: 0,
+                to: 1,
+                visual_slot: 2,
+            }
         );
     }
 }
