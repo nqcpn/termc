@@ -64,6 +64,26 @@ pub(super) fn render_appearance_category(
         },
     );
 
+    let mut restore_session = settings.restore_previous_session;
+    setting_row(
+        ui,
+        "Restore previous session on startup",
+        "Save open windows, tabs, groups, and layout when closing Termc and restore them on next launch.",
+        |ui| {
+            let resp = ui
+                .switch(&mut restore_session, "")
+                .aria_label("Restore previous session on startup")
+                .response();
+            #[cfg(test)]
+            {
+                state.content_rects.restore_session_switch = Some(resp.rect());
+            }
+            if resp.changed() {
+                actions.push(SettingsAction::SetRestorePreviousSession(restore_session));
+            }
+        },
+    );
+
     #[cfg(not(test))]
     let _ = state;
 }

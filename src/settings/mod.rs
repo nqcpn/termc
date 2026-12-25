@@ -1,9 +1,15 @@
 //! Persistent application settings store (`settings.toml`).
 //!
 //! Stores user preferences for layout, shell selection, terminal appearance,
-//! scrollback history, and SFTP visibility. Missing or corrupted files fall
-//! back gracefully to [`AppSettings::default`], and numeric/string fields are
-//! normalized before use and persistence.
+//! scrollback history, SFTP visibility, and session restore behavior. Missing
+//! or corrupted files fall back gracefully to [`AppSettings::default`], and
+//! numeric/string fields are normalized before use and persistence.
+
+pub mod session;
+
+pub use session::{
+    SavedTab, SavedTabGroup, SavedTabTarget, SavedWindow, SessionSnapshot, SessionStore,
+};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,6 +51,8 @@ pub struct AppSettings {
     pub scrollback_lines: usize,
     /// Whether hidden files (dotfiles) are shown in the SFTP panel by default.
     pub sftp_show_hidden: bool,
+    /// Whether open windows, tabs, groups, and layout are saved on close and restored on startup.
+    pub restore_previous_session: bool,
 }
 
 impl Default for AppSettings {
@@ -57,6 +65,7 @@ impl Default for AppSettings {
             cursor_blink: true,
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             sftp_show_hidden: false,
+            restore_previous_session: false,
         }
     }
 }
@@ -161,40 +170,18 @@ impl SettingsStore {
         if !self.persist_to_disk {
             return Ok(());
         }
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create settings directory '{}': {err}",
-                    parent.display()
-                )
-            })?;
-        }
-
         let mut normalized = self.settings.clone();
         normalized.normalize();
         let content = toml::to_string_pretty(&normalized)
             .map_err(|err| format!("failed to serialize settings: {err}"))?;
 
-        let tmp_path = temp_path_for(&self.path);
-        if let Err(err) = fs::write(&tmp_path, content) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "failed to write temporary settings file '{}': {err}",
-                tmp_path.display()
-            ));
-        }
+        write_file_atomically(&self.path, &content, "settings")
+    }
 
-        if let Err(err) = fs::rename(&tmp_path, &self.path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "failed to save settings file '{}': {err}",
-                self.path.display()
-            ));
-        }
-
-        Ok(())
+    /// Whether this store reads from and writes to disk.
+    #[cfg(test)]
+    pub fn is_persistent(&self) -> bool {
+        self.persist_to_disk
     }
 
     /// The file path this store reads from and persists to.
@@ -219,6 +206,38 @@ impl SettingsStore {
         s.normalize();
         self.save()
     }
+}
+
+pub(super) fn write_file_atomically(path: &Path, content: &str, label: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create {label} directory '{}': {err}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let tmp_path = temp_path_for(path);
+    if let Err(err) = fs::write(&tmp_path, content) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temporary {label} file '{}': {err}",
+            tmp_path.display()
+        ));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to save {label} file '{}': {err}",
+            path.display()
+        ));
+    }
+
+    Ok(())
 }
 
 fn temp_path_for(path: &Path) -> PathBuf {
@@ -273,6 +292,7 @@ mod tests {
         assert!(settings.cursor_blink);
         assert_eq!(settings.scrollback_lines, 10_000);
         assert!(!settings.sftp_show_hidden);
+        assert!(!settings.restore_previous_session);
     }
 
     #[test]
@@ -285,6 +305,7 @@ mod tests {
             cursor_blink: false,
             scrollback_lines: 25_000,
             sftp_show_hidden: true,
+            restore_previous_session: true,
         };
 
         let encoded = toml::to_string_pretty(&original).expect("serialize AppSettings");
@@ -307,6 +328,7 @@ sftp_show_hidden = true
                 ..AppSettings::default()
             }
         );
+        assert!(!decoded.restore_previous_session);
 
         let empty: AppSettings = toml::from_str("").expect("parse empty TOML");
         assert_eq!(empty, AppSettings::default());

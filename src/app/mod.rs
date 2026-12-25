@@ -24,7 +24,7 @@ use crate::profile::{
 };
 use crate::session::ssh::HostKeyStore;
 use crate::session::{ShellProfile, default_local_shell, detect_local_shells};
-use crate::settings::{AppSettings, SettingsStore};
+use crate::settings::{AppSettings, SessionStore, SettingsStore};
 use crate::tabs::{PaneId, TabGroupId, TabId, TabManager};
 use crate::terminal::palette::TerminalPalette;
 use crate::ui::notifications::NotificationCenter;
@@ -60,10 +60,13 @@ struct AppServices {
     available_shells: Vec<ShellProfile>,
     default_shell: ShellProfile,
     settings_store: SettingsStore,
+    session_store: SessionStore,
     profile_store: ProfileStore,
     credentials: Arc<dyn CredentialStore>,
     host_keys: Arc<dyn HostKeyStore>,
     app_icon: Option<Bitmap>,
+    #[cfg(test)]
+    use_mock_local_pty: bool,
 }
 
 impl AppServices {
@@ -79,20 +82,14 @@ impl AppServices {
     }
 
     fn from_settings_store(settings_store: SettingsStore) -> Self {
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .thread_name("termc-async")
-                .build()
-                .expect("failed to start Tokio runtime"),
-        );
-
-        let available_shells = detect_local_shells();
-        let default_shell = resolve_default_shell(
-            &available_shells,
-            settings_store.settings().default_shell_id.as_deref(),
-        );
+        #[cfg(not(test))]
+        let session_store = SessionStore::default_store();
+        #[cfg(test)]
+        let session_store = if settings_store.is_persistent() {
+            SessionStore::at_path(settings_store.path().with_file_name("session.toml"))
+        } else {
+            SessionStore::disabled()
+        };
 
         #[cfg(not(test))]
         let (profile_store, credentials, known_hosts_path) = {
@@ -115,6 +112,70 @@ impl AppServices {
                 std::env::temp_dir().join(format!("termc-test-known-hosts-{}", std::process::id()));
             (profile_store, credentials, known_hosts_path)
         };
+
+        Self::build(
+            settings_store,
+            session_store,
+            profile_store,
+            credentials,
+            known_hosts_path,
+            #[cfg(test)]
+            false,
+        )
+    }
+
+    #[cfg(test)]
+    fn from_test_stores(
+        settings_store: SettingsStore,
+        session_store: SessionStore,
+        profile_store: ProfileStore,
+    ) -> Self {
+        let credentials: Arc<dyn CredentialStore> =
+            Arc::new(crate::profile::MemoryCredentialStore::default());
+        let known_hosts_path = session_store.path().parent().map_or_else(
+            || std::env::temp_dir().join(format!("termc-test-known-hosts-{}", std::process::id())),
+            |dir| {
+                if dir.as_os_str().is_empty() {
+                    std::env::temp_dir()
+                        .join(format!("termc-test-known-hosts-{}", std::process::id()))
+                } else {
+                    dir.join("known_hosts")
+                }
+            },
+        );
+        Self::build(
+            settings_store,
+            session_store,
+            profile_store,
+            credentials,
+            known_hosts_path,
+            true,
+        )
+    }
+
+    fn build(
+        settings_store: SettingsStore,
+        session_store: SessionStore,
+        profile_store: ProfileStore,
+        credentials: Arc<dyn CredentialStore>,
+        known_hosts_path: std::path::PathBuf,
+        #[cfg(test)] use_mock_local_pty: bool,
+    ) -> Self {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .thread_name("termc-async")
+                .build()
+                .expect("failed to start Tokio runtime"),
+        );
+
+        let available_shells = detect_local_shells();
+        let default_shell = resolve_default_shell(
+            &available_shells,
+            settings_store.settings().default_shell_id.as_deref(),
+        );
+
         let host_keys: Arc<dyn HostKeyStore> = Arc::new(FileHostKeyStore::new(known_hosts_path));
         let app_icon = crate::load_app_icon();
 
@@ -123,10 +184,13 @@ impl AppServices {
             available_shells,
             default_shell,
             settings_store,
+            session_store,
             profile_store,
             credentials,
             host_keys,
             app_icon,
+            #[cfg(test)]
+            use_mock_local_pty,
         }
     }
 
@@ -321,6 +385,8 @@ pub struct TermcApp {
     /// SFTP sidebar row and executed in [`App::update`] outside `App::ui`.
     #[cfg(windows)]
     pending_sftp_drag: Option<crate::windows_sftp_drag::OutboundSftpDrag>,
+    /// Ensures startup session restoration runs at most once per process.
+    startup_session_restored: bool,
 }
 
 impl TermcApp {
@@ -331,6 +397,19 @@ impl TermcApp {
     #[cfg(test)]
     fn new_with_settings_store(settings_store: SettingsStore) -> Self {
         Self::from_services(AppServices::from_settings_store(settings_store))
+    }
+
+    #[cfg(test)]
+    fn new_with_test_stores(
+        settings_store: SettingsStore,
+        session_store: SessionStore,
+        profile_store: ProfileStore,
+    ) -> Self {
+        Self::from_services(AppServices::from_test_stores(
+            settings_store,
+            session_store,
+            profile_store,
+        ))
     }
 
     fn from_services(services: AppServices) -> Self {
@@ -347,6 +426,7 @@ impl TermcApp {
             pending_focus_window: None,
             #[cfg(windows)]
             pending_sftp_drag: None,
+            startup_session_restored: false,
         }
     }
 
@@ -444,6 +524,16 @@ impl App for TermcApp {
             .copied()
             .filter(|w| !open_windows.contains(w))
             .collect();
+        let active_is_stale = !open_windows.contains(&self.active_window);
+        let any_tracked_remains = (!active_is_stale)
+            || self
+                .inactive_windows
+                .keys()
+                .any(|w| open_windows.contains(w));
+        if (!stale.is_empty() || active_is_stale) && !any_tracked_remains {
+            self.save_session_snapshot_if_enabled();
+        }
+        let mut removed_any = false;
         for win in stale {
             self.drag_hover_raise.on_window_closed(win);
             if self
@@ -454,11 +544,10 @@ impl App for TermcApp {
             }
             if let Some(mut state) = self.inactive_windows.remove(&win) {
                 state.close_all_sessions();
+                removed_any = true;
             }
         }
-        if !open_windows.contains(&self.active_window)
-            && let Some(&next_win) = self.inactive_windows.keys().next()
-        {
+        if active_is_stale && let Some(&next_win) = self.inactive_windows.keys().next() {
             let closed_active = self.active_window;
             self.drag_hover_raise.on_window_closed(closed_active);
             if self.cross_window_hover.is_some_and(|h| {
@@ -470,7 +559,11 @@ impl App for TermcApp {
             if let Some(next_state) = self.inactive_windows.remove(&next_win) {
                 self.active_window = next_win;
                 self.window = next_state;
+                removed_any = true;
             }
+        }
+        if removed_any && any_tracked_remains {
+            self.save_session_snapshot_if_enabled();
         }
 
         if let Some(win) = self.pending_focus_window.take()
@@ -512,8 +605,7 @@ impl App for TermcApp {
             return;
         }
 
-        let waker = ui.waker();
-        self.ensure_initial_tab(waker);
+        self.ensure_initial_session(ui);
 
         self.poll_sessions_and_sync_blink();
         if self.window.tabs.has_pending_output() {
@@ -591,6 +683,12 @@ impl App for TermcApp {
         self.drag_hover_raise.on_window_closed(window);
         self.close_window_state(window);
         true
+    }
+}
+
+impl Drop for TermcApp {
+    fn drop(&mut self) {
+        self.save_session_snapshot_if_enabled();
     }
 }
 
@@ -4561,5 +4659,639 @@ mod tests {
 
         app.window.tabs.close_all();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ScopedTempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl ScopedTempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "termc_session_app_test_{label}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn offscreen_settings_restore_session_toggle_persists_and_clears_saved_session() {
+        use crate::profile::ProfileStore;
+        use crate::settings::{SavedTab, SavedTabTarget, SavedWindow, SessionSnapshot};
+
+        let dir = ScopedTempDir::new("toggle_clear");
+        let settings_path = dir.path.join("settings.toml");
+        let session_path = dir.path.join("session.toml");
+        let profiles_path = dir.path.join("profiles.toml");
+
+        let mut app = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path.clone()),
+            SessionStore::at_path(session_path.clone()),
+            ProfileStore::load(profiles_path),
+        );
+        app.window.initialized = true;
+        let (b1, _, _) = TrackingBackend::new();
+        app.window.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("Local".to_string(), GridSize::new(80, 24), b1),
+        );
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+
+        // Open Settings -> Appearance.
+        ctx.input.push_shortcut(Shortcut::command(','));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.overlays.settings.open);
+        assert!(
+            !app.services
+                .settings_store
+                .settings()
+                .restore_previous_session
+        );
+
+        // Toggle Restore previous session ON.
+        let switch_rect = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .restore_session_switch
+            .expect("restore session switch rect");
+        click_rect(&mut ctx, &mut target, &mut app, switch_rect);
+        assert!(
+            app.services
+                .settings_store
+                .settings()
+                .restore_previous_session
+        );
+        let reloaded_on = SettingsStore::load_from(settings_path.clone());
+        assert!(reloaded_on.settings().restore_previous_session);
+
+        // Seed a saved session file on disk.
+        let seeded = SessionSnapshot::new(vec![SavedWindow {
+            vertical_tabs: true,
+            vertical_rail_collapsed: false,
+            active_tab_index: 0,
+            groups: Vec::new(),
+            tabs: vec![SavedTab {
+                target: SavedTabTarget::LocalShell {
+                    shell_id: app.services.default_shell.id.clone(),
+                    cwd: None,
+                },
+                custom_title: Some("Seeded".to_string()),
+                color: None,
+                group_index: None,
+                sftp_open: false,
+            }],
+        }]);
+        app.services
+            .session_store
+            .save(&seeded)
+            .expect("seed session.toml");
+        assert!(session_path.exists());
+
+        // Toggle Restore previous session OFF -> saves settings.toml AND removes session.toml.
+        let switch_rect = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .restore_session_switch
+            .expect("restore session switch rect");
+        click_rect(&mut ctx, &mut target, &mut app, switch_rect);
+        assert!(
+            !app.services
+                .settings_store
+                .settings()
+                .restore_previous_session
+        );
+        assert!(
+            !session_path.exists(),
+            "toggling restore OFF must remove saved session.toml"
+        );
+        let reloaded_off = SettingsStore::load_from(settings_path);
+        assert!(!reloaded_off.settings().restore_previous_session);
+
+        // Closing the window while OFF must not recreate session.toml.
+        assert!(app.close_requested(Window::MAIN));
+        drop(app);
+        assert!(!session_path.exists());
+    }
+
+    #[test]
+    fn offscreen_session_save_before_close_and_restore_preserves_tabs_groups_and_layout() {
+        use crate::profile::ProfileStore;
+        use crate::tabs::{SessionTarget, TabColor};
+
+        let dir = ScopedTempDir::new("save_restore");
+        let settings_path = dir.path.join("settings.toml");
+        let session_path = dir.path.join("session.toml");
+        let profiles_path = dir.path.join("profiles.toml");
+
+        let mut settings_store = SettingsStore::load_from(settings_path.clone());
+        settings_store
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable session restore");
+
+        let mut profile_store = ProfileStore::load(profiles_path.clone());
+        let ssh_profile = make_test_ssh_profile("prod-ssh", "10.20.30.40");
+        profile_store.upsert(ssh_profile.clone());
+        profile_store.save().expect("save profiles");
+
+        let mut app = TermcApp::new_with_test_stores(
+            settings_store,
+            SessionStore::at_path(session_path.clone()),
+            profile_store,
+        );
+        app.window.initialized = true;
+
+        let default_shell = app.services.default_shell.clone();
+        let alt_shell = app
+            .services
+            .available_shells
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| default_shell.clone());
+
+        let mut default_shell_with_cwd = default_shell.clone();
+        default_shell_with_cwd.cwd = Some(dir.path.clone());
+        let (b0, _, _) = TrackingBackend::new();
+        let t0 = app.window.tabs.add_tab(
+            default_shell_with_cwd,
+            TerminalState::new("Local 0".to_string(), GridSize::new(80, 24), b0),
+        );
+        app.window
+            .tabs
+            .set_tab_title(t0, Some("Shell Alpha".to_string()));
+        app.window.tabs.set_tab_color(t0, Some(TabColor::Cyan));
+
+        let (b1, _, _) = TrackingBackend::new();
+        let t1 = app.window.tabs.add_tab(
+            alt_shell.clone(),
+            TerminalState::new("Local 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        app.window
+            .tabs
+            .set_tab_title(t1, Some("Shell Beta".to_string()));
+        app.window.tabs.set_tab_color(t1, Some(TabColor::Green));
+
+        let (b2, _, _) = TrackingBackend::new();
+        let t2 = app.window.tabs.add_ssh_tab(
+            ssh_profile.clone(),
+            TerminalState::new("Prod SSH".to_string(), GridSize::new(80, 24), b2),
+        );
+        app.window
+            .tabs
+            .set_tab_title(t2, Some("Prod Box".to_string()));
+        app.window.tabs.set_tab_color(t2, Some(TabColor::Red));
+        assert!(app.window.tabs.set_tab_sftp_open(t2, true));
+
+        let (b3, _, _) = TrackingBackend::new();
+        let t3 = app.window.tabs.add_tab(
+            default_shell.clone(),
+            TerminalState::new("Local 3".to_string(), GridSize::new(80, 24), b3),
+        );
+        app.window.tabs.set_tab_title(t3, Some("Logs".to_string()));
+        app.window.tabs.set_tab_color(t3, Some(TabColor::Purple));
+
+        let g_ops = app
+            .window
+            .tabs
+            .create_group_with_tab(t0, "Ops", Some(TabColor::Blue))
+            .expect("create Ops group");
+        assert!(app.window.tabs.add_tab_to_group(t2, g_ops));
+        assert!(app.window.tabs.set_group_collapsed(g_ops, true));
+
+        let g_dev = app
+            .window
+            .tabs
+            .create_group_with_tab(t1, "Dev", Some(TabColor::Orange))
+            .expect("create Dev group");
+        assert!(app.window.tabs.add_tab_to_group(t3, g_dev));
+        assert!(app.window.tabs.set_group_collapsed(g_dev, false));
+
+        // Capture expected tab order & active index (select t2, which is inside collapsed Ops).
+        assert!(app.window.tabs.select_tab(t2));
+        let expected_active_idx = app.window.tabs.active_index();
+        app.window.vertical_tabs = true;
+        app.window.vertical_rail_collapsed = true;
+
+        // Close via window X path, then drop TermcApp (must not overwrite with empty).
+        assert!(app.close_requested(Window::MAIN));
+        drop(app);
+        assert!(session_path.exists());
+
+        // Restore into a brand-new TermcApp from disk.
+        let mut restored = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path),
+            SessionStore::at_path(session_path),
+            ProfileStore::load(profiles_path),
+        );
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut restored);
+
+        assert!(restored.window.vertical_tabs);
+        assert!(restored.window.vertical_rail_collapsed);
+        assert_eq!(restored.window.tabs.len(), 4);
+        assert_eq!(restored.window.tabs.active_index(), expected_active_idx);
+
+        let tabs = restored.window.tabs.tabs();
+        assert_eq!(tabs[0].custom_title.as_deref(), Some("Shell Alpha"));
+        assert_eq!(tabs[0].color, Some(TabColor::Cyan));
+        assert!(!tabs[0].sftp_open);
+        assert!(matches!(
+            &restored.window.tabs.pane(tabs[0].active_pane).unwrap().target,
+            SessionTarget::Local(s) if s.id == default_shell.id && s.cwd.as_deref() == Some(dir.path.as_path())
+        ));
+
+        assert_eq!(tabs[1].custom_title.as_deref(), Some("Prod Box"));
+        assert_eq!(tabs[1].color, Some(TabColor::Red));
+        assert!(restored.window.tabs.tab_sftp_open(tabs[1].id));
+        assert!(matches!(
+            &restored.window.tabs.pane(tabs[1].active_pane).unwrap().target,
+            SessionTarget::Ssh(p) if p.id == ssh_profile.id
+        ));
+
+        assert_eq!(tabs[2].custom_title.as_deref(), Some("Shell Beta"));
+        assert_eq!(tabs[2].color, Some(TabColor::Green));
+        assert!(matches!(
+            &restored.window.tabs.pane(tabs[2].active_pane).unwrap().target,
+            SessionTarget::Local(s) if s.id == alt_shell.id
+        ));
+
+        assert_eq!(tabs[3].custom_title.as_deref(), Some("Logs"));
+        assert_eq!(tabs[3].color, Some(TabColor::Purple));
+        assert!(matches!(
+            &restored.window.tabs.pane(tabs[3].active_pane).unwrap().target,
+            SessionTarget::Local(s) if s.id == default_shell.id
+        ));
+
+        let groups = restored.window.tabs.groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, "Ops");
+        assert_eq!(groups[0].color, TabColor::Blue);
+        assert!(groups[0].collapsed);
+        assert_eq!(groups[1].name, "Dev");
+        assert_eq!(groups[1].color, TabColor::Orange);
+        assert!(!groups[1].collapsed);
+
+        assert_eq!(tabs[0].group_id, Some(groups[0].id));
+        assert_eq!(tabs[1].group_id, Some(groups[0].id));
+        assert_eq!(tabs[2].group_id, Some(groups[1].id));
+        assert_eq!(tabs[3].group_id, Some(groups[1].id));
+
+        restored.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_session_save_on_ctrl_shift_w_last_tab_and_on_drop() {
+        use crate::profile::ProfileStore;
+        use crate::tabs::TabColor;
+
+        // Part A: Ctrl+Shift+W on the final tab saves before clearing.
+        let dir_a = ScopedTempDir::new("ctrl_shift_w");
+        let settings_path_a = dir_a.path.join("settings.toml");
+        let session_path_a = dir_a.path.join("session.toml");
+        let profiles_path_a = dir_a.path.join("profiles.toml");
+
+        let mut settings_a = SettingsStore::load_from(settings_path_a.clone());
+        settings_a
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app_a = TermcApp::new_with_test_stores(
+            settings_a,
+            SessionStore::at_path(session_path_a.clone()),
+            ProfileStore::load(profiles_path_a.clone()),
+        );
+        app_a.window.initialized = true;
+        app_a.window.vertical_tabs = true;
+        let (b1, _, _) = TrackingBackend::new();
+        let tab_id = app_a.window.tabs.add_tab(
+            app_a.services.default_shell.clone(),
+            TerminalState::new("Last".to_string(), GridSize::new(80, 24), b1),
+        );
+        app_a
+            .window
+            .tabs
+            .set_tab_title(tab_id, Some("Final Tab".to_string()));
+        app_a
+            .window
+            .tabs
+            .set_tab_color(tab_id, Some(TabColor::Yellow));
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.input.push_shortcut(Shortcut::command('w').shift());
+        ctx.frame(&mut target, &mut app_a);
+        assert!(app_a.window.tabs.is_empty());
+        assert!(session_path_a.exists());
+
+        assert!(app_a.close_requested(Window::MAIN));
+        drop(app_a);
+
+        let mut restored_a = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path_a),
+            SessionStore::at_path(session_path_a),
+            ProfileStore::load(profiles_path_a),
+        );
+        ctx.frame(&mut target, &mut restored_a);
+        assert!(restored_a.window.vertical_tabs);
+        assert_eq!(restored_a.window.tabs.len(), 1);
+        assert_eq!(
+            restored_a.window.tabs.tabs()[0].custom_title.as_deref(),
+            Some("Final Tab")
+        );
+        assert_eq!(
+            restored_a.window.tabs.tabs()[0].color,
+            Some(TabColor::Yellow)
+        );
+        restored_a.window.tabs.close_all();
+
+        // Part B: Direct Drop while tabs are still open persists session.toml.
+        let dir_b = ScopedTempDir::new("drop_save");
+        let settings_path_b = dir_b.path.join("settings.toml");
+        let session_path_b = dir_b.path.join("session.toml");
+        let profiles_path_b = dir_b.path.join("profiles.toml");
+
+        let mut settings_b = SettingsStore::load_from(settings_path_b);
+        settings_b
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        {
+            let mut app_b = TermcApp::new_with_test_stores(
+                settings_b,
+                SessionStore::at_path(session_path_b.clone()),
+                ProfileStore::load(profiles_path_b),
+            );
+            app_b.window.initialized = true;
+            let (b2, _, _) = TrackingBackend::new();
+            let t = app_b.window.tabs.add_tab(
+                app_b.services.default_shell.clone(),
+                TerminalState::new("Drop".to_string(), GridSize::new(80, 24), b2),
+            );
+            app_b
+                .window
+                .tabs
+                .set_tab_title(t, Some("Saved On Drop".to_string()));
+            app_b.window.vertical_rail_collapsed = true;
+        }
+
+        let loaded_b = SessionStore::at_path(session_path_b)
+            .load()
+            .expect("session saved in Drop");
+        assert_eq!(loaded_b.windows.len(), 1);
+        assert!(loaded_b.windows[0].vertical_rail_collapsed);
+        assert_eq!(
+            loaded_b.windows[0].tabs[0].custom_title.as_deref(),
+            Some("Saved On Drop")
+        );
+    }
+
+    #[test]
+    fn offscreen_session_multi_window_save_restore_and_non_final_close_preserves_remaining() {
+        use crate::profile::ProfileStore;
+        use crate::tabs::TabColor;
+
+        let dir = ScopedTempDir::new("multi_window");
+        let settings_path = dir.path.join("settings.toml");
+        let session_path = dir.path.join("session.toml");
+        let profiles_path = dir.path.join("profiles.toml");
+
+        let mut settings_store = SettingsStore::load_from(settings_path.clone());
+        settings_store
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app = TermcApp::new_with_test_stores(
+            settings_store,
+            SessionStore::at_path(session_path.clone()),
+            ProfileStore::load(profiles_path.clone()),
+        );
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+        let (b1, _, _) = TrackingBackend::new();
+        let t1 = app.window.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("W1".to_string(), GridSize::new(80, 24), b1),
+        );
+        app.window
+            .tabs
+            .set_tab_title(t1, Some("Win1 Primary".to_string()));
+        app.window
+            .tabs
+            .create_group_with_tab(t1, "W1Grp", Some(TabColor::Green));
+
+        let win2_key = Window::named(("termc-window", 2u64));
+        let mut state2 = WindowState::new(2, app.services.settings_store.settings());
+        state2.initialized = true;
+        state2.vertical_tabs = false;
+        let (b2, _, _) = TrackingBackend::new();
+        let t2 = state2.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("W2".to_string(), GridSize::new(80, 24), b2),
+        );
+        state2
+            .tabs
+            .set_tab_title(t2, Some("Win2 Secondary".to_string()));
+        state2
+            .tabs
+            .create_group_with_tab(t2, "W2Grp", Some(TabColor::Pink));
+        app.inactive_windows.insert(win2_key, state2);
+        app.next_window_id = 3;
+
+        // Drop saves both windows in window_number order.
+        drop(app);
+        let saved = SessionStore::at_path(session_path.clone())
+            .load()
+            .expect("saved multi-window snapshot");
+        assert_eq!(saved.windows.len(), 2);
+        assert_eq!(
+            saved.windows[0].tabs[0].custom_title.as_deref(),
+            Some("Win1 Primary")
+        );
+        assert_eq!(
+            saved.windows[1].tabs[0].custom_title.as_deref(),
+            Some("Win2 Secondary")
+        );
+
+        // Restore into a fresh TermcApp: MAIN restores window 1 and opens window 2.
+        let mut restored = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path),
+            SessionStore::at_path(session_path.clone()),
+            ProfileStore::load(profiles_path),
+        );
+        let mut target_main = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen main");
+        let mut ctx_main = Context::new(Theme::dark());
+        let out = ctx_main.frame(&mut target_main, &mut restored);
+        assert_eq!(out.open_windows.len(), 1);
+        let (opened_win2, _) = out.open_windows[0].clone();
+
+        assert!(restored.window.vertical_tabs);
+        assert_eq!(restored.window.tabs.len(), 1);
+        assert_eq!(
+            restored.window.tabs.tabs()[0].custom_title.as_deref(),
+            Some("Win1 Primary")
+        );
+        assert_eq!(restored.window.tabs.groups()[0].name, "W1Grp");
+
+        // Render the opened secondary window to verify its restored tabs & group.
+        let mut target_win2 = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen win2");
+        let mut ctx_win2 = Context::new(Theme::dark());
+        ctx_win2.set_windows(opened_win2, &[Window::MAIN, opened_win2]);
+        ctx_win2.frame(&mut target_win2, &mut restored);
+        assert_eq!(restored.active_window, opened_win2);
+        assert!(!restored.window.vertical_tabs);
+        assert_eq!(restored.window.tabs.len(), 1);
+        assert_eq!(
+            restored.window.tabs.tabs()[0].custom_title.as_deref(),
+            Some("Win2 Secondary")
+        );
+        assert_eq!(restored.window.tabs.groups()[0].name, "W2Grp");
+        assert_eq!(restored.window.tabs.groups()[0].color, TabColor::Pink);
+
+        // Close win2 while MAIN remains open -> snapshot must NOT be empty; must retain MAIN.
+        assert!(restored.close_requested(opened_win2));
+        let after_non_final = SessionStore::at_path(session_path)
+            .load()
+            .expect("session snapshot must stay non-empty after non-final close");
+        assert_eq!(after_non_final.windows.len(), 1);
+        assert_eq!(
+            after_non_final.windows[0].tabs[0].custom_title.as_deref(),
+            Some("Win1 Primary")
+        );
+
+        restored.close_all_windows();
+    }
+
+    #[test]
+    fn offscreen_session_restore_skips_deleted_ssh_profiles_and_falls_back_to_default_shell() {
+        use crate::profile::ProfileStore;
+        use crate::settings::{SavedTab, SavedTabTarget, SavedWindow, SessionSnapshot};
+        use crate::tabs::SessionTarget;
+
+        // Case A: deleted SSH profile skipped, unknown shell_id falls back to default_shell.
+        let dir_a = ScopedTempDir::new("deleted_plus_unknown");
+        let settings_path_a = dir_a.path.join("settings.toml");
+        let session_path_a = dir_a.path.join("session.toml");
+        let profiles_path_a = dir_a.path.join("profiles.toml");
+
+        let mut settings_a = SettingsStore::load_from(settings_path_a.clone());
+        settings_a
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+        let session_a = SessionStore::at_path(session_path_a.clone());
+        session_a
+            .save(&SessionSnapshot::new(vec![SavedWindow {
+                vertical_tabs: true,
+                vertical_rail_collapsed: false,
+                active_tab_index: 1,
+                groups: Vec::new(),
+                tabs: vec![
+                    SavedTab {
+                        target: SavedTabTarget::SshProfile {
+                            profile_id: "deleted-profile".to_string(),
+                        },
+                        custom_title: Some("Gone".to_string()),
+                        color: None,
+                        group_index: None,
+                        sftp_open: true,
+                    },
+                    SavedTab {
+                        target: SavedTabTarget::LocalShell {
+                            shell_id: "nonexistent-shell".to_string(),
+                            cwd: None,
+                        },
+                        custom_title: Some("Fallback Local".to_string()),
+                        color: None,
+                        group_index: None,
+                        sftp_open: false,
+                    },
+                ],
+            }]))
+            .expect("save snapshot");
+
+        let mut app_a = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path_a),
+            SessionStore::at_path(session_path_a),
+            ProfileStore::load(profiles_path_a),
+        );
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app_a);
+
+        assert!(app_a.window.vertical_tabs);
+        assert_eq!(app_a.window.tabs.len(), 1);
+        assert_eq!(
+            app_a.window.tabs.tabs()[0].custom_title.as_deref(),
+            Some("Fallback Local")
+        );
+        assert!(matches!(
+            &app_a.window.tabs.active_pane().unwrap().target,
+            SessionTarget::Local(s) if s.id == app_a.services.default_shell.id
+        ));
+        app_a.window.tabs.close_all();
+
+        // Case B: ONLY deleted SSH profiles -> falls back to 1 default local shell tab with default layout.
+        let dir_b = ScopedTempDir::new("all_deleted");
+        let settings_path_b = dir_b.path.join("settings.toml");
+        let session_path_b = dir_b.path.join("session.toml");
+        let profiles_path_b = dir_b.path.join("profiles.toml");
+
+        let mut settings_b = SettingsStore::load_from(settings_path_b.clone());
+        settings_b
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+        let session_b = SessionStore::at_path(session_path_b.clone());
+        session_b
+            .save(&SessionSnapshot::new(vec![SavedWindow {
+                vertical_tabs: true,
+                vertical_rail_collapsed: true,
+                active_tab_index: 0,
+                groups: Vec::new(),
+                tabs: vec![SavedTab {
+                    target: SavedTabTarget::SshProfile {
+                        profile_id: "also-deleted".to_string(),
+                    },
+                    custom_title: Some("Gone".to_string()),
+                    color: None,
+                    group_index: None,
+                    sftp_open: false,
+                }],
+            }]))
+            .expect("save snapshot");
+
+        let mut app_b = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path_b),
+            SessionStore::at_path(session_path_b),
+            ProfileStore::load(profiles_path_b),
+        );
+        ctx.frame(&mut target, &mut app_b);
+
+        assert!(!app_b.window.vertical_tabs);
+        assert!(!app_b.window.vertical_rail_collapsed);
+        assert_eq!(app_b.window.tabs.len(), 1);
+        assert_eq!(app_b.window.tabs.tabs()[0].custom_title, None);
+        assert!(matches!(
+            &app_b.window.tabs.active_pane().unwrap().target,
+            SessionTarget::Local(s) if s.id == app_b.services.default_shell.id
+        ));
+        app_b.window.tabs.close_all();
     }
 }

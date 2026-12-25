@@ -271,6 +271,12 @@ impl TermcApp {
                     self.window.vertical_rail_expanded_menu_open = false;
                     self.window.vertical_rail_peek_suppressed = false;
                 }
+                SettingsAction::SetRestorePreviousSession(enabled) => {
+                    self.update_settings(|s| s.restore_previous_session = enabled);
+                    if !enabled {
+                        self.clear_saved_session();
+                    }
+                }
                 SettingsAction::SetDefaultShellId(shell_id) => {
                     self.update_settings(|s| s.default_shell_id = shell_id);
                     self.services.sync_default_shell();

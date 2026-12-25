@@ -19,6 +19,8 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::profile::SshProfile;
 use crate::session::ShellProfile;
 use crate::terminal::state::{TerminalNotice, TerminalState};
@@ -147,7 +149,8 @@ pub struct Pane {
 }
 
 /// Preset Tabby-style color tags that can be assigned to a tab for visual grouping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TabColor {
     Blue,
     Cyan,
@@ -535,7 +538,6 @@ impl TabManager {
     /// Explicitly set whether `id`'s SFTP sidebar is open.
     ///
     /// Opening SFTP on a non-SSH tab is a no-op and returns `false`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_tab_sftp_open(&mut self, id: TabId, open: bool) -> bool {
         let Some(index) = self.tab_index(id) else {
             return false;
