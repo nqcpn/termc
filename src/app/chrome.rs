@@ -655,7 +655,9 @@ impl TermcApp {
             );
         }
 
-        let action = render_sftp_sidebar(ui, sftp_state, ssh_connected);
+        let overlay_blocked = self.window.overlays.has_blocking_dialog(ui)
+            || self.window.notifications.is_panel_open();
+        let action = render_sftp_sidebar(ui, sftp_state, ssh_connected, overlay_blocked);
 
         if let Some(act) = action {
             match act {

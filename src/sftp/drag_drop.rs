@@ -10,6 +10,10 @@ use super::types::{RemoteTreeEntry, SftpEntry, SftpEntryKind};
 /// Maximum recursion depth when walking a dropped local directory.
 pub(crate) const MAX_LOCAL_DIR_DEPTH: usize = 64;
 
+/// Maximum total directories + files collected when walking a dropped local
+/// directory (matches `MAX_REMOTE_TREE_ENTRIES` to bound runaway scans).
+pub(crate) const MAX_LOCAL_UPLOAD_ENTRIES: usize = 4096;
+
 /// Maximum UTF-16 code units allowed in a single Windows path component so
 /// `FILEDESCRIPTORW.cFileName` (`[u16; 260]`) always has room for NUL and
 /// parent directory prefixes.
@@ -327,12 +331,33 @@ pub fn plan_local_upload_batch(paths: &[PathBuf]) -> UploadBatchPlan {
     plan
 }
 
+/// On Windows, check whether a directory entry has `FILE_ATTRIBUTE_REPARSE_POINT`
+/// (`0x0400`), catching NTFS directory junctions (`mklink /J`) and mount points
+/// without touching regular OneDrive placeholder files.
+#[cfg(windows)]
+fn is_windows_reparse_point_dir(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    std::fs::symlink_metadata(path)
+        .map(|meta| (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .unwrap_or(true)
+}
+
 /// Recursively walk a dropped local directory on a blocking thread, returning
 /// directories in parent-before-child order and regular files paired with their
 /// relative remote parent segment chain.
 ///
-/// Symlinks are skipped to avoid directory cycles.
+/// Symlinks (and Windows NTFS directory junctions / reparse-point directories)
+/// are skipped to avoid directory cycles, and total discovered entries are
+/// capped at [`MAX_LOCAL_UPLOAD_ENTRIES`].
 pub fn collect_local_dir_plan(local_root: &Path) -> Result<LocalUploadPlan, String> {
+    collect_local_dir_plan_with_cap(local_root, MAX_LOCAL_UPLOAD_ENTRIES)
+}
+
+fn collect_local_dir_plan_with_cap(
+    local_root: &Path,
+    max_entries: usize,
+) -> Result<LocalUploadPlan, String> {
     let root_name = local_root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -344,12 +369,13 @@ pub fn collect_local_dir_plan(local_root: &Path) -> Result<LocalUploadPlan, Stri
         dirs: vec![vec![root_name.clone()]],
         files: Vec::new(),
     };
+    let mut total_entries = 1usize;
 
     let mut stack: Vec<(PathBuf, Vec<String>, usize)> =
         vec![(local_root.to_path_buf(), vec![root_name], 0)];
 
     while let Some((dir_path, segments, depth)) = stack.pop() {
-        if depth >= MAX_LOCAL_DIR_DEPTH {
+        if depth >= MAX_LOCAL_DIR_DEPTH || total_entries >= max_entries {
             continue;
         }
         let read_dir = std::fs::read_dir(&dir_path)
@@ -375,6 +401,10 @@ pub fn collect_local_dir_plan(local_root: &Path) -> Result<LocalUploadPlan, Stri
             }
             let path = entry.path();
             if ft.is_dir() {
+                #[cfg(windows)]
+                if is_windows_reparse_point_dir(&path) {
+                    continue;
+                }
                 let mut child_segments = segments.clone();
                 child_segments.push(name);
                 child_dirs.push((path, child_segments));
@@ -388,10 +418,18 @@ pub fn collect_local_dir_plan(local_root: &Path) -> Result<LocalUploadPlan, Stri
         child_dirs.sort_by(|a, b| a.1.cmp(&b.1));
 
         for file_path in child_files {
+            if total_entries >= max_entries {
+                break;
+            }
             plan.files.push((file_path, segments.clone()));
+            total_entries += 1;
         }
         for (subdir_path, subdir_segments) in child_dirs.into_iter().rev() {
+            if total_entries >= max_entries {
+                break;
+            }
             plan.dirs.push(subdir_segments.clone());
+            total_entries += 1;
             stack.push((subdir_path, subdir_segments, depth + 1));
         }
     }
@@ -663,6 +701,78 @@ mod tests {
                 .contains(&(f2, vec!["bundle".to_string(), "nested".to_string()]))
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_local_dir_plan_enforces_entry_cap() {
+        let base = std::env::temp_dir().join(format!(
+            "termc-sftp-cap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let root = base.join("many");
+        std::fs::create_dir_all(&root).expect("create root");
+        for i in 0..20 {
+            std::fs::write(root.join(format!("file_{i:02}.txt")), b"x").unwrap();
+        }
+
+        let capped = collect_local_dir_plan_with_cap(&root, 6).expect("walk capped");
+        assert_eq!(capped.dirs.len() + capped.files.len(), 6);
+        assert_eq!(capped.dirs.len(), 1);
+        assert_eq!(capped.files.len(), 5);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn collect_local_dir_plan_skips_windows_ntfs_junction_cycles() {
+        let base = std::env::temp_dir().join(format!(
+            "termc-sftp-junction-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let root = base.join("tree");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("create dirs");
+        let real_file = root.join("keep.txt");
+        std::fs::write(&real_file, b"ok").unwrap();
+
+        // Create an NTFS directory junction inside `sub` pointing back to `root` (a cycle!).
+        let junction = sub.join("loop_back");
+        let output = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &root.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J");
+        assert!(output.status.success(), "mklink /J must succeed on NTFS");
+        assert!(is_windows_reparse_point_dir(&junction));
+
+        let plan = collect_local_dir_plan(&root).expect("walk tree with junction");
+        assert_eq!(
+            plan.dirs,
+            vec![
+                vec!["tree".to_string()],
+                vec!["tree".to_string(), "sub".to_string()],
+            ],
+            "NTFS directory junction must be skipped"
+        );
+        assert_eq!(plan.files, vec![(real_file, vec!["tree".to_string()])]);
+
+        // Clean up the junction first, then the temp directory.
+        let _ = std::fs::remove_dir(&junction);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

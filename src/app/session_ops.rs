@@ -480,7 +480,8 @@ impl TermcApp {
         };
         let (_new_tab_id, pane_remap) = target_state.tabs.attach_tab_at(detached, insert_index);
         for (old_pid, new_pid) in pane_remap {
-            if let Some(sftp) = self.window.sftp_states.remove(&old_pid) {
+            if let Some(mut sftp) = self.window.sftp_states.remove(&old_pid) {
+                sftp.clear_cached_hit_rects();
                 target_state.sftp_states.insert(new_pid, sftp);
             }
         }
@@ -527,7 +528,8 @@ impl TermcApp {
 
         let (_new_tab_id, pane_remap) = new_state.tabs.attach_tab(detached);
         for (old_pid, new_pid) in pane_remap {
-            if let Some(sftp) = self.window.sftp_states.remove(&old_pid) {
+            if let Some(mut sftp) = self.window.sftp_states.remove(&old_pid) {
+                sftp.clear_cached_hit_rects();
                 new_state.sftp_states.insert(new_pid, sftp);
             }
         }

@@ -20,7 +20,9 @@ use super::join_remote_path;
 use super::transfer::{
     collect_remote_tree, download_task, stream_download_task, upload_dir_task, upload_task,
 };
-use super::types::{RemoteEntryMetadata, RemoteTreeEntry, SftpEntry, SftpEntryKind, SftpEvent};
+use super::types::{
+    RemoteEntryMetadata, RemoteTreeEntry, SftpEntry, SftpEntryKind, SftpEvent, StreamChunk,
+};
 
 /// How long a connect attempt waits for the SFTP subsystem handshake before
 /// reporting a timeout error.
@@ -71,7 +73,7 @@ enum SftpCommand {
         display_name: String,
         total_bytes: Option<u64>,
         cancel: Arc<AtomicBool>,
-        chunk_tx: tokio_mpsc::Sender<Result<Vec<u8>, String>>,
+        chunk_tx: tokio_mpsc::Sender<StreamChunk>,
     },
     CollectTree {
         remote_root: String,
@@ -90,16 +92,31 @@ enum SftpCommand {
 pub(super) struct SftpShared {
     event_tx: ParkMutex<std_mpsc::Sender<SftpEvent>>,
     cancels: ParkMutex<HashMap<u64, Arc<AtomicBool>>>,
+    closed: AtomicBool,
     on_event: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl SftpShared {
+    #[cfg(test)]
+    pub(super) fn new_for_test(event_tx: std_mpsc::Sender<SftpEvent>) -> Self {
+        Self {
+            event_tx: ParkMutex::new(event_tx),
+            cancels: ParkMutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+            on_event: Arc::new(|| {}),
+        }
+    }
+
     pub(super) fn emit(&self, event: SftpEvent) {
         let _ = self.event_tx.lock().send(event);
         (self.on_event)();
     }
 
     pub(super) fn register_cancel(&self, id: u64, cancel: Arc<AtomicBool>) {
+        if self.is_closed() {
+            cancel.store(true, Ordering::Relaxed);
+            return;
+        }
         self.cancels.lock().insert(id, cancel);
     }
 
@@ -107,7 +124,12 @@ impl SftpShared {
         self.cancels.lock().remove(&id)
     }
 
-    fn cancel_all(&self) {
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn cancel_all(&self) {
+        self.closed.store(true, Ordering::Release);
         let map = std::mem::take(&mut *self.cancels.lock());
         for cancel in map.values() {
             cancel.store(true, Ordering::Relaxed);
@@ -119,7 +141,7 @@ impl SftpShared {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct StreamDownloadHandle {
     pub cancel: Arc<AtomicBool>,
-    pub chunk_rx: tokio_mpsc::Receiver<Result<Vec<u8>, String>>,
+    pub chunk_rx: tokio_mpsc::Receiver<StreamChunk>,
 }
 
 /// Cloneable, thread-safe handle for initiating streaming downloads or remote
@@ -159,6 +181,7 @@ impl SftpTransferHandle {
             })
             .is_err()
         {
+            cancel.store(true, Ordering::Relaxed);
             self.shared.take_cancel(id);
         }
         StreamDownloadHandle { cancel, chunk_rx }
@@ -234,6 +257,7 @@ impl SftpClient {
         let shared = Arc::new(SftpShared {
             event_tx: ParkMutex::new(event_tx),
             cancels: ParkMutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
             on_event,
         });
         let next_id = Arc::new(AtomicU64::new(1));

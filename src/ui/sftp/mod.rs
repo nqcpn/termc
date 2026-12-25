@@ -167,6 +167,13 @@ impl PaneSftpState {
         self.mkdir_name.is_some() || self.rename_target.is_some() || self.delete_target.is_some()
     }
 
+    pub fn clear_cached_hit_rects(&mut self) {
+        self.last_sidebar_rect = None;
+        self.last_file_list_rect = None;
+        self.last_dir_row_rects.clear();
+        self.drag_out.reset();
+    }
+
     pub fn close(&mut self) {
         if let Some(client) = self.client.take() {
             client.close();
@@ -212,17 +219,24 @@ impl UploadQueueSink for ClientUploadSink<'_> {
 }
 
 /// Render the right-docked SFTP sidebar panel and its companion dialogs.
+///
+/// `overlay_blocked` is true whenever an app-level overlay (Profiles sheet,
+/// Host Key / Secret Prompt / Rename / Group dialogs, or the Notifications
+/// panel) covers the window so inbound OS file drops and outbound drags are
+/// suppressed behind overlays.
 pub fn render_sftp_sidebar(
     ui: &mut Ui<'_>,
     state: &mut PaneSftpState,
     ssh_connected: bool,
+    overlay_blocked: bool,
 ) -> Option<SftpSidebarAction> {
     let mut action = None;
 
     // 1. Handle native Windows upload/download file dialog outcomes.
     handle_file_dialog_results(ui, state);
 
-    let ready = ssh_connected && state.client.is_some() && !state.has_open_modal();
+    let ready =
+        ssh_connected && state.client.is_some() && !state.has_open_modal() && !overlay_blocked;
     if !ready {
         state.drag_out.reset();
     }
@@ -570,5 +584,13 @@ mod tests {
             dir_rect_before.y,
             dir_rect_during_hover.y
         );
+
+        // Clearing cached hit rects (used on tab detach/merge) resets all geometry and drag state.
+        harness.state.last_sidebar_rect = Some(Rect::new(0.0, 0.0, 360.0, 400.0));
+        harness.state.clear_cached_hit_rects();
+        assert!(harness.state.last_sidebar_rect.is_none());
+        assert!(harness.state.last_file_list_rect.is_none());
+        assert!(harness.state.last_dir_row_rects.is_empty());
+        assert!(!harness.state.drag_out.is_started());
     }
 }

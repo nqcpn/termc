@@ -57,8 +57,8 @@ mod imp {
     use std::path::{Path, PathBuf};
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
-        RegQueryValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegEnumKeyExW,
+        RegOpenKeyExW, RegQueryValueExW,
     };
     use windows_sys::w;
 
@@ -86,12 +86,14 @@ mod imp {
     }
 
     /// Returns true if `path` points to Windows's legacy WSL `bash.exe` stub
-    /// under `%SystemRoot%\System32\bash.exe` or `%SystemRoot%\SysWOW64\bash.exe`.
+    /// under `%SystemRoot%\System32\bash.exe`, `%SystemRoot%\SysWOW64\bash.exe`,
+    /// or `%SystemRoot%\Sysnative\bash.exe`.
     fn is_wsl_bash_stub(path: &Path, system_root: &Path) -> bool {
         let candidate = normalize_win_path_for_cmp(path);
         let sys32 = normalize_win_path_for_cmp(&system_root.join(r"System32\bash.exe"));
         let syswow64 = normalize_win_path_for_cmp(&system_root.join(r"SysWOW64\bash.exe"));
-        candidate == sys32 || candidate == syswow64
+        let sysnative = normalize_win_path_for_cmp(&system_root.join(r"Sysnative\bash.exe"));
+        candidate == sys32 || candidate == syswow64 || candidate == sysnative
     }
 
     /// Resolve `name` against every directory in `path_var` (honouring `pathext_var`
@@ -280,6 +282,10 @@ mod imp {
         }
     }
 
+    fn is_supported_reg_string_type(reg_type: u32) -> bool {
+        matches!(reg_type, REG_SZ | REG_EXPAND_SZ)
+    }
+
     fn is_non_empty_reg_sz_utf16(units: &[u16]) -> bool {
         let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
         !String::from_utf16_lossy(&units[..end]).trim().is_empty()
@@ -299,7 +305,7 @@ mod imp {
                 &mut byte_len,
             )
         };
-        if status != ERROR_SUCCESS || reg_type != REG_SZ || byte_len == 0 {
+        if status != ERROR_SUCCESS || !is_supported_reg_string_type(reg_type) || byte_len == 0 {
             return false;
         }
 
@@ -317,7 +323,7 @@ mod imp {
                 &mut actual_bytes,
             )
         };
-        if status != ERROR_SUCCESS || actual_type != REG_SZ {
+        if status != ERROR_SUCCESS || !is_supported_reg_string_type(actual_type) {
             return false;
         }
 
@@ -514,12 +520,18 @@ mod imp {
                 Path::new(r"\\?\C:\Windows\SysWOW64\bash.exe"),
                 root
             ));
+            assert!(is_wsl_bash_stub(
+                Path::new(r"C:\Windows\Sysnative\bash.exe"),
+                root
+            ));
 
             let existing = path_set(&[
                 r"C:\Windows\System32\bash.exe",
                 r"C:\Windows\SysWOW64\bash.exe",
+                r"C:\Windows\Sysnative\bash.exe",
             ]);
-            let path_var = OsString::from(r"C:\Windows\System32;C:\Windows\SysWOW64");
+            let path_var =
+                OsString::from(r"C:\Windows\System32;C:\Windows\SysWOW64;C:\Windows\Sysnative");
             let found = locate_git_bash_with(
                 Path::new(r"C:\Windows"),
                 Some(path_var.as_os_str()),
@@ -590,6 +602,9 @@ mod imp {
 
         #[test]
         fn reg_sz_non_empty_and_missing_lxss_key_behave_cleanly() {
+            assert!(is_supported_reg_string_type(REG_SZ));
+            assert!(is_supported_reg_string_type(REG_EXPAND_SZ));
+            assert!(!is_supported_reg_string_type(0));
             assert!(!is_non_empty_reg_sz_utf16(&[]));
             assert!(!is_non_empty_reg_sz_utf16(&[0]));
             assert!(!is_non_empty_reg_sz_utf16(&[' ' as u16, '\t' as u16, 0]));

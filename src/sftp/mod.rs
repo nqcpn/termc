@@ -27,6 +27,6 @@ pub use path_fmt::{
     shell_quote_single, sort_and_filter_entries,
 };
 pub use types::{
-    SftpEntry, SftpEntryKind, SftpEvent, SftpSortKey, TransferDirection, TransferItem,
+    SftpEntry, SftpEntryKind, SftpEvent, SftpSortKey, StreamChunk, TransferDirection, TransferItem,
     TransferStatus,
 };

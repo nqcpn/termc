@@ -43,6 +43,19 @@ pub struct RemoteEntryMetadata {
     pub mtime: Option<u64>,
 }
 
+/// Chunk message delivered from an SFTP streaming download task to a consumer
+/// (such as Windows OLE `IStream`).
+///
+/// An explicit [`StreamChunk::Eof`] sentinel distinguishes a clean remote EOF
+/// from an abnormal channel close or mid-stream disconnect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum StreamChunk {
+    Data(Vec<u8>),
+    Eof,
+    Error(String),
+}
+
 /// Sort key for [`super::sort_and_filter_entries`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SftpSortKey {

@@ -22,7 +22,6 @@
 
 #![cfg(windows)]
 
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -44,15 +43,15 @@ use windows_sys::Win32::System::Com::Marshal::CoMarshalInterThreadInterfaceInStr
 use windows_sys::Win32::System::Com::StructuredStorage::CoGetInterfaceAndReleaseStream;
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemAlloc,
-    DVASPECT_CONTENT, FORMATETC, STATFLAG_NONAME, STATSTG, STGMEDIUM, STGMEDIUM_0, STGTY_STREAM,
-    STREAM_SEEK_CUR, STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
+    CoUninitialize, DVASPECT_CONTENT, FORMATETC, STATFLAG_NONAME, STATSTG, STGMEDIUM, STGMEDIUM_0,
+    STGTY_STREAM, STREAM_SEEK_CUR, STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
 };
 use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::System::Ole::{
-    DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, OleInitialize, ReleaseStgMedium,
+    DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, OleInitialize, OleUninitialize, ReleaseStgMedium,
 };
 use windows_sys::Win32::System::SystemServices::MK_LBUTTON;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
@@ -67,8 +66,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::GUID;
 
 use crate::sftp::{
-    SftpEntry, SftpEntryKind, SftpTransferHandle, VirtualDragEntry, build_virtual_drag_entries,
-    sanitize_windows_filename, single_file_virtual_entry, unix_secs_to_windows_filetime,
+    SftpEntry, SftpEntryKind, SftpTransferHandle, StreamChunk, VirtualDragEntry,
+    build_virtual_drag_entries, sanitize_windows_filename, single_file_virtual_entry,
+    unix_secs_to_windows_filetime,
 };
 
 /// Timeout for recursively listing a dragged remote directory when Explorer
@@ -173,20 +173,27 @@ pub(crate) fn start_outbound_drag(request: OutboundSftpDrag) -> OutboundDragOutc
     }
 }
 
+struct OleThreadGuard(bool);
+
+impl Drop for OleThreadGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances the single `OleInitialize` performed on this thread.
+            unsafe { OleUninitialize() };
+        }
+    }
+}
+
 fn ensure_ole_initialized() -> bool {
     thread_local! {
-        static OLE_OK: Cell<Option<bool>> = const { Cell::new(None) };
+        static OLE_GUARD: OleThreadGuard = {
+            // SAFETY: safe to call once per STA thread (`S_OK` or `S_FALSE` both succeed
+            // and require one matching `OleUninitialize` on thread exit).
+            let hr = unsafe { OleInitialize(std::ptr::null()) };
+            OleThreadGuard(hr >= 0)
+        };
     }
-    OLE_OK.with(|cell| {
-        if let Some(ok) = cell.get() {
-            return ok;
-        }
-        // SAFETY: safe to call once per STA thread (`S_OK` or `S_FALSE` both succeed).
-        let hr = unsafe { OleInitialize(std::ptr::null()) };
-        let ok = hr >= 0;
-        cell.set(Some(ok));
-        ok
-    })
+    OLE_GUARD.with(|guard| guard.0)
 }
 
 fn sync_mouse_release_if_still_focused(source_hwnd: usize) {
@@ -232,7 +239,7 @@ fn clipboard_formats() -> ClipboardFormats {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct OpenedVirtualStream {
-    pub chunk_rx: tokio_mpsc::Receiver<Result<Vec<u8>, String>>,
+    pub chunk_rx: tokio_mpsc::Receiver<StreamChunk>,
     pub cancel: Arc<AtomicBool>,
     pub total_size: u64,
     pub display_name: String,
@@ -332,50 +339,59 @@ struct MtaCreateRequest {
     reply: std_mpsc::Sender<Result<usize, i32>>,
 }
 
-fn mta_stream_factory() -> &'static std_mpsc::Sender<MtaCreateRequest> {
-    static FACTORY: OnceLock<std_mpsc::Sender<MtaCreateRequest>> = OnceLock::new();
-    FACTORY.get_or_init(|| {
-        let (tx, rx) = std_mpsc::channel::<MtaCreateRequest>();
-        std::thread::Builder::new()
-            .name("termc-ole-mta".to_string())
-            .spawn(move || {
-                // SAFETY: initialize this worker thread in the process MTA.
-                let init_hr =
-                    unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
-                while let Ok(req) = rx.recv() {
-                    if init_hr < 0 {
-                        let _ = req.reply.send(Err(init_hr));
-                        continue;
+fn mta_stream_factory() -> Result<&'static std_mpsc::Sender<MtaCreateRequest>, i32> {
+    static FACTORY: OnceLock<Result<std_mpsc::Sender<MtaCreateRequest>, ()>> = OnceLock::new();
+    FACTORY
+        .get_or_init(|| {
+            let (tx, rx) = std_mpsc::channel::<MtaCreateRequest>();
+            std::thread::Builder::new()
+                .name("termc-ole-mta".to_string())
+                .spawn(move || {
+                    // SAFETY: initialize this worker thread in the process MTA.
+                    let init_hr =
+                        unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+                    while let Ok(req) = rx.recv() {
+                        if init_hr < 0 {
+                            let _ = req.reply.send(Err(init_hr));
+                            continue;
+                        }
+                        let raw_stream = VirtualFileStream::create_raw(req.opened);
+                        let mut marshal_stm: *mut c_void = std::ptr::null_mut();
+                        // SAFETY: `raw_stream` is a live `IStream` created in this MTA.
+                        let hr = unsafe {
+                            CoMarshalInterThreadInterfaceInStream(
+                                &IID_ISTREAM,
+                                raw_stream,
+                                &mut marshal_stm,
+                            )
+                        };
+                        // Release our local reference; the marshal stream now holds a ref.
+                        unsafe { com_release(raw_stream) };
+                        if hr >= 0 && !marshal_stm.is_null() {
+                            let _ = req.reply.send(Ok(marshal_stm as usize));
+                        } else {
+                            let _ = req.reply.send(Err(if hr < 0 { hr } else { E_FAIL }));
+                        }
                     }
-                    let raw_stream = VirtualFileStream::create_raw(req.opened);
-                    let mut marshal_stm: *mut c_void = std::ptr::null_mut();
-                    // SAFETY: `raw_stream` is a live `IStream` created in this MTA.
-                    let hr = unsafe {
-                        CoMarshalInterThreadInterfaceInStream(
-                            &IID_ISTREAM,
-                            raw_stream,
-                            &mut marshal_stm,
-                        )
-                    };
-                    // Release our local reference; the marshal stream now holds a ref.
-                    unsafe { com_release(raw_stream) };
-                    if hr >= 0 && !marshal_stm.is_null() {
-                        let _ = req.reply.send(Ok(marshal_stm as usize));
-                    } else {
-                        let _ = req.reply.send(Err(if hr < 0 { hr } else { E_FAIL }));
+                    if init_hr >= 0 {
+                        // SAFETY: balances `CoInitializeEx` on this MTA thread.
+                        unsafe { CoUninitialize() };
                     }
-                }
-            })
-            .expect("failed to spawn termc-ole-mta thread");
-        tx
-    })
+                })
+                .map(|_| tx)
+                .map_err(|err| {
+                    log::warn!("Failed to spawn termc-ole-mta thread: {err}");
+                })
+        })
+        .as_ref()
+        .map_err(|()| E_OUTOFMEMORY)
 }
 
 /// Create a `VirtualFileStream` in the background MTA and unmarshal a proxy for
 /// the calling STA thread so cross-process Explorer reads run directly in the MTA.
 fn create_mta_marshaled_istream(opened: OpenedVirtualStream) -> Result<*mut c_void, i32> {
     let (reply_tx, reply_rx) = std_mpsc::channel();
-    mta_stream_factory()
+    mta_stream_factory()?
         .send(MtaCreateRequest {
             opened,
             reply: reply_tx,
@@ -441,7 +457,7 @@ struct IStreamVtbl {
 }
 
 struct StreamInner {
-    rx: tokio_mpsc::Receiver<Result<Vec<u8>, String>>,
+    rx: tokio_mpsc::Receiver<StreamChunk>,
     buf: Vec<u8>,
     buf_pos: usize,
     bytes_read: u64,
@@ -504,8 +520,17 @@ impl VirtualFileStream {
 
 impl Drop for VirtualFileStream {
     fn drop(&mut self) {
-        let finished = self.inner.lock().map(|g| g.eof).unwrap_or(false);
-        if !finished {
+        // Explorer frequently reads exact `total_size` bytes (or skips `Read`
+        // entirely for 0-byte files) and releases the `IStream` without calling
+        // `Read` one extra time to observe `StreamChunk::Eof`. Only mark the
+        // transfer cancelled when the consumer actually stopped short of
+        // `total_size` without seeing EOF.
+        let completed = self
+            .inner
+            .lock()
+            .map(|g| g.eof || (!g.failed && g.bytes_read >= self.total_size))
+            .unwrap_or(false);
+        if !completed {
             self.cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -608,14 +633,18 @@ unsafe extern "system" fn stream_read(
         }
 
         match inner.rx.blocking_recv() {
-            Some(Ok(chunk)) => {
+            Some(StreamChunk::Data(chunk)) => {
                 if chunk.is_empty() {
                     continue;
                 }
                 inner.buf = chunk;
                 inner.buf_pos = 0;
             }
-            Some(Err(_)) => {
+            Some(StreamChunk::Eof) => {
+                inner.eof = true;
+                break;
+            }
+            Some(StreamChunk::Error(_)) => {
                 inner.failed = true;
                 if !pcb_read.is_null() {
                     unsafe { *pcb_read = written as u32 };
@@ -623,15 +652,18 @@ unsafe extern "system" fn stream_read(
                 return E_FAIL;
             }
             None => {
-                if obj.cancel.load(Ordering::Relaxed) {
-                    inner.failed = true;
-                    if !pcb_read.is_null() {
-                        unsafe { *pcb_read = written as u32 };
-                    }
-                    return E_ABORT;
+                // Channel closed WITHOUT an explicit `StreamChunk::Eof`: never
+                // return `S_FALSE` (which would silently write a 0-byte or
+                // truncated file in Explorer).
+                inner.failed = true;
+                if !pcb_read.is_null() {
+                    unsafe { *pcb_read = written as u32 };
                 }
-                inner.eof = true;
-                break;
+                return if obj.cancel.load(Ordering::Relaxed) {
+                    E_ABORT
+                } else {
+                    E_FAIL
+                };
             }
         }
     }
@@ -1352,6 +1384,10 @@ unsafe extern "system" fn data_set_data(
     let med = unsafe { *pmedium };
     let obj = unsafe { &*(this as *const VirtualFileDataObject) };
 
+    if med.tymed != TYMED_HGLOBAL as u32 && med.tymed != TYMED_ISTREAM as u32 {
+        return DV_E_TYMED;
+    }
+
     let owned_medium = if f_release != 0 {
         med
     } else if med.tymed == TYMED_HGLOBAL as u32 {
@@ -1363,7 +1399,7 @@ unsafe extern "system" fn data_set_data(
             },
             Err(hr) => return hr,
         }
-    } else if med.tymed == TYMED_ISTREAM as u32 {
+    } else {
         let stm = unsafe { med.u.pstm };
         if stm.is_null() {
             return E_INVALIDARG;
@@ -1374,33 +1410,39 @@ unsafe extern "system" fn data_set_data(
             u: STGMEDIUM_0 { pstm: stm },
             pUnkForRelease: std::ptr::null_mut(),
         }
-    } else {
-        return E_NOTIMPL;
     };
 
-    let Ok(mut extras) = obj.extra_formats.lock() else {
-        let mut drop_med = owned_medium;
-        unsafe { ReleaseStgMedium(&mut drop_med) };
-        return E_FAIL;
-    };
+    let replaced = {
+        let Ok(mut extras) = obj.extra_formats.lock() else {
+            // Per COM `IDataObject::SetData`, on failure HRESULT the caller
+            // retains ownership of `pmedium` even when `fRelease != 0`. Only
+            // release our own clone created when `fRelease == 0`.
+            if f_release == 0 {
+                let mut drop_med = owned_medium;
+                unsafe { ReleaseStgMedium(&mut drop_med) };
+            }
+            return E_FAIL;
+        };
 
-    let mut clean_fmt = fmt;
-    clean_fmt.ptd = std::ptr::null_mut();
+        let mut clean_fmt = fmt;
+        clean_fmt.ptd = std::ptr::null_mut();
 
-    if let Some(existing) = extras
-        .iter_mut()
-        .find(|s| s.format.cfFormat == clean_fmt.cfFormat && s.format.lindex == clean_fmt.lindex)
-    {
-        *existing = StoredFormat {
+        let new_item = StoredFormat {
             format: clean_fmt,
             medium: owned_medium,
         };
-    } else {
-        extras.push(StoredFormat {
-            format: clean_fmt,
-            medium: owned_medium,
-        });
-    }
+        if let Some(existing) = extras.iter_mut().find(|s| {
+            s.format.cfFormat == clean_fmt.cfFormat && s.format.lindex == clean_fmt.lindex
+        }) {
+            Some(std::mem::replace(existing, new_item))
+        } else {
+            extras.push(new_item);
+            None
+        }
+    };
+    // Release any replaced `STGMEDIUM` outside the `extra_formats` lock so COM
+    // re-entrancy during `ReleaseStgMedium` can never deadlock.
+    drop(replaced);
     S_OK
 }
 
@@ -1717,10 +1759,11 @@ mod tests {
                     if cancel_c.load(Ordering::Relaxed) {
                         return;
                     }
-                    if tx.blocking_send(Ok(chunk.to_vec())).is_err() {
+                    if tx.blocking_send(StreamChunk::Data(chunk.to_vec())).is_err() {
                         return;
                     }
                 }
+                let _ = tx.blocking_send(StreamChunk::Eof);
             });
             Some(OpenedVirtualStream {
                 chunk_rx: rx,
@@ -1953,7 +1996,8 @@ mod tests {
 
         let (tx, rx) = tokio_mpsc::channel(4);
         let cancel = Arc::new(AtomicBool::new(false));
-        tx.blocking_send(Ok(b"abcdef".to_vec())).unwrap();
+        tx.blocking_send(StreamChunk::Data(b"abcdef".to_vec()))
+            .unwrap();
 
         let stm = VirtualFileStream::create_raw(OpenedVirtualStream {
             chunk_rx: rx,
@@ -2019,6 +2063,165 @@ mod tests {
         assert!(!cancel2.load(Ordering::Relaxed));
         unsafe { com_release(stm2) };
         assert!(cancel2.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn com_stream_drop_does_not_cancel_after_exact_size_or_zero_byte_read() {
+        // 1. Exact `total_size` read WITHOUT an extra Read for EOF (Explorer's common path).
+        let (tx, rx) = tokio_mpsc::channel(4);
+        let cancel = Arc::new(AtomicBool::new(false));
+        tx.blocking_send(StreamChunk::Data(b"exact10byt".to_vec()))
+            .unwrap();
+
+        let stm = VirtualFileStream::create_raw(OpenedVirtualStream {
+            chunk_rx: rx,
+            cancel: Arc::clone(&cancel),
+            total_size: 10,
+            display_name: "exact.bin".into(),
+            mtime: None,
+        });
+        unsafe {
+            let vtbl = *(stm as *const *const IStreamVtbl);
+            let mut buf = [0u8; 10];
+            let mut n = 0u32;
+            assert_eq!(
+                ((*vtbl).read)(stm, buf.as_mut_ptr().cast(), 10, &mut n),
+                S_OK
+            );
+            assert_eq!(n, 10);
+            assert_eq!(&buf, b"exact10byt");
+            // Release immediately without calling Read again to observe StreamChunk::Eof.
+            com_release(stm);
+        }
+        assert!(
+            !cancel.load(Ordering::Relaxed),
+            "exact-size read must not spuriously mark download as cancelled on Drop"
+        );
+
+        // 2. 0-byte file released without calling Read at all.
+        let (_tx_empty, rx_empty) = tokio_mpsc::channel(2);
+        let cancel_empty = Arc::new(AtomicBool::new(false));
+        let stm_empty = VirtualFileStream::create_raw(OpenedVirtualStream {
+            chunk_rx: rx_empty,
+            cancel: Arc::clone(&cancel_empty),
+            total_size: 0,
+            display_name: "empty.txt".into(),
+            mtime: None,
+        });
+        unsafe { com_release(stm_empty) };
+        assert!(
+            !cancel_empty.load(Ordering::Relaxed),
+            "0-byte file released without Read must not set cancel"
+        );
+    }
+
+    #[test]
+    fn com_stream_returns_e_fail_on_unexpected_channel_close_without_eof() {
+        // Producer drops sender mid-stream WITHOUT sending `StreamChunk::Eof`.
+        let (tx, rx) = tokio_mpsc::channel(4);
+        let cancel = Arc::new(AtomicBool::new(false));
+        tx.blocking_send(StreamChunk::Data(b"part".to_vec()))
+            .unwrap();
+        drop(tx);
+
+        let stm = VirtualFileStream::create_raw(OpenedVirtualStream {
+            chunk_rx: rx,
+            cancel: Arc::clone(&cancel),
+            total_size: 100,
+            display_name: "truncated.bin".into(),
+            mtime: None,
+        });
+        unsafe {
+            let vtbl = *(stm as *const *const IStreamVtbl);
+            let mut buf = [0u8; 16];
+            let mut n = 0u32;
+            let hr = ((*vtbl).read)(stm, buf.as_mut_ptr().cast(), 16, &mut n);
+            assert_eq!(
+                hr, E_FAIL,
+                "unexpected channel close without explicit Eof must fail with E_FAIL, never S_FALSE"
+            );
+            assert_eq!(n, 4);
+            assert_eq!(&buf[..4], b"part");
+            com_release(stm);
+        }
+
+        // Empty channel closed immediately without Eof must also return E_FAIL (never 0-byte S_FALSE).
+        let (tx0, rx0) = tokio_mpsc::channel(2);
+        drop(tx0);
+        let stm0 = VirtualFileStream::create_raw(OpenedVirtualStream {
+            chunk_rx: rx0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            total_size: 50,
+            display_name: "closed.bin".into(),
+            mtime: None,
+        });
+        unsafe {
+            let vtbl = *(stm0 as *const *const IStreamVtbl);
+            let mut buf = [0u8; 8];
+            let mut n = 99u32;
+            assert_eq!(
+                ((*vtbl).read)(stm0, buf.as_mut_ptr().cast(), 8, &mut n),
+                E_FAIL
+            );
+            assert_eq!(n, 0);
+            com_release(stm0);
+        }
+    }
+
+    #[test]
+    fn com_data_object_set_data_rejects_unsupported_tymed_and_replaces_cleanly() {
+        use windows_sys::Win32::System::Com::TYMED_GDI;
+
+        let provider: Arc<dyn VirtualDragProvider> = Arc::new(MockProvider {
+            entries: Vec::new(),
+            payloads: Vec::new(),
+            stream_opens: Arc::new(AtomicU32::new(0)),
+        });
+        let data_obj = VirtualFileDataObject::create_raw(provider);
+        unsafe {
+            let vtbl = *(data_obj as *const *const IDataObjectVtbl);
+
+            // Unsupported TYMED rejected cleanly even with fRelease = TRUE.
+            let bad_fmt = make_formatetc(0xC199, -1, TYMED_GDI);
+            let bad_med = STGMEDIUM {
+                tymed: TYMED_GDI as u32,
+                u: STGMEDIUM_0 {
+                    hGlobal: std::ptr::null_mut(),
+                },
+                pUnkForRelease: std::ptr::null_mut(),
+            };
+            assert_eq!(
+                ((*vtbl).set_data)(data_obj, &bad_fmt, &bad_med, TRUE),
+                DV_E_TYMED
+            );
+
+            // Replacing an existing format updates value cleanly.
+            let fmt = make_formatetc(0xC19A, -1, TYMED_HGLOBAL);
+            let m1 = STGMEDIUM {
+                tymed: TYMED_HGLOBAL as u32,
+                u: STGMEDIUM_0 {
+                    hGlobal: alloc_hglobal_bytes(b"first").expect("alloc"),
+                },
+                pUnkForRelease: std::ptr::null_mut(),
+            };
+            let m2 = STGMEDIUM {
+                tymed: TYMED_HGLOBAL as u32,
+                u: STGMEDIUM_0 {
+                    hGlobal: alloc_hglobal_bytes(b"second").expect("alloc"),
+                },
+                pUnkForRelease: std::ptr::null_mut(),
+            };
+            assert_eq!(((*vtbl).set_data)(data_obj, &fmt, &m1, TRUE), S_OK);
+            assert_eq!(((*vtbl).set_data)(data_obj, &fmt, &m2, TRUE), S_OK);
+            let mut out: STGMEDIUM = std::mem::zeroed();
+            assert_eq!(((*vtbl).get_data)(data_obj, &fmt, &mut out), S_OK);
+            let ptr = GlobalLock(out.u.hGlobal) as *const u8;
+            assert_eq!(std::slice::from_raw_parts(ptr, 6), b"second");
+            GlobalUnlock(out.u.hGlobal);
+            ReleaseStgMedium(&mut out);
+
+            com_release(data_obj);
+        }
     }
 
     #[test]
