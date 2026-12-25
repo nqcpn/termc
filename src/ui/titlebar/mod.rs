@@ -441,7 +441,7 @@ pub fn render_titlebar(
                 ui.row().w(TAB_GAP).h_fill().children(|_| {});
                 let group_pills_extra_w: f32 = groups
                     .iter()
-                    .map(|g| group_pill::estimate_group_pill_width(g) + TAB_GAP)
+                    .map(|g| group_pill::group_pill_width(ui, g) + TAB_GAP)
                     .sum();
                 let (tab_w, strip_w) =
                     compute_tab_layout(window_w, visible_count, group_pills_extra_w);

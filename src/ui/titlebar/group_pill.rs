@@ -26,17 +26,71 @@ pub(crate) fn group_menu_label(group: &TabGroupView) -> String {
     }
 }
 
-/// Deterministic width for a horizontal Edge-style group pill so horizontal
-/// tab-strip budgeting keeps controls and caption buttons visible.
-pub(crate) fn estimate_group_pill_width(group: &TabGroupView) -> f32 {
+const GROUP_PILL_HEIGHT: f32 = 24.0;
+const GROUP_PILL_PAD_X: f32 = 8.0;
+const GROUP_PILL_MIN_WIDTH: f32 = 24.0;
+const GROUP_PILL_MAX_WIDTH: f32 = 132.0;
+const GROUP_BADGE_GAP: f32 = 5.0;
+const GROUP_BADGE_MIN_WIDTH: f32 = 16.0;
+const GROUP_BADGE_HEIGHT: f32 = 16.0;
+const GROUP_BADGE_PAD_X: f32 = 8.0;
+const GROUP_BADGE_RIGHT_PAD: f32 = 4.0;
+const GROUP_EMPTY_DOT_SIZE: f32 = 8.0;
+const GROUP_EMPTY_COLLAPSED_DOT_SIZE: f32 = 7.0;
+const GROUP_EMPTY_COLLAPSED_PAD_X: f32 = 7.0;
+const GROUP_EMPTY_COLLAPSED_GAP: f32 = 4.0;
+
+#[inline]
+fn label_font() -> Font {
+    Font::ui(11.5)
+}
+
+#[inline]
+fn badge_font() -> Font {
+    Font::ui(10.5)
+}
+
+/// Exact width for a horizontal Edge-style group pill measured against the active font,
+/// keeping horizontal tab-strip budgeting tight and symmetric.
+pub(crate) fn measure_group_pill_width(
+    group: &TabGroupView,
+    mut measure: impl FnMut(Font, &str) -> f32,
+) -> f32 {
     let trimmed = group.name.trim();
     if trimmed.is_empty() {
-        if group.collapsed { 44.0 } else { 24.0 }
+        if group.collapsed {
+            let count_str = group.tab_count.to_string();
+            let cw = measure(label_font(), &count_str);
+            (GROUP_EMPTY_COLLAPSED_PAD_X * 2.0
+                + GROUP_EMPTY_COLLAPSED_DOT_SIZE
+                + GROUP_EMPTY_COLLAPSED_GAP
+                + cw)
+                .ceil()
+                .clamp(34.0, GROUP_PILL_MAX_WIDTH)
+        } else {
+            GROUP_PILL_MIN_WIDTH
+        }
     } else {
-        let chars = trimmed.chars().count().min(14) as f32;
-        let badge = if group.collapsed { 22.0 } else { 0.0 };
-        (chars * 7.2 + 20.0 + badge).clamp(44.0, 132.0)
+        let text_w = measure(label_font(), trimmed);
+        if group.collapsed {
+            let count_str = group.tab_count.to_string();
+            let cw = measure(badge_font(), &count_str);
+            let badge_w = (cw + GROUP_BADGE_PAD_X).max(GROUP_BADGE_MIN_WIDTH);
+            (GROUP_PILL_PAD_X + text_w + GROUP_BADGE_GAP + badge_w + GROUP_BADGE_RIGHT_PAD)
+                .ceil()
+                .clamp(GROUP_PILL_MIN_WIDTH, GROUP_PILL_MAX_WIDTH)
+        } else {
+            (text_w + GROUP_PILL_PAD_X * 2.0)
+                .ceil()
+                .clamp(GROUP_PILL_MIN_WIDTH, GROUP_PILL_MAX_WIDTH)
+        }
     }
+}
+
+/// Convenience wrapper measuring a horizontal group pill using `ui.font_system()`.
+pub(crate) fn group_pill_width(ui: &Ui<'_>, group: &TabGroupView) -> f32 {
+    let fs = ui.font_system();
+    measure_group_pill_width(group, |font, text| fs.measure(font, text))
 }
 
 /// Render an Edge-style colored rounded pill before a group's member tabs in
@@ -48,7 +102,7 @@ pub(crate) fn render_horizontal_group_pill(
     is_drop_hovered: bool,
     actions: &mut Vec<TitlebarAction>,
 ) -> Rect {
-    let pill_w = estimate_group_pill_width(group);
+    let pill_w = group_pill_width(ui, group);
     let group_color = Color::hex(group.color.hex());
     let fg_color = group_pill_text_color(group.color);
     let trimmed_name = group.name.trim().to_string();
@@ -62,7 +116,7 @@ pub(crate) fn render_horizontal_group_pill(
     };
 
     let resp = ui
-        .canvas(pill_w.round() as u32, 24)
+        .canvas(pill_w.round() as u32, GROUP_PILL_HEIGHT as u32)
         .aria_label(&aria)
         .paint(|p| {
             let (w, h) = p.size();
@@ -87,49 +141,76 @@ pub(crate) fn render_horizontal_group_pill(
                 p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, fill);
             }
 
-            let font = Font::ui(11.5);
+            let font = label_font();
             if trimmed_name.is_empty() {
                 if collapsed {
-                    // Compact dot + count badge inside the colored pill.
-                    p.rounded(
-                        Rect::new(7.0, (h - 7.0) * 0.5, 7.0, 7.0),
-                        3.5,
-                        fg_color.alpha(0.9),
-                    );
+                    // Compact centered dot + count inside the colored pill.
                     let count_str = tab_count.to_string();
                     let cw = p.measure(font, &count_str);
-                    let badge_x = (w - cw - 8.0).max(17.0);
-                    p.text(font, (badge_x, (h - 14.0) * 0.5), &count_str, fg_color);
-                } else {
-                    // Clean minimalist Edge colored dot pill.
+                    let content_w = GROUP_EMPTY_COLLAPSED_DOT_SIZE + GROUP_EMPTY_COLLAPSED_GAP + cw;
+                    let start_x = ((w - content_w) * 0.5).max(GROUP_EMPTY_COLLAPSED_PAD_X);
                     p.rounded(
-                        Rect::new((w - 8.0) * 0.5, (h - 8.0) * 0.5, 8.0, 8.0),
-                        4.0,
+                        Rect::new(
+                            start_x,
+                            (h - GROUP_EMPTY_COLLAPSED_DOT_SIZE) * 0.5,
+                            GROUP_EMPTY_COLLAPSED_DOT_SIZE,
+                            GROUP_EMPTY_COLLAPSED_DOT_SIZE,
+                        ),
+                        GROUP_EMPTY_COLLAPSED_DOT_SIZE * 0.5,
                         fg_color.alpha(0.9),
                     );
-                }
-            } else {
-                let badge_reserve = if collapsed { 22.0 } else { 0.0 };
-                let avail = (w - 14.0 - badge_reserve).max(14.0);
-                let label = truncate_for_width(&trimmed_name, avail, |s| p.measure(font, s));
-                p.text(font, (8.0, (h - 14.0) * 0.5), &label, fg_color);
-
-                if collapsed {
-                    let count_str = tab_count.to_string();
-                    let badge_font = Font::ui(10.5);
-                    let cw = p.measure(badge_font, &count_str);
-                    let bw = (cw + 8.0).max(16.0);
-                    let bh = 16.0;
-                    let bx = w - bw - 4.0;
-                    let by = (h - bh) * 0.5;
-                    p.rounded(Rect::new(bx, by, bw, bh), 4.0, fg_color.alpha(0.18));
                     p.text(
-                        badge_font,
-                        (bx + (bw - cw) * 0.5, by + (bh - 12.5) * 0.5),
+                        font,
+                        (
+                            start_x + GROUP_EMPTY_COLLAPSED_DOT_SIZE + GROUP_EMPTY_COLLAPSED_GAP,
+                            (h - 14.0) * 0.5,
+                        ),
                         &count_str,
                         fg_color,
                     );
+                } else {
+                    // Clean minimalist Edge colored dot pill.
+                    p.rounded(
+                        Rect::new(
+                            (w - GROUP_EMPTY_DOT_SIZE) * 0.5,
+                            (h - GROUP_EMPTY_DOT_SIZE) * 0.5,
+                            GROUP_EMPTY_DOT_SIZE,
+                            GROUP_EMPTY_DOT_SIZE,
+                        ),
+                        GROUP_EMPTY_DOT_SIZE * 0.5,
+                        fg_color.alpha(0.9),
+                    );
                 }
+            } else if collapsed {
+                let count_str = tab_count.to_string();
+                let b_font = badge_font();
+                let cw = p.measure(b_font, &count_str);
+                let bw = (cw + GROUP_BADGE_PAD_X).max(GROUP_BADGE_MIN_WIDTH);
+                let bx = w - bw - GROUP_BADGE_RIGHT_PAD;
+                let by = (h - GROUP_BADGE_HEIGHT) * 0.5;
+                let avail = (bx - GROUP_BADGE_GAP - GROUP_PILL_PAD_X).max(8.0);
+                let label = truncate_for_width(&trimmed_name, avail, |s| p.measure(font, s));
+                let label_w = p.measure(font, &label);
+                let text_x = GROUP_PILL_PAD_X + ((avail - label_w) * 0.5).max(0.0);
+                p.text(font, (text_x, (h - 14.0) * 0.5), &label, fg_color);
+
+                p.rounded(
+                    Rect::new(bx, by, bw, GROUP_BADGE_HEIGHT),
+                    4.0,
+                    fg_color.alpha(0.18),
+                );
+                p.text(
+                    b_font,
+                    (bx + (bw - cw) * 0.5, by + (GROUP_BADGE_HEIGHT - 12.5) * 0.5),
+                    &count_str,
+                    fg_color,
+                );
+            } else {
+                let avail = (w - GROUP_PILL_PAD_X * 2.0).max(8.0);
+                let label = truncate_for_width(&trimmed_name, avail, |s| p.measure(font, s));
+                let label_w = p.measure(font, &label);
+                let text_x = ((w - label_w) * 0.5).max(GROUP_PILL_PAD_X);
+                p.text(font, (text_x, (h - 14.0) * 0.5), &label, fg_color);
             }
         });
 
@@ -218,4 +299,175 @@ pub(crate) fn render_group_context_menu(
 /// Subtle accent color derived from a group's palette color for container borders/tints.
 pub(crate) fn group_surface_tint(color: TabColor, alpha: f32) -> Color {
     ChromeColors::TITLEBAR_BG.mix(Color::hex(color.hex()), alpha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tabs::TabGroupId;
+
+    fn make_group(name: &str, collapsed: bool, tab_count: usize) -> TabGroupView {
+        TabGroupView {
+            id: TabGroupId(1),
+            name: name.to_string(),
+            color: TabColor::Blue,
+            collapsed,
+            tab_count,
+            contains_active: false,
+        }
+    }
+
+    #[test]
+    fn pill_width_tracks_measured_text_and_collapse_state() {
+        let measure = |font: Font, text: &str| -> f32 {
+            let scale = if (font.size - 10.5).abs() < 0.1 {
+                5.5
+            } else {
+                1.0
+            };
+            if (font.size - 11.5).abs() < 0.1 {
+                text.chars()
+                    .map(|c| if c.is_ascii() { 5.5 } else { 11.5 })
+                    .sum()
+            } else {
+                text.chars().count() as f32 * scale
+            }
+        };
+
+        let ssh_expanded = measure_group_pill_width(&make_group("ssh", false, 2), measure);
+        // 3 * 5.5 = 16.5 text + 16.0 padding = 32.5 -> 33.0 (much tighter than old 44.0).
+        assert_eq!(ssh_expanded, 33.0);
+
+        let ssh_collapsed = measure_group_pill_width(&make_group("ssh", true, 2), measure);
+        assert!(ssh_collapsed > ssh_expanded);
+
+        let empty_expanded = measure_group_pill_width(&make_group("", false, 2), measure);
+        assert_eq!(empty_expanded, 24.0);
+
+        let empty_collapsed = measure_group_pill_width(&make_group("   ", true, 2), measure);
+        assert!(empty_collapsed > empty_expanded);
+
+        let cjk_expanded = measure_group_pill_width(&make_group("生产", false, 2), measure);
+        // 2 * 11.5 = 23.0 + 16.0 = 39.0.
+        assert_eq!(cjk_expanded, 39.0);
+
+        let long_expanded = measure_group_pill_width(
+            &make_group("VeryLongProductionClusterGroup", false, 2),
+            measure,
+        );
+        assert_eq!(long_expanded, GROUP_PILL_MAX_WIDTH);
+    }
+
+    #[test]
+    fn offscreen_short_group_pill_has_tight_symmetric_horizontal_padding() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        struct PillHarness {
+            group: TabGroupView,
+            pill_rect: Rect,
+            measured_text_w: f32,
+        }
+
+        impl App for PillHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let mut actions = Vec::new();
+                self.measured_text_w = ui
+                    .font_system()
+                    .measure(label_font(), self.group.name.trim());
+                ui.row().p(8).children(|ui| {
+                    self.pill_rect =
+                        render_horizontal_group_pill(ui, &self.group, false, &mut actions);
+                });
+            }
+        }
+
+        let mut target = Offscreen::new(320.0, 80.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+
+        // 1. Short ASCII expanded pill ("ssh"): verify tight width and symmetric left/right padding.
+        let mut app = PillHarness {
+            group: make_group("ssh", false, 2),
+            pill_rect: Rect::default(),
+            measured_text_w: 0.0,
+        };
+        ctx.frame(&mut target, &mut app);
+
+        let rect = app.pill_rect;
+        let expected_w = (app.measured_text_w + GROUP_PILL_PAD_X * 2.0)
+            .ceil()
+            .clamp(GROUP_PILL_MIN_WIDTH, GROUP_PILL_MAX_WIDTH);
+        assert!(
+            (rect.w - expected_w).abs() < 0.01,
+            "expanded 'ssh' pill width {} should match tight measured width {} (text_w={})",
+            rect.w,
+            expected_w,
+            app.measured_text_w
+        );
+        assert!(
+            rect.w < 42.0,
+            "expanded 'ssh' pill should be tightly fitted (< 42px), got {}",
+            rect.w
+        );
+
+        let snap = target.snapshot();
+        let pill_bg = TabColor::Blue.hex();
+        let x0 = rect.x.round() as usize;
+        let x1 = rect.right().round() as usize;
+        let y0 = rect.y.round() as usize + 6;
+        let y1 = rect.bottom().round() as usize - 6;
+
+        // `TabColor::Blue` uses white foreground text; checking strictly brighter
+        // RGB channels ignores dark outer anti-aliased pill corners.
+        let is_foreground_glyph_pixel = |px: u32| -> bool {
+            let r = ((px >> 16) & 0xff) as i32;
+            let g = ((px >> 8) & 0xff) as i32;
+            let b = (px & 0xff) as i32;
+            let br = ((pill_bg >> 16) & 0xff) as i32;
+            let bg = ((pill_bg >> 8) & 0xff) as i32;
+            let bb = (pill_bg & 0xff) as i32;
+            r > br + 25 || g > bg + 25 || b > bb + 25
+        };
+
+        let mut min_fg_x = usize::MAX;
+        let mut max_fg_x = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if is_foreground_glyph_pixel(snap.pixels[y * snap.width as usize + x]) {
+                    min_fg_x = min_fg_x.min(x);
+                    max_fg_x = max_fg_x.max(x);
+                }
+            }
+        }
+        assert!(
+            min_fg_x < max_fg_x && min_fg_x >= x0 && max_fg_x < x1,
+            "expected 'ssh' glyph pixels inside pill [{x0}..{x1}), got min={min_fg_x} max={max_fg_x}"
+        );
+        let left_margin = min_fg_x - x0;
+        let right_margin = (x1 - 1) - max_fg_x;
+        assert!(
+            left_margin >= 6 && right_margin >= 6 && left_margin.abs_diff(right_margin) <= 2,
+            "'ssh' pill horizontal margins must be symmetric: left={left_margin}px, right={right_margin}px (rect={rect:?}, text_w={})",
+            app.measured_text_w
+        );
+
+        // 2. Verify single-char, CJK, empty, collapsed, and long truncated variants render cleanly.
+        for (name, collapsed, count) in [
+            ("a", false, 1),
+            ("ssh", true, 3),
+            ("生产", false, 2),
+            ("生产", true, 12),
+            ("", false, 2),
+            ("", true, 4),
+            ("VeryLongProductionClusterGroup", false, 5),
+            ("VeryLongProductionClusterGroup", true, 5),
+        ] {
+            app.group = make_group(name, collapsed, count);
+            ctx.frame(&mut target, &mut app);
+            assert!(
+                app.pill_rect.w >= GROUP_PILL_MIN_WIDTH && app.pill_rect.w <= GROUP_PILL_MAX_WIDTH,
+                "variant ({name:?}, collapsed={collapsed}) rect {:?} out of bounds",
+                app.pill_rect
+            );
+        }
+    }
 }
