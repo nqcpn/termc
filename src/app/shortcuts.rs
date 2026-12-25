@@ -42,10 +42,42 @@ impl TermcApp {
             return None;
         }
 
+        // Let Esc close the Notification Center panel without leaking `\x1b` to the PTY.
+        if !self.has_blocking_modal(ui) && self.window.notifications.is_panel_open() {
+            let esc_shortcut = ui.input().shortcuts.iter().any(|s| {
+                !s.mods.ctrl
+                    && !s.mods.alt
+                    && !s.mods.shift
+                    && !s.mods.cmd
+                    && s.key == KeyCode::Named(Key::Escape)
+            });
+            if ui.take_key(Key::Escape) || esc_shortcut {
+                self.window.notifications.close_panel();
+                self.window.notification_panel_rect = None;
+                self.window.viewport.request_focus();
+                return Some(Shortcut::new(Key::Escape));
+            }
+        }
+
         let shortcuts: Vec<Shortcut> = ui.input().shortcuts.clone();
         let mut consumed = None;
 
         for shortcut in shortcuts {
+            // Ctrl+Shift+, -> Toggle Vertical / Horizontal Tabs (Edge shortcut)
+            if shortcut.mods.ctrl
+                && shortcut.mods.shift
+                && !shortcut.mods.alt
+                && matches!(shortcut.key, KeyCode::Char(',' | '<'))
+            {
+                self.window.vertical_tabs = !self.window.vertical_tabs;
+                self.window.vertical_rail_hover_peek = false;
+                self.window.vertical_rail_expanded_menu_open = false;
+                self.window.vertical_rail_peek_suppressed = false;
+                self.window.viewport.request_focus();
+                consumed = Some(shortcut);
+                break;
+            }
+
             // Ctrl+Shift+E -> Toggle SFTP sidebar (when active pane is SSH)
             if shortcut.mods.ctrl
                 && shortcut.mods.shift

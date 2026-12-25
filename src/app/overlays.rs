@@ -4,14 +4,16 @@
 use cpui::Ui;
 
 use crate::profile::{SshImportReport, SshProfile, load_default_ssh_config};
-use crate::tabs::{PaneId, TabId};
+use crate::tabs::{PaneId, TabColor, TabGroupId, TabId};
 use crate::ui::profiles::{
     HOST_KEY_DIALOG_KEY, HostKeyModalDecision, PROFILES_SHEET_KEY, ProfileNotice,
     ProfilePanelAction, ProfilePanelState, SECRET_PROMPT_DIALOG_KEY, SecretPromptDecision,
     SecretPromptState, render_host_key_dialog, render_profiles_sheet, render_secret_prompt_dialog,
 };
+use crate::ui::statusbar::STATUSBAR_HEIGHT;
 use crate::ui::titlebar::{
-    RENAME_TAB_DIALOG_KEY, RenameTabDecision, RenameTabState, render_rename_tab_dialog,
+    EDIT_GROUP_DIALOG_KEY, EditGroupDecision, EditGroupState, RENAME_TAB_DIALOG_KEY,
+    RenameTabDecision, RenameTabState, render_edit_group_dialog, render_rename_tab_dialog,
 };
 
 use super::TermcApp;
@@ -23,6 +25,7 @@ pub(super) struct OverlayState {
     pub(super) profiles_sheet_was_open: bool,
     pub(super) secret_prompt: Option<SecretPromptState>,
     pub(super) rename_tab: Option<RenameTabState>,
+    pub(super) edit_group: Option<EditGroupState>,
     pub(super) active_host_key_pane: Option<PaneId>,
 }
 
@@ -32,6 +35,7 @@ impl OverlayState {
     pub(super) fn has_modal_input_capture(&self) -> bool {
         self.secret_prompt.is_some()
             || self.rename_tab.is_some()
+            || self.edit_group.is_some()
             || self.active_host_key_pane.is_some()
     }
 
@@ -40,6 +44,7 @@ impl OverlayState {
         self.has_modal_input_capture()
             || ui.is_dialog_open(PROFILES_SHEET_KEY)
             || ui.is_dialog_open(RENAME_TAB_DIALOG_KEY)
+            || ui.is_dialog_open(EDIT_GROUP_DIALOG_KEY)
     }
 
     pub(super) fn open_secret_prompt(
@@ -74,6 +79,22 @@ impl OverlayState {
         });
         ui.open_dialog(RENAME_TAB_DIALOG_KEY);
     }
+
+    pub(super) fn open_edit_group(
+        &mut self,
+        group_id: TabGroupId,
+        name: String,
+        color: TabColor,
+        ui: &mut Ui<'_>,
+    ) {
+        self.edit_group = Some(EditGroupState {
+            group_id,
+            name,
+            color,
+            select_all_pending: true,
+        });
+        ui.open_dialog(EDIT_GROUP_DIALOG_KEY);
+    }
 }
 
 impl TermcApp {
@@ -103,10 +124,34 @@ impl TermcApp {
                 if report.parsed > 0 {
                     self.window.overlays.profile_panel.clear_filters();
                 }
+                if let Some(err) = save_err.as_deref() {
+                    self.window.notifications.warning(
+                        "SSH Config Import",
+                        format!(
+                            "Imported {} profile(s), but save failed: {err}",
+                            report.imported
+                        ),
+                        Some("SSH Profiles".to_string()),
+                    );
+                } else if report.imported > 0 {
+                    self.window.notifications.info(
+                        "SSH Config Imported",
+                        format!(
+                            "Imported {} new profile(s) from ~/.ssh/config ({} skipped).",
+                            report.imported, report.skipped
+                        ),
+                        Some("SSH Profiles".to_string()),
+                    );
+                }
                 self.window.overlays.profile_panel.notice =
                     Some(format_ssh_import_notice(report, save_err.as_deref()));
             }
             Err(err) => {
+                self.window.notifications.error(
+                    "SSH Config Import Failed",
+                    err.clone(),
+                    Some("SSH Profiles".to_string()),
+                );
                 self.window.overlays.profile_panel.notice = Some(ProfileNotice::error(format!(
                     "Failed to import ~/.ssh/config: {err}"
                 )));
@@ -115,10 +160,41 @@ impl TermcApp {
     }
 
     pub(super) fn render_overlays(&mut self, ui: &mut Ui<'_>) {
+        self.render_notifications_overlay(ui);
         self.render_profiles_overlay(ui);
         self.render_host_key_overlay(ui);
         self.render_secret_prompt_overlay(ui);
         self.render_rename_tab_overlay(ui);
+        self.render_edit_group_overlay(ui);
+    }
+
+    fn render_notifications_overlay(&mut self, ui: &mut Ui<'_>) {
+        if self.window.notifications.is_panel_open()
+            && ui.input().pressed
+            && let Some(panel_rect) = self.window.notification_panel_rect
+            && panel_rect.w > 0.0
+            && panel_rect.h > 0.0
+            && let Some((px, py)) = ui.pointer()
+            && !panel_rect.contains(px, py)
+            && !self.window.notification_bell_rect.contains(px, py)
+            && !self
+                .window
+                .notification_error_status_rect
+                .is_some_and(|r| r.contains(px, py))
+        {
+            self.window.notifications.close_panel();
+            self.window.notification_panel_rect = None;
+        }
+
+        let out = crate::ui::notifications::render_notifications_overlay(
+            ui,
+            &mut self.window.notifications,
+            STATUSBAR_HEIGHT,
+        );
+        self.window.notification_panel_rect = out.panel_rect;
+        if out.closed_panel && !self.has_blocking_modal(ui) {
+            self.window.viewport.request_focus();
+        }
     }
 
     fn render_profiles_overlay(&mut self, ui: &mut Ui<'_>) {
@@ -145,6 +221,7 @@ impl TermcApp {
                     self.begin_ssh_connect(profile, false, ui);
                 }
                 ProfilePanelAction::Save { profile, secret } => {
+                    let profile_name = profile.name.clone();
                     let id = self.services.profile_store.upsert(profile);
                     let mut notices = Vec::new();
                     if let Err(err) = self.services.profile_store.save() {
@@ -154,6 +231,13 @@ impl TermcApp {
                         && let Err(err) = self.services.credentials.set_secret(&id, &secret_val)
                     {
                         notices.push(format!("Credential Manager error: {err}"));
+                    }
+                    if !notices.is_empty() {
+                        self.window.notifications.warning(
+                            "Profile Save Warning",
+                            notices.join(" · "),
+                            Some(profile_name),
+                        );
                     }
                     self.window.overlays.profile_panel.notice = if notices.is_empty() {
                         Some(ProfileNotice::success("Profile saved."))
@@ -165,6 +249,11 @@ impl TermcApp {
                     self.services.profile_store.remove(&id);
                     let _ = self.services.credentials.delete_secret(&id);
                     if let Err(err) = self.services.profile_store.save() {
+                        self.window.notifications.error(
+                            "Profile Delete Failed",
+                            err.clone(),
+                            Some("SSH Profiles".to_string()),
+                        );
                         self.window.overlays.profile_panel.notice =
                             Some(ProfileNotice::error(format!("Failed to save: {err}")));
                     } else {
@@ -229,6 +318,11 @@ impl TermcApp {
                             .set_secret(&state.profile.id, &state.secret)
                     {
                         log::warn!("Failed to save secret to Credential Manager: {err}");
+                        self.window.notifications.warning(
+                            "Credential Save Failed",
+                            err,
+                            Some(state.profile.name.clone()),
+                        );
                     }
                     let waker = ui.waker();
                     self.launch_ssh_session(
@@ -250,7 +344,7 @@ impl TermcApp {
 
     fn render_rename_tab_overlay(&mut self, ui: &mut Ui<'_>) {
         if let Some(mut state) = self.window.overlays.rename_tab.take() {
-            if !self.window.tabs.tabs().iter().any(|t| t.id == state.tab_id) {
+            if self.window.tabs.tab(state.tab_id).is_none() {
                 ui.close_dialog(RENAME_TAB_DIALOG_KEY);
                 self.window.viewport.request_focus();
             } else {
@@ -264,6 +358,29 @@ impl TermcApp {
                     }
                     None => {
                         self.window.overlays.rename_tab = Some(state);
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_edit_group_overlay(&mut self, ui: &mut Ui<'_>) {
+        if let Some(mut state) = self.window.overlays.edit_group.take() {
+            if self.window.tabs.group(state.group_id).is_none() {
+                ui.close_dialog(EDIT_GROUP_DIALOG_KEY);
+                self.window.viewport.request_focus();
+            } else {
+                match render_edit_group_dialog(ui, &mut state) {
+                    Some(EditGroupDecision::Save { name, color }) => {
+                        self.window.tabs.rename_group(state.group_id, name);
+                        self.window.tabs.set_group_color(state.group_id, color);
+                        self.window.viewport.request_focus();
+                    }
+                    Some(EditGroupDecision::Cancel) => {
+                        self.window.viewport.request_focus();
+                    }
+                    None => {
+                        self.window.overlays.edit_group = Some(state);
                     }
                 }
             }
