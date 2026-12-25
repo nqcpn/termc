@@ -11,7 +11,7 @@ use russh::client::Handle;
 
 use crate::session::ssh::SshClientHandler;
 use crate::sftp::{SftpClient, shell_quote_single};
-use crate::tabs::{TabId, TabManager};
+use crate::tabs::{TabGroupId, TabId, TabManager};
 use crate::ui::sftp::{PaneSftpState, SftpSidebarAction, render_sftp_sidebar};
 use crate::ui::statusbar::{STATUSBAR_HEIGHT, StatusbarAction, StatusbarView, render_statusbar};
 use crate::ui::titlebar::drag::rect_contains_half_open;
@@ -213,14 +213,16 @@ pub(super) fn visual_slot_to_full_insert_index(
         .unwrap_or_else(|| tabs.len())
 }
 
-/// Apply an in-window drag drop of `tab_id` onto `visual_slot` (in `0..=visible_rects.len()`),
-/// supporting clean reordering within/across ungrouped tabs and dragging tabs into or out of
-/// tab groups via [`TabManager::move_tab_to_slot`] and [`TabManager::drag_tab`].
-pub(super) fn apply_in_window_tab_drop(
+/// Apply an in-window drag drop of `tab_id` onto `(visual_slot, target_group)`
+/// (where `visual_slot` is in `0..=visible_rects.len()`), supporting clean
+/// reordering within/across ungrouped tabs and Edge-style dragging into, out of,
+/// and between tab groups.
+pub(super) fn apply_in_window_tab_drop_with_group(
     tabs: &mut TabManager,
     visible_rects: &[(TabId, Rect)],
     tab_id: TabId,
     visual_slot: usize,
+    target_group: Option<TabGroupId>,
 ) -> bool {
     let Some(from_full) = tabs.tabs().iter().position(|t| t.id == tab_id) else {
         return false;
@@ -245,6 +247,27 @@ pub(super) fn apply_in_window_tab_drop(
         }
     };
 
+    match target_group {
+        Some(gid) => tabs.drag_tab(tab_id, target_full, Some(gid)),
+        None => {
+            if tabs.tab_group_id(tab_id).is_some() {
+                tabs.drag_tab(tab_id, target_full, None)
+            } else {
+                tabs.move_tab_to_slot(tab_id, target_full)
+            }
+        }
+    }
+}
+
+/// Apply an in-window drag drop of `tab_id` onto `visual_slot` (in `0..=visible_rects.len()`)
+/// when only the visual slot is known (infers group membership strictly from adjacent visible tabs).
+#[cfg(test)]
+pub(super) fn apply_in_window_tab_drop(
+    tabs: &mut TabManager,
+    visible_rects: &[(TabId, Rect)],
+    tab_id: TabId,
+    visual_slot: usize,
+) -> bool {
     let prev_id = (visual_slot > 0)
         .then(|| visible_rects[visual_slot - 1].0)
         .filter(|&id| id != tab_id);
@@ -256,26 +279,19 @@ pub(super) fn apply_in_window_tab_drop(
     let next_group = next_id.and_then(|id| tabs.tab_group_id(id));
     let src_group = tabs.tab_group_id(tab_id);
 
-    if let Some(target_group) = prev_group
+    let inferred_group = if let Some(target_group) = prev_group
         && prev_group == next_group
     {
-        if src_group == Some(target_group) {
-            return tabs.move_tab_to_slot(tab_id, target_full);
-        }
-        return tabs.drag_tab(tab_id, target_full, Some(target_group));
-    }
+        Some(target_group)
+    } else if let Some(sg) = src_group
+        && (prev_group == Some(sg) || next_group == Some(sg))
+    {
+        Some(sg)
+    } else {
+        None
+    };
 
-    if let Some(sg) = src_group {
-        let in_own_span = tabs
-            .group_span(sg)
-            .is_some_and(|(start, end)| (start..=end).contains(&target_full));
-        if in_own_span && (prev_group == Some(sg) || next_group == Some(sg)) {
-            return tabs.move_tab_to_slot(tab_id, target_full);
-        }
-        return tabs.drag_tab(tab_id, target_full, None);
-    }
-
-    tabs.move_tab_to_slot(tab_id, target_full)
+    apply_in_window_tab_drop_with_group(tabs, visible_rects, tab_id, visual_slot, inferred_group)
 }
 
 impl TermcApp {
@@ -318,7 +334,7 @@ impl TermcApp {
             .iter()
             .map(|group| {
                 let members = self.window.tabs.group_tabs(group.id);
-                let contains_active =
+                let contains_active_tab =
                     active_id.is_some_and(|aid| members.iter().any(|t| t.id == aid));
                 TabGroupView {
                     id: group.id,
@@ -326,7 +342,7 @@ impl TermcApp {
                     color: group.color,
                     collapsed: group.collapsed,
                     tab_count: self.window.tabs.group_tab_count(group.id),
-                    contains_active,
+                    contains_active_tab,
                 }
             })
             .collect();
@@ -1020,6 +1036,7 @@ impl TermcApp {
                 was_outside,
                 &self.window.tab_strip_rects,
                 &self.window.group_header_rects,
+                |id| self.window.tabs.tab_group_id(id),
                 self.window.tabs.len(),
                 orientation,
                 rail_width,
@@ -1055,14 +1072,16 @@ impl TermcApp {
                 TabDropOutcome::Reorder {
                     tab_id,
                     visual_slot,
+                    target_group,
                     ..
                 } => {
                     let visible_rects = self.window.tab_strip_rects.clone();
-                    if apply_in_window_tab_drop(
+                    if apply_in_window_tab_drop_with_group(
                         &mut self.window.tabs,
                         &visible_rects,
                         tab_id,
                         visual_slot,
+                        target_group,
                     ) {
                         self.window.viewport.request_focus();
                     }
@@ -1321,6 +1340,101 @@ mod tests {
         let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
         assert_eq!(ids, vec![g0, g1, u1, g2, u0]);
         assert_eq!(mgr.tab_group_id(u0), None);
+    }
+
+    #[test]
+    fn apply_in_window_tab_drop_with_group_covers_single_tab_group_ungroup_edges_and_cross_group() {
+        let mut mgr = TabManager::new();
+        let u0 = add_dummy(&mut mgr, "U0");
+        let a0 = add_dummy(&mut mgr, "A0");
+        let b0 = add_dummy(&mut mgr, "B0");
+        let b1 = add_dummy(&mut mgr, "B1");
+        let ga = mgr
+            .create_group_with_tab(a0, "Solo", Some(TabColor::Green))
+            .unwrap();
+        let gb = mgr
+            .create_group_with_tab(b0, "Beta", Some(TabColor::Purple))
+            .unwrap();
+        assert!(mgr.add_tab_to_group(b1, gb));
+        // Order: [u0, a0(GA), b0(GB), b1(GB)]
+
+        // 1. Append ungrouped u0 into 1-tab group GA (visual_slot = 2, target_group = Some(GA)).
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop_with_group(
+            &mut mgr,
+            &vis,
+            u0,
+            2,
+            Some(ga),
+        ));
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![a0, u0, b0, b1]
+        );
+        assert_eq!(mgr.tab_group_id(u0), Some(ga));
+
+        // 2. Drag a0 out past GA's leading edge (visual_slot = 0, target_group = None).
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop_with_group(
+            &mut mgr, &vis, a0, 0, None,
+        ));
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![a0, u0, b0, b1]
+        );
+        assert_eq!(mgr.tab_group_id(a0), None);
+        assert_eq!(mgr.tab_group_id(u0), Some(ga));
+
+        // 3. Drag sole member u0 from GA directly into GB's middle (visual_slot = 3, Some(GB)):
+        //    GA is pruned and u0 lands strictly between b0 and b1!
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop_with_group(
+            &mut mgr,
+            &vis,
+            u0,
+            3,
+            Some(gb),
+        ));
+        assert!(mgr.group(ga).is_none());
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![a0, b0, u0, b1]
+        );
+        assert_eq!(mgr.tab_group_id(u0), Some(gb));
+
+        // 4. Drag last member b1 out past GB's trailing edge (visual_slot = 4, target_group = None).
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop_with_group(
+            &mut mgr, &vis, b1, 4, None,
+        ));
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![a0, b0, u0, b1]
+        );
+        assert_eq!(mgr.tab_group_id(b1), None);
+        assert_eq!(mgr.group_tab_count(gb), 2);
+
+        // 5. Reorder inside GB when a collapsed group follows GB: stays inside GB without sliding GB!
+        let gc = mgr
+            .create_group_with_tab(b1, "Collapsed", Some(TabColor::Red))
+            .unwrap();
+        assert!(mgr.set_group_collapsed(gc, true));
+        assert!(mgr.select_tab(b0));
+        let vis = visible_rects_for(&mgr); // [a0, b0, u0] (b1 hidden)
+        assert_eq!(vis.len(), 3);
+        assert!(apply_in_window_tab_drop_with_group(
+            &mut mgr,
+            &vis,
+            b0,
+            3,
+            Some(gb),
+        ));
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![a0, u0, b0, b1]
+        );
+        assert_eq!(mgr.tab_group_id(b0), Some(gb));
+        assert_eq!(mgr.tab_group_id(b1), Some(gc));
     }
 
     #[test]

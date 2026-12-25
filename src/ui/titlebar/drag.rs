@@ -113,14 +113,17 @@ pub struct CrossWindowDropTarget {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TabDropOutcome {
     /// Reorder the dragged tab within the current window (from/to are visible indices,
-    /// `visual_slot` is the gap index in `0..=visible_count`).
+    /// `visual_slot` is the gap index in `0..=visible_count`, and `target_group` is
+    /// the resolved group membership on release: `Some(gid)` to join/stay in a group,
+    /// or `None` for ungrouped space).
     Reorder {
         tab_id: TabId,
         from: usize,
         to: usize,
         visual_slot: usize,
+        target_group: Option<TabGroupId>,
     },
-    /// Drop the dragged tab directly onto a group header/pill to join that group.
+    /// Drop the dragged tab directly onto a collapsed group header/pill to join that group.
     DropOnGroup { tab_id: TabId, group_id: TabGroupId },
     /// Merge the live tab into another existing Termc window at `insert_slot`.
     MergeIntoWindow {
@@ -141,6 +144,28 @@ pub enum TabDropOutcome {
     },
     /// Drag ended back at the tab's original slot or cannot act.
     NoOp,
+}
+
+/// Resolved in-strip drag placement shared by live visual preview and drop commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DragInsertTarget {
+    /// Visual insertion gap in `0..=tab_rects.len()`.
+    pub visual_slot: usize,
+    /// Group membership if released here (`Some(gid)` = join/stay in `gid`, `None` = ungrouped).
+    pub target_group: Option<TabGroupId>,
+    /// Group pill/header to softly highlight during drag preview.
+    pub highlighted_group: Option<TabGroupId>,
+    /// True when hovering directly on a collapsed group's pill/header (no visible members).
+    pub on_collapsed_group: bool,
+}
+
+/// Exact UI element where the 2px live insertion indicator bar should anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InsertionBarAnchor {
+    /// Leading or trailing edge of visible tab at `vis_idx`.
+    Tab { vis_idx: usize, edge: InsertEdge },
+    /// Leading edge of an expanded group's header/pill (ungrouped slot right before the group).
+    BeforeGroupHeader { group_id: TabGroupId },
 }
 
 /// Returns whether releasing a dragged tab at `pointer` in horizontal mode should
@@ -252,6 +277,7 @@ pub fn slot_to_move_index(from: usize, insert_slot: usize, tab_count: usize) -> 
 
 /// Determine whether a horizontal tab pill at `index` should render a left or right
 /// insertion bar for an in-window reorder drag of `from` targeting `insert_slot`.
+#[cfg(test)]
 pub fn pill_insert_edge(
     index: usize,
     from: usize,
@@ -264,6 +290,7 @@ pub fn pill_insert_edge(
 
 /// Determine whether a horizontal tab pill at `index` in a target window should render
 /// a left or right insertion bar for an incoming cross-window tab drop at `insert_slot`.
+#[cfg(test)]
 pub fn incoming_pill_insert_edge(
     index: usize,
     insert_slot: usize,
@@ -284,6 +311,7 @@ pub fn incoming_pill_insert_edge(
 
 /// Determine whether a vertical tab row at `index` should render a top or bottom
 /// horizontal insertion bar for an in-window reorder drag of `from` targeting `insert_slot`.
+#[cfg(test)]
 pub fn row_insert_edge(
     index: usize,
     from: usize,
@@ -296,6 +324,7 @@ pub fn row_insert_edge(
 
 /// Determine whether a vertical tab row at `index` in a target window should render
 /// a top or bottom horizontal insertion bar for an incoming cross-window drop at `insert_slot`.
+#[cfg(test)]
 pub fn incoming_row_insert_edge(
     index: usize,
     insert_slot: usize,
@@ -315,8 +344,8 @@ pub fn incoming_row_insert_edge(
 }
 
 /// If `insert_slot` (`0..=visible_tabs.len()`) lies strictly between two visible
-/// members of the same group, return that group's id so both the insertion
-/// indicator and drop handler treat it as joining/reordering inside the group.
+/// members of the same group, return that group's id so incoming cross-window
+/// drops treat it as joining the group.
 pub(crate) fn interior_group_for_slot(
     visible_tabs: &[&super::TabItemView],
     insert_slot: usize,
@@ -329,8 +358,245 @@ pub(crate) fn interior_group_for_slot(
     (prev_gid == next_gid).then_some(prev_gid)
 }
 
+#[inline]
+fn axis_pos(pt: (f32, f32), orientation: TabStripOrientation) -> f32 {
+    match orientation {
+        TabStripOrientation::Horizontal => pt.0,
+        TabStripOrientation::Vertical => pt.1,
+    }
+}
+
+#[inline]
+fn axis_bounds(r: Rect, orientation: TabStripOrientation) -> (f32, f32) {
+    match orientation {
+        TabStripOrientation::Horizontal => (r.x, r.x + r.w),
+        TabStripOrientation::Vertical => (r.y, r.y + r.h),
+    }
+}
+
+fn visible_group_span(
+    tab_rects: &[(TabId, Rect)],
+    gid: TabGroupId,
+    tab_group_of: &impl Fn(TabId) -> Option<TabGroupId>,
+) -> Option<(usize, usize)> {
+    let first = tab_rects
+        .iter()
+        .position(|(id, _)| tab_group_of(*id) == Some(gid))?;
+    let last = tab_rects
+        .iter()
+        .rposition(|(id, _)| tab_group_of(*id) == Some(gid))?;
+    Some((first, last))
+}
+
+/// Single source of truth for Edge-style in-strip drag targeting (shared by live
+/// visual preview and drop commit in both horizontal and vertical modes):
+///
+/// - Hovering a collapsed group's header/pill targets that group (`on_collapsed_group = true`).
+/// - Positioning the cursor anywhere inside an expanded group's visual span
+///   `[header_start, last_member_end]` — including on the group pill/header, between
+///   members, or on a 1-tab group's member within its accent span — targets that group
+///   at the exact clamped insertion slot `first_vis..=last_vis + 1`.
+/// - Positioning the cursor strictly before a group's header (`pos < header_start`)
+///   or past its last member's trailing edge (`pos > last_member_end`) targets
+///   ungrouped space (`target_group = None`), keeping ungrouped tabs ungrouped and
+///   cleanly pulling grouped tabs out of their group.
+/// - Returns `None` only when releasing would be a genuine no-op (same group
+///   membership AND unchanged slot `from` or `from + 1`).
+pub(crate) fn resolve_in_strip_drag_target(
+    dragged_id: TabId,
+    pointer: (f32, f32),
+    tab_rects: &[(TabId, Rect)],
+    group_rects: &[(TabGroupId, Rect)],
+    tab_group_of: impl Fn(TabId) -> Option<TabGroupId>,
+    orientation: TabStripOrientation,
+) -> Option<DragInsertTarget> {
+    let from = tab_rects.iter().position(|(id, _)| *id == dragged_id)?;
+    let src_group = tab_group_of(dragged_id);
+    let pos = axis_pos(pointer, orientation);
+
+    // 1. Direct hit on a collapsed group header (no visible members).
+    if let Some(gid) = hit_test_group_header(pointer, group_rects)
+        && visible_group_span(tab_rects, gid, &tab_group_of).is_none()
+    {
+        return Some(DragInsertTarget {
+            visual_slot: 0,
+            target_group: Some(gid),
+            highlighted_group: Some(gid),
+            on_collapsed_group: true,
+        });
+    }
+
+    let raw_slot = compute_insert_slot_for_mode(pointer, tab_rects, orientation);
+
+    // 2. Check expanded groups' exact visual spans `[header_start, last_member_end]`.
+    for &(gid, header_rect) in group_rects {
+        if header_rect.w <= 0.0 || header_rect.h <= 0.0 {
+            continue;
+        }
+        let Some((first_vis, last_vis)) = visible_group_span(tab_rects, gid, &tab_group_of) else {
+            continue;
+        };
+        let (h_start, _) = axis_bounds(header_rect, orientation);
+        let (_, last_end) = axis_bounds(tab_rects[last_vis].1, orientation);
+        if pos >= h_start && pos <= last_end {
+            let visual_slot = raw_slot.clamp(first_vis, last_vis + 1);
+            let unchanged_pos = visual_slot == from || visual_slot == from + 1;
+            if src_group == Some(gid) && unchanged_pos {
+                return None;
+            }
+            return Some(DragInsertTarget {
+                visual_slot,
+                target_group: Some(gid),
+                highlighted_group: Some(gid),
+                on_collapsed_group: false,
+            });
+        }
+    }
+
+    // 3. Fallback if a group had no recorded header rect (e.g. unit tests with empty group_rects):
+    //    infer interior group strictly between two visible members of the same group.
+    let fallback_interior = {
+        let prev_gid = raw_slot
+            .checked_sub(1)
+            .and_then(|i| tab_rects.get(i))
+            .and_then(|(id, _)| tab_group_of(*id));
+        let next_gid = tab_rects
+            .get(raw_slot)
+            .and_then(|(id, _)| tab_group_of(*id));
+        prev_gid
+            .filter(|&pg| next_gid == Some(pg) && !group_rects.iter().any(|(gid, _)| *gid == pg))
+    };
+
+    let target_group = fallback_interior;
+    let unchanged_pos = raw_slot == from || raw_slot == from + 1;
+    if src_group == target_group && unchanged_pos {
+        return None;
+    }
+
+    Some(DragInsertTarget {
+        visual_slot: raw_slot,
+        target_group,
+        highlighted_group: target_group,
+        on_collapsed_group: false,
+    })
+}
+
+/// Compute where the 2px live insertion indicator bar should attach for a given
+/// `(visual_slot, target_group)` in horizontal or vertical mode.
+pub(crate) fn compute_insertion_bar_anchor(
+    visible_tabs: &[&super::TabItemView],
+    visual_slot: usize,
+    target_group: Option<TabGroupId>,
+    orientation: TabStripOrientation,
+) -> Option<InsertionBarAnchor> {
+    if visible_tabs.is_empty() {
+        return None;
+    }
+    let (leading, trailing) = match orientation {
+        TabStripOrientation::Horizontal => (InsertEdge::Left, InsertEdge::Right),
+        TabStripOrientation::Vertical => (InsertEdge::Top, InsertEdge::Bottom),
+    };
+
+    if let Some(gid) = target_group {
+        if visible_tabs
+            .get(visual_slot)
+            .is_some_and(|t| t.group_id == Some(gid))
+        {
+            return Some(InsertionBarAnchor::Tab {
+                vis_idx: visual_slot,
+                edge: leading,
+            });
+        }
+        if let Some(prev_idx) = visual_slot.checked_sub(1)
+            && visible_tabs
+                .get(prev_idx)
+                .is_some_and(|t| t.group_id == Some(gid))
+        {
+            return Some(InsertionBarAnchor::Tab {
+                vis_idx: prev_idx,
+                edge: trailing,
+            });
+        }
+        return None;
+    }
+
+    // Ungrouped drop slot: if `next` is the first visible member of a group, anchor
+    // on that group's header leading edge so the neutral bar visually sits BEFORE
+    // the group header rather than inside the group.
+    if let Some(next) = visible_tabs.get(visual_slot) {
+        if let Some(ng) = next.group_id {
+            let is_first_visible_in_group =
+                visual_slot == 0 || visible_tabs[visual_slot - 1].group_id != Some(ng);
+            if is_first_visible_in_group {
+                return Some(InsertionBarAnchor::BeforeGroupHeader { group_id: ng });
+            }
+        }
+        Some(InsertionBarAnchor::Tab {
+            vis_idx: visual_slot,
+            edge: leading,
+        })
+    } else {
+        Some(InsertionBarAnchor::Tab {
+            vis_idx: visible_tabs.len() - 1,
+            edge: trailing,
+        })
+    }
+}
+
+/// Live visual drag feedback computed for rendering the horizontal titlebar or vertical rail:
+/// `(highlighted_group, insertion_anchor, insert_bar_color)`.
+///
+/// `insert_bar_color` is `Some(group_color)` whenever releasing would put/keep the
+/// tab inside a group, and `None` (neutral `ChromeColors::TAB_ACCENT`) whenever
+/// releasing would place the tab in ungrouped space.
+pub(crate) fn compute_live_drag_feedback(
+    visible_tabs: &[&super::TabItemView],
+    groups: &[super::TabGroupView],
+    incoming_drop_slot: Option<usize>,
+    in_strip_target: Option<DragInsertTarget>,
+    orientation: TabStripOrientation,
+) -> (
+    Option<TabGroupId>,
+    Option<InsertionBarAnchor>,
+    Option<cpui::Color>,
+) {
+    if let Some(slot) = incoming_drop_slot {
+        let gid = interior_group_for_slot(visible_tabs, slot);
+        let color = gid.and_then(|id| {
+            groups
+                .iter()
+                .find(|g| g.id == id)
+                .map(|g| cpui::Color::hex(g.color.hex()))
+        });
+        let anchor = compute_insertion_bar_anchor(visible_tabs, slot, gid, orientation);
+        return (gid, anchor, color);
+    }
+
+    let Some(target) = in_strip_target else {
+        return (None, None, None);
+    };
+    let color = target.target_group.and_then(|id| {
+        groups
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| cpui::Color::hex(g.color.hex()))
+    });
+    let anchor = if target.on_collapsed_group {
+        None
+    } else {
+        compute_insertion_bar_anchor(
+            visible_tabs,
+            target.visual_slot,
+            target.target_group,
+            orientation,
+        )
+    };
+    (target.highlighted_group, anchor, color)
+}
+
 /// Compute the active group-join highlight target (`join_group`) and group-colored
 /// insertion bar tint (`insert_color`) for the current drag preview slot.
+#[cfg(test)]
 pub(crate) fn preview_group_feedback(
     visible_tabs: &[&super::TabItemView],
     groups: &[super::TabGroupView],
@@ -458,6 +724,7 @@ pub fn evaluate_tab_drop(
         outside_window,
         tab_rects,
         &[],
+        |_| None,
         tab_rects.len(),
         TabStripOrientation::Horizontal,
         0.0,
@@ -476,6 +743,7 @@ pub fn evaluate_tab_drop_for_mode(
     outside_window: bool,
     tab_rects: &[(TabId, Rect)],
     group_rects: &[(TabGroupId, Rect)],
+    tab_group_of: impl Fn(TabId) -> Option<TabGroupId>,
     total_tab_count: usize,
     orientation: TabStripOrientation,
     rail_width: f32,
@@ -523,19 +791,30 @@ pub fn evaluate_tab_drop_for_mode(
         return TabDropOutcome::NoOp;
     };
 
-    if let Some(group_id) = hit_test_group_header(pt, group_rects) {
+    let Some(target) = resolve_in_strip_drag_target(
+        tab_id,
+        pt,
+        tab_rects,
+        group_rects,
+        tab_group_of,
+        orientation,
+    ) else {
+        return TabDropOutcome::NoOp;
+    };
+
+    if target.on_collapsed_group
+        && let Some(group_id) = target.target_group
+    {
         return TabDropOutcome::DropOnGroup { tab_id, group_id };
     }
 
-    let visual_slot = compute_insert_slot_for_mode(pt, tab_rects, orientation);
-    match slot_to_move_index(from, visual_slot, visible_count) {
-        Some(to) => TabDropOutcome::Reorder {
-            tab_id,
-            from,
-            to,
-            visual_slot,
-        },
-        None => TabDropOutcome::NoOp,
+    let to = slot_to_move_index(from, target.visual_slot, visible_count).unwrap_or(from);
+    TabDropOutcome::Reorder {
+        tab_id,
+        from,
+        to,
+        visual_slot: target.visual_slot,
+        target_group: target.target_group,
     }
 }
 
@@ -873,10 +1152,11 @@ mod tests {
                 from: 0,
                 to: 2,
                 visual_slot: 3,
+                target_group: None,
             }
         );
 
-        // Dropping onto a group header pill emits DropOnGroup.
+        // Dropping onto a collapsed group header pill emits DropOnGroup.
         let group_rects = vec![(TabGroupId(7), Rect::new(10.0, 48.0, 200.0, 28.0))];
         let vtabs = sample_vertical_tabs();
         assert_eq!(
@@ -887,6 +1167,7 @@ mod tests {
                 false,
                 &vtabs,
                 &group_rects,
+                |_| None,
                 vtabs.len(),
                 TabStripOrientation::Vertical,
                 220.0,
@@ -907,6 +1188,7 @@ mod tests {
                 false,
                 &vtabs,
                 &[],
+                |_| None,
                 vtabs.len(),
                 TabStripOrientation::Vertical,
                 220.0,
@@ -917,6 +1199,7 @@ mod tests {
                 from: 0,
                 to: 2,
                 visual_slot: 3,
+                target_group: None,
             }
         );
 
@@ -929,6 +1212,7 @@ mod tests {
                 false,
                 &vtabs,
                 &[],
+                |_| None,
                 vtabs.len(),
                 TabStripOrientation::Vertical,
                 220.0,
@@ -1187,7 +1471,7 @@ mod tests {
             color: TabColor::Green,
             collapsed: false,
             tab_count: 3,
-            contains_active: false,
+            contains_active_tab: false,
         };
         let make_view = |id: u64, group_id: Option<TabGroupId>| TabItemView {
             id: TabId(id),
@@ -1263,6 +1547,7 @@ mod tests {
                 false,
                 &v_rects,
                 &[(gid, Rect::new(6.0, 76.0, 208.0, 28.0))],
+                |id| matches!(id, TabId(1) | TabId(2) | TabId(3)).then_some(gid),
                 5,
                 TabStripOrientation::Vertical,
                 220.0,
@@ -1273,7 +1558,273 @@ mod tests {
                 from: 0,
                 to: 1,
                 visual_slot: 2,
+                target_group: Some(gid),
             }
         );
+    }
+
+    #[test]
+    fn edge_drag_resolve_and_live_feedback_for_single_tab_multi_tab_ungroup_and_two_groups() {
+        use super::super::{TabGroupView, TabItemView};
+
+        let ga = TabGroupId(10);
+        let gb = TabGroupId(20);
+        let color_a = cpui::Color::hex(TabColor::Green.hex());
+        let color_b = cpui::Color::hex(TabColor::Purple.hex());
+        let groups = [
+            TabGroupView {
+                id: ga,
+                name: "Alpha".to_string(),
+                color: TabColor::Green,
+                collapsed: false,
+                tab_count: 1,
+                contains_active_tab: false,
+            },
+            TabGroupView {
+                id: gb,
+                name: "Beta".to_string(),
+                color: TabColor::Purple,
+                collapsed: false,
+                tab_count: 2,
+                contains_active_tab: false,
+            },
+        ];
+        let make_view = |id: u64, group_id: Option<TabGroupId>| TabItemView {
+            id: TabId(id),
+            title: format!("T{id}"),
+            detail: String::new(),
+            color: None,
+            group_id,
+            is_ssh: false,
+            active: id == 0,
+            alive: true,
+            connecting: false,
+            hidden: false,
+        };
+
+        for orientation in [
+            TabStripOrientation::Horizontal,
+            TabStripOrientation::Vertical,
+        ] {
+            let make_rect = |start: f32, len: f32| match orientation {
+                TabStripOrientation::Horizontal => Rect::new(start, 4.0, len, 28.0),
+                TabStripOrientation::Vertical => Rect::new(4.0, start, 190.0, len),
+            };
+            let pt = |pos: f32| match orientation {
+                TabStripOrientation::Horizontal => (pos, 18.0),
+                TabStripOrientation::Vertical => (60.0, pos),
+            };
+            let (leading, trailing) = match orientation {
+                TabStripOrientation::Horizontal => (InsertEdge::Left, InsertEdge::Right),
+                TabStripOrientation::Vertical => (InsertEdge::Top, InsertEdge::Bottom),
+            };
+
+            // Layout: [U0(0..100), GA_hdr(104..144), A0(148..248), U1(252..352),
+            //          GB_hdr(356..396), B0(400..500), B1(504..604)]
+            let views = [
+                make_view(0, None),
+                make_view(1, Some(ga)),
+                make_view(2, None),
+                make_view(3, Some(gb)),
+                make_view(4, Some(gb)),
+            ];
+            let refs: Vec<&TabItemView> = views.iter().collect();
+            let tab_rects = vec![
+                (TabId(0), make_rect(0.0, 100.0)),   // mid 50
+                (TabId(1), make_rect(148.0, 100.0)), // mid 198, end 248
+                (TabId(2), make_rect(252.0, 100.0)), // mid 302, end 352
+                (TabId(3), make_rect(400.0, 100.0)), // mid 450, end 500
+                (TabId(4), make_rect(504.0, 100.0)), // mid 554, end 604
+            ];
+            let group_rects = vec![(ga, make_rect(104.0, 40.0)), (gb, make_rect(356.0, 40.0))];
+            let group_of = |id: TabId| views.iter().find(|t| t.id == id).and_then(|t| t.group_id);
+
+            // 1. Drag ungrouped U0 into 1-tab group GA:
+            //    - On GA header (pos=120) -> joins GA at slot 1, colored bar on A0's leading edge.
+            let t = resolve_in_strip_drag_target(
+                TabId(0),
+                pt(120.0),
+                &tab_rects,
+                &group_rects,
+                group_of,
+                orientation,
+            )
+            .expect("header join");
+            assert_eq!(t.visual_slot, 1);
+            assert_eq!(t.target_group, Some(ga));
+            let (hi, anchor, color) =
+                compute_live_drag_feedback(&refs, &groups, None, Some(t), orientation);
+            assert_eq!(hi, Some(ga));
+            assert_eq!(
+                anchor,
+                Some(InsertionBarAnchor::Tab {
+                    vis_idx: 1,
+                    edge: leading
+                })
+            );
+            assert_eq!(color, Some(color_a));
+
+            //    - Trailing half of 1-tab group's member A0 (pos=220, inside [104, 248]) -> joins GA at slot 2!
+            let t = resolve_in_strip_drag_target(
+                TabId(0),
+                pt(220.0),
+                &tab_rects,
+                &group_rects,
+                group_of,
+                orientation,
+            )
+            .expect("1-tab trailing half join");
+            assert_eq!(t.visual_slot, 2);
+            assert_eq!(t.target_group, Some(ga));
+            let (hi, anchor, color) =
+                compute_live_drag_feedback(&refs, &groups, None, Some(t), orientation);
+            assert_eq!(hi, Some(ga));
+            assert_eq!(
+                anchor,
+                Some(InsertionBarAnchor::Tab {
+                    vis_idx: 1,
+                    edge: trailing
+                })
+            );
+            assert_eq!(color, Some(color_a));
+
+            //    - Past A0's trailing edge into U1 (pos=260, > 248) -> ungrouped, neutral accent bar!
+            let t = resolve_in_strip_drag_target(
+                TabId(0),
+                pt(260.0),
+                &tab_rects,
+                &group_rects,
+                group_of,
+                orientation,
+            )
+            .expect("outside GA trailing");
+            assert_eq!(t.visual_slot, 2);
+            assert_eq!(t.target_group, None);
+            let (hi, anchor, color) =
+                compute_live_drag_feedback(&refs, &groups, None, Some(t), orientation);
+            assert_eq!(hi, None);
+            assert_eq!(
+                anchor,
+                Some(InsertionBarAnchor::Tab {
+                    vis_idx: 2,
+                    edge: leading
+                })
+            );
+            assert_eq!(color, None);
+
+            // 2. Drag ungrouped U1 before GA header (pos=98, < 104) -> stays ungrouped with neutral bar before GA header!
+            let t = resolve_in_strip_drag_target(
+                TabId(2),
+                pt(98.0),
+                &tab_rects,
+                &group_rects,
+                group_of,
+                orientation,
+            )
+            .expect("before GA header");
+            assert_eq!(t.visual_slot, 1);
+            assert_eq!(t.target_group, None);
+            let (hi, anchor, color) =
+                compute_live_drag_feedback(&refs, &groups, None, Some(t), orientation);
+            assert_eq!(hi, None);
+            assert_eq!(
+                anchor,
+                Some(InsertionBarAnchor::BeforeGroupHeader { group_id: ga })
+            );
+            assert_eq!(color, None);
+
+            // 3. Drag grouped B0 out past GB's leading edge (pos=350, < 356) -> ungroups with neutral bar!
+            let t = resolve_in_strip_drag_target(
+                TabId(3),
+                pt(350.0),
+                &tab_rects,
+                &group_rects,
+                group_of,
+                orientation,
+            )
+            .expect("B0 out past leading edge");
+            assert_eq!(t.visual_slot, 3);
+            assert_eq!(t.target_group, None);
+            let (hi, anchor, color) =
+                compute_live_drag_feedback(&refs, &groups, None, Some(t), orientation);
+            assert_eq!(hi, None);
+            assert_eq!(
+                anchor,
+                Some(InsertionBarAnchor::BeforeGroupHeader { group_id: gb })
+            );
+            assert_eq!(color, None);
+
+            // 4. Drag grouped B1 out past GB's trailing edge (pos=615, > 604) -> ungroups with neutral bar!
+            let t = resolve_in_strip_drag_target(
+                TabId(4),
+                pt(615.0),
+                &tab_rects,
+                &group_rects,
+                group_of,
+                orientation,
+            )
+            .expect("B1 out past trailing edge");
+            assert_eq!(t.visual_slot, 5);
+            assert_eq!(t.target_group, None);
+            let (hi, anchor, color) =
+                compute_live_drag_feedback(&refs, &groups, None, Some(t), orientation);
+            assert_eq!(hi, None);
+            assert_eq!(
+                anchor,
+                Some(InsertionBarAnchor::Tab {
+                    vis_idx: 4,
+                    edge: trailing
+                })
+            );
+            assert_eq!(color, None);
+
+            // 5. Drag grouped B0 within GB onto B1's trailing half (pos=580, <= 604) -> stays in GB with purple bar!
+            let t = resolve_in_strip_drag_target(
+                TabId(3),
+                pt(580.0),
+                &tab_rects,
+                &group_rects,
+                group_of,
+                orientation,
+            )
+            .expect("B0 reorder inside GB");
+            assert_eq!(t.visual_slot, 5);
+            assert_eq!(t.target_group, Some(gb));
+            let (hi, anchor, color) =
+                compute_live_drag_feedback(&refs, &groups, None, Some(t), orientation);
+            assert_eq!(hi, Some(gb));
+            assert_eq!(
+                anchor,
+                Some(InsertionBarAnchor::Tab {
+                    vis_idx: 4,
+                    edge: trailing
+                })
+            );
+            assert_eq!(color, Some(color_b));
+
+            // 6. Drag grouped A0 directly onto GB's interior (pos=490, between B0 and B1) -> moves into GB with purple bar!
+            let t = resolve_in_strip_drag_target(
+                TabId(1),
+                pt(490.0),
+                &tab_rects,
+                &group_rects,
+                group_of,
+                orientation,
+            )
+            .expect("A0 into GB interior");
+            assert_eq!(t.visual_slot, 4);
+            assert_eq!(t.target_group, Some(gb));
+            let (hi, anchor, color) =
+                compute_live_drag_feedback(&refs, &groups, None, Some(t), orientation);
+            assert_eq!(hi, Some(gb));
+            assert_eq!(
+                anchor,
+                Some(InsertionBarAnchor::Tab {
+                    vis_idx: 4,
+                    edge: leading
+                })
+            );
+            assert_eq!(color, Some(color_b));
+        }
     }
 }

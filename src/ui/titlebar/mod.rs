@@ -54,7 +54,8 @@ pub struct TabItemView {
     pub active: bool,
     pub alive: bool,
     pub connecting: bool,
-    /// True when hidden because its group is collapsed (and it is not active).
+    /// True when hidden because its group is collapsed (Edge behavior hides all members,
+    /// including when the active tab belongs to the collapsed group).
     pub hidden: bool,
 }
 
@@ -66,7 +67,7 @@ pub struct TabGroupView {
     pub color: TabColor,
     pub collapsed: bool,
     pub tab_count: usize,
-    pub contains_active: bool,
+    pub contains_active_tab: bool,
 }
 
 /// Summary of another open Termc window shown in the tab context menu's
@@ -234,33 +235,34 @@ pub fn render_titlebar(
         }
     });
 
-    let drag_hovered_group = if !vertical_tabs
+    let in_strip_target = if !vertical_tabs
         && drag_mode == Some(DragFeedbackMode::Reorder)
+        && let Some(ref payload) = active_drag
         && let Some(pt) = ui.pointer()
     {
-        drag::hit_test_group_header(pt, drag_ctx.prev_group_rects)
+        drag::resolve_in_strip_drag_target(
+            payload.tab_id,
+            pt,
+            drag_ctx.prev_tab_rects,
+            drag_ctx.prev_group_rects,
+            |id| {
+                visible_tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.group_id)
+            },
+            TabStripOrientation::Horizontal,
+        )
     } else {
         None
     };
 
-    let reorder_preview = if !vertical_tabs
-        && drag_mode == Some(DragFeedbackMode::Reorder)
-        && drag_hovered_group.is_none()
-        && let Some(ref payload) = active_drag
-        && let Some((px, _)) = ui.pointer()
-        && let Some(from) = visible_tabs.iter().position(|t| t.id == payload.tab_id)
-    {
-        let slot = drag::compute_insert_slot(px, drag_ctx.prev_tab_rects);
-        Some((from, slot))
-    } else {
-        None
-    };
-
-    let (preview_join_group, insert_color) = drag::preview_group_feedback(
+    let (highlighted_group, insert_anchor, insert_color) = drag::compute_live_drag_feedback(
         &visible_tabs,
         groups,
         drag_ctx.incoming_drop_slot,
-        reorder_preview,
+        in_strip_target,
+        TabStripOrientation::Horizontal,
     );
 
     let receiving_drop = !vertical_tabs && drag_ctx.incoming_drop_slot.is_some();
@@ -476,9 +478,13 @@ pub fn render_titlebar(
                                                 })
                                                 .collect();
                                         let group_color = Color::hex(group.color.hex());
-                                        let is_drop_hovered = drag_hovered_group == Some(gid)
-                                            || preview_join_group == Some(gid);
-                                        let show_underline = !visible_members.is_empty();
+                                        let is_drop_hovered = highlighted_group == Some(gid);
+                                        let insert_before_color = matches!(
+                                            insert_anchor,
+                                            Some(drag::InsertionBarAnchor::BeforeGroupHeader { group_id })
+                                                if group_id == gid
+                                        )
+                                        .then(|| insert_color.unwrap_or(ChromeColors::TAB_ACCENT));
 
                                         ui.key(("hgroup", gid), |ui| {
                                             ui.column()
@@ -495,6 +501,7 @@ pub fn render_titlebar(
                                                                     ui,
                                                                     group,
                                                                     is_drop_hovered,
+                                                                    insert_before_color,
                                                                     &mut actions,
                                                                 );
                                                             group_rects.push((gid, grect));
@@ -505,27 +512,18 @@ pub fn render_titlebar(
                                                                     .is_some_and(|d| {
                                                                         d.tab_id == tab.id
                                                                     });
-                                                                let insert_edge = drag_ctx
-                                                                    .incoming_drop_slot
-                                                                    .and_then(|slot| {
-                                                                        drag::incoming_pill_insert_edge(
-                                                                            *vi,
-                                                                            slot,
-                                                                            visible_count,
-                                                                        )
-                                                                    })
-                                                                    .or_else(|| {
-                                                                        reorder_preview.and_then(
-                                                                            |(from, slot)| {
-                                                                                drag::pill_insert_edge(
-                                                                                    *vi,
-                                                                                    from,
-                                                                                    slot,
-                                                                                    visible_count,
-                                                                                )
-                                                                            },
-                                                                        )
-                                                                    });
+                                                                let insert_edge = match insert_anchor
+                                                                {
+                                                                    Some(
+                                                                        drag::InsertionBarAnchor::Tab {
+                                                                            vis_idx,
+                                                                            edge,
+                                                                        },
+                                                                    ) if vis_idx == *vi => {
+                                                                        Some(edge)
+                                                                    }
+                                                                    _ => None,
+                                                                };
                                                                 let visual =
                                                                     tab_pill::TabPillDragVisual {
                                                                         is_dragged,
@@ -553,9 +551,14 @@ pub fn render_titlebar(
                                                         });
 
                                                     // Continuous Edge-style group accent line connecting
-                                                    // the group pill and all visible member tabs.
-                                                    let line_bg = if show_underline {
+                                                    // the group pill and all visible member tabs, or an
+                                                    // active-accent cue beneath a collapsed active badge.
+                                                    let line_bg = if !visible_members.is_empty() {
                                                         group_color
+                                                    } else if group.collapsed
+                                                        && group.contains_active_tab
+                                                    {
+                                                        ChromeColors::TAB_ACCENT
                                                     } else {
                                                         Color::hex(0x000000).alpha(0.0)
                                                     };
@@ -578,25 +581,13 @@ pub fn render_titlebar(
                                         let is_dragged = active_drag
                                             .as_ref()
                                             .is_some_and(|d| d.tab_id == tab.id);
-                                        let insert_edge = drag_ctx
-                                            .incoming_drop_slot
-                                            .and_then(|slot| {
-                                                drag::incoming_pill_insert_edge(
-                                                    vi,
-                                                    slot,
-                                                    visible_count,
-                                                )
-                                            })
-                                            .or_else(|| {
-                                                reorder_preview.and_then(|(from, slot)| {
-                                                    drag::pill_insert_edge(
-                                                        vi,
-                                                        from,
-                                                        slot,
-                                                        visible_count,
-                                                    )
-                                                })
-                                            });
+                                        let insert_edge = match insert_anchor {
+                                            Some(drag::InsertionBarAnchor::Tab {
+                                                vis_idx,
+                                                edge,
+                                            }) if vis_idx == vi => Some(edge),
+                                            _ => None,
+                                        };
                                         let visual = tab_pill::TabPillDragVisual {
                                             is_dragged,
                                             insert_edge,
@@ -1506,7 +1497,7 @@ mod tests {
                 color: TabColor::Green,
                 collapsed: false,
                 tab_count: 2,
-                contains_active: true,
+                contains_active_tab: true,
             }],
             group_rects: Vec::new(),
             shell,
@@ -1701,5 +1692,185 @@ mod tests {
                 "vertical={vertical}: open Settings gear should render accent highlight"
             );
         }
+    }
+
+    #[test]
+    fn horizontal_collapsed_group_hides_active_tab_and_renders_active_ring_and_live_drag_bar_colors()
+     {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        struct DragTitlebarHarness {
+            tabs: Vec<TabItemView>,
+            groups: Vec<TabGroupView>,
+            tab_rects: Vec<(TabId, Rect)>,
+            group_rects: Vec<(TabGroupId, Rect)>,
+            shell: ShellProfile,
+        }
+
+        impl App for DragTitlebarHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    let drag_ctx = TitlebarDragContext {
+                        prev_tab_rects: &self.tab_rects,
+                        prev_group_rects: &self.group_rects,
+                        ..Default::default()
+                    };
+                    let out = render_titlebar(
+                        ui,
+                        &self.tabs,
+                        &self.groups,
+                        false,
+                        false,
+                        false,
+                        false,
+                        &drag_ctx,
+                        std::slice::from_ref(&self.shell),
+                        &self.shell,
+                        &[],
+                    );
+                    self.tab_rects = out.tab_rects;
+                    self.group_rects = out.group_rects;
+                });
+            }
+        }
+
+        let count_near = |snap: &cpui::Snapshot, rect: Rect, color: Color, tol: i32| -> usize {
+            let tr = (color.r * 255.0).round() as i32;
+            let tg = (color.g * 255.0).round() as i32;
+            let tb = (color.b * 255.0).round() as i32;
+            let x0 = rect.x.floor().max(0.0) as u32;
+            let y0 = rect.y.floor().max(0.0) as u32;
+            let x1 = (rect.x + rect.w).ceil().min(snap.width as f32) as u32;
+            let y1 = (rect.y + rect.h).ceil().min(snap.height as f32) as u32;
+            let mut count = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let px = snap.pixels[(y * snap.width + x) as usize];
+                    let r = ((px >> 16) & 0xff) as i32;
+                    let g = ((px >> 8) & 0xff) as i32;
+                    let b = (px & 0xff) as i32;
+                    if (r - tr).abs() <= tol && (g - tg).abs() <= tol && (b - tb).abs() <= tol {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let gid = TabGroupId(1);
+        let group_color = Color::hex(TabColor::Green.hex());
+
+        // Part 1: Collapsed group hides its active tab and renders crisp active ring + bottom accent cue.
+        let mut t1 = make_tab(1, "API", true);
+        t1.group_id = Some(gid);
+        t1.hidden = true;
+        let mut t2 = make_tab(2, "DB", false);
+        t2.group_id = Some(gid);
+        t2.hidden = true;
+        let t3 = make_tab(3, "Logs", false);
+
+        let mut app = DragTitlebarHarness {
+            tabs: vec![t1, t2, t3],
+            groups: vec![TabGroupView {
+                id: gid,
+                name: "Prod".to_string(),
+                color: TabColor::Green,
+                collapsed: true,
+                tab_count: 2,
+                contains_active_tab: true,
+            }],
+            tab_rects: Vec::new(),
+            group_rects: Vec::new(),
+            shell,
+        };
+        let mut target = Offscreen::new(960.0, 200.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        assert_eq!(
+            app.tab_rects.len(),
+            1,
+            "collapsed group must hide ALL members including active tab"
+        );
+        assert_eq!(app.tab_rects[0].0, TabId(3));
+        let sq = app.group_rects[0].1;
+        assert_eq!((sq.w, sq.h), (24.0, 24.0));
+        let snap = target.snapshot();
+        let top_ring = Rect::new(sq.x + 5.0, sq.y, sq.w - 10.0, 2.0);
+        let underline = Rect::new(sq.x, sq.bottom(), sq.w, 5.0);
+        assert!(
+            count_near(snap, top_ring, ChromeColors::TEXT_PRIMARY, 28) >= 12,
+            "collapsed active horizontal square must show crisp highlight ring"
+        );
+        assert!(
+            count_near(snap, underline, ChromeColors::TAB_ACCENT, 28) >= 16,
+            "collapsed active horizontal square must show active accent underline cue"
+        );
+
+        // Part 2: Expanded 1-tab group live drag insertion bar switches from green (inside group)
+        // to neutral TAB_ACCENT (outside group into ungrouped space).
+        app.groups[0].collapsed = false;
+        app.groups[0].tab_count = 1;
+        app.groups[0].contains_active_tab = false;
+        let u0 = make_tab(10, "Shell", true);
+        let mut g0 = make_tab(11, "API", false);
+        g0.group_id = Some(gid);
+        let u1 = make_tab(12, "Logs", false);
+        app.tabs = vec![u0, g0, u1];
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        let ru0 = app.tab_rects[0].1;
+        let rg0 = app.tab_rects[1].1;
+        let ru1 = app.tab_rects[2].1;
+
+        // Start dragging u0.
+        ctx.input.pointer = Some((ru0.x + ru0.w * 0.5, ru0.y + ru0.h * 0.5));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+
+        // Hover trailing half of 1-tab group's member g0 -> green insertion bar on g0's right edge!
+        ctx.input.pointer = Some((rg0.x + rg0.w * 0.75, rg0.y + rg0.h * 0.5));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let g0_right_edge = Rect::new(rg0.right() - 3.0, rg0.y + 2.0, 4.0, rg0.h - 4.0);
+        assert!(
+            count_near(target.snapshot(), g0_right_edge, group_color, 28) >= 16,
+            "dragging into 1-tab group trailing half must paint insertion bar in target group's color"
+        );
+
+        // Move outside g0 onto u1's left edge -> neutral TAB_ACCENT bar on u1's left edge!
+        ctx.input.pointer = Some((ru1.x + 20.0, ru1.y + ru1.h * 0.5));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let u1_left_edge = Rect::new(ru1.x, ru1.y + 2.0, 4.0, ru1.h - 4.0);
+        assert!(
+            count_near(
+                target.snapshot(),
+                u1_left_edge,
+                ChromeColors::TAB_ACCENT,
+                28
+            ) >= 16,
+            "moving outside group into ungrouped space must immediately switch insertion bar to neutral TAB_ACCENT"
+        );
+        assert_eq!(
+            count_near(target.snapshot(), u1_left_edge, group_color, 28),
+            0,
+            "neutral ungrouped insertion bar must not keep group color"
+        );
+
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
     }
 }

@@ -83,6 +83,7 @@ pub(crate) fn render_horizontal_group_pill(
     ui: &mut Ui<'_>,
     group: &TabGroupView,
     is_drop_hovered: bool,
+    insert_before_color: Option<Color>,
     actions: &mut Vec<TitlebarAction>,
 ) -> Rect {
     let pill_w = group_pill_width(ui, group);
@@ -92,95 +93,132 @@ pub(crate) fn render_horizontal_group_pill(
     let initials = collapsed_group_initials(&trimmed_name);
     let collapsed = group.collapsed;
     let tab_count = group.tab_count;
-    let contains_active = group.contains_active;
+    let contains_active_tab = group.contains_active_tab;
+    let collapsed_active = collapsed && contains_active_tab;
     let aria = if trimmed_name.is_empty() {
         format!("{} Tab Group ({} tabs)", group.color.label(), tab_count)
     } else {
         format!("{} Tab Group ({} tabs)", trimmed_name, tab_count)
     };
 
-    let resp = ui
-        .canvas(pill_w.round() as u32, GROUP_PILL_HEIGHT as u32)
-        .aria_label(&aria)
-        .paint(|p| {
-            let (w, h) = p.size();
-            let hovered = p.response().hovered();
-            let fill = if is_drop_hovered {
-                group_color.mix(Color::hex(0xffffff), 0.22)
-            } else if hovered {
-                group_color.mix(Color::hex(0xffffff), 0.12)
-            } else {
-                group_color
-            };
+    let mut pill_resp_out = None;
+    ui.stack()
+        .w(pill_w.round() as u32)
+        .h(GROUP_PILL_HEIGHT as u32)
+        .children(|ui| {
+            let resp = ui
+                .canvas(pill_w.round() as u32, GROUP_PILL_HEIGHT as u32)
+                .aria_label(&aria)
+                .paint(|p| {
+                    let (w, h) = p.size();
+                    let hovered = p.response().hovered();
+                    let fill = if is_drop_hovered {
+                        group_color.mix(Color::hex(0xffffff), 0.22)
+                    } else if hovered {
+                        group_color.mix(Color::hex(0xffffff), 0.12)
+                    } else {
+                        group_color
+                    };
 
-            // Outer focus/active highlight ring when drop-hovered or collapsed with active tab.
-            if is_drop_hovered || (collapsed && contains_active) {
-                p.rounded(
-                    Rect::new(0.0, 0.0, w, h),
-                    7.0,
-                    Color::hex(0xffffff).alpha(0.55),
-                );
-                p.rounded(Rect::new(1.5, 1.5, w - 3.0, h - 3.0), 5.5, fill);
-            } else {
-                p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, fill);
-            }
-
-            if collapsed {
-                let badge_text = if !initials.is_empty() {
-                    initials.clone()
-                } else if tab_count > 0 {
-                    tab_count.to_string()
-                } else {
-                    String::new()
-                };
-
-                if badge_text.is_empty() {
-                    p.rounded(
-                        Rect::new(
-                            (w - GROUP_EMPTY_DOT_SIZE) * 0.5,
-                            (h - GROUP_EMPTY_DOT_SIZE) * 0.5,
-                            GROUP_EMPTY_DOT_SIZE,
-                            GROUP_EMPTY_DOT_SIZE,
-                        ),
-                        GROUP_EMPTY_DOT_SIZE * 0.5,
-                        fg_color.alpha(0.9),
-                    );
-                } else {
-                    let max_text_w = (w - 4.0).max(8.0);
-                    let mut chosen_font = Font::ui(GROUP_COLLAPSED_FONT_SIZES[0]).bold();
-                    let mut chosen_w = p.measure(chosen_font, &badge_text);
-                    for &size in &GROUP_COLLAPSED_FONT_SIZES[1..] {
-                        if chosen_w <= max_text_w {
-                            break;
-                        }
-                        chosen_font = Font::ui(size).bold();
-                        chosen_w = p.measure(chosen_font, &badge_text);
+                    if is_drop_hovered {
+                        // Crisp drop-target highlight ring around the group pill.
+                        p.rounded(
+                            Rect::new(0.0, 0.0, w, h),
+                            7.0,
+                            group_color.mix(ChromeColors::TEXT_PRIMARY, 0.55),
+                        );
+                        p.rounded(Rect::new(1.5, 1.5, w - 3.0, h - 3.0), 5.5, fill);
+                    } else if collapsed_active {
+                        // Edge-style crisp active highlight ring around the collapsed 24x24
+                        // square badge: bright light outer border + 1px dark contrast gap +
+                        // group-colored inner square so it pops cleanly on all 8 colors.
+                        p.rounded(Rect::new(0.0, 0.0, w, h), 6.5, ChromeColors::TEXT_PRIMARY);
+                        p.rounded(
+                            Rect::new(1.5, 1.5, w - 3.0, h - 3.0),
+                            5.0,
+                            ChromeColors::TITLEBAR_BG,
+                        );
+                        p.rounded(Rect::new(2.5, 2.5, w - 5.0, h - 5.0), 4.0, fill);
+                    } else {
+                        p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, fill);
                     }
-                    let text_x = (w - chosen_w) * 0.5;
-                    let text_y = (h - chosen_font.size * 1.2) * 0.5;
-                    p.text(chosen_font, (text_x, text_y), &badge_text, fg_color);
-                }
-            } else if trimmed_name.is_empty() {
-                // Clean minimalist Edge colored dot pill.
-                p.rounded(
-                    Rect::new(
-                        (w - GROUP_EMPTY_DOT_SIZE) * 0.5,
-                        (h - GROUP_EMPTY_DOT_SIZE) * 0.5,
-                        GROUP_EMPTY_DOT_SIZE,
-                        GROUP_EMPTY_DOT_SIZE,
-                    ),
-                    GROUP_EMPTY_DOT_SIZE * 0.5,
-                    fg_color.alpha(0.9),
-                );
-            } else {
-                let font = label_font();
-                let avail = (w - GROUP_PILL_PAD_X * 2.0).max(8.0);
-                let label = truncate_for_width(&trimmed_name, avail, |s| p.measure(font, s));
-                let label_w = p.measure(font, &label);
-                let text_x = ((w - label_w) * 0.5).max(GROUP_PILL_PAD_X);
-                p.text(font, (text_x, (h - 14.0) * 0.5), &label, fg_color);
+
+                    if collapsed {
+                        let badge_text = if !initials.is_empty() {
+                            initials.clone()
+                        } else if tab_count > 0 {
+                            tab_count.to_string()
+                        } else {
+                            String::new()
+                        };
+
+                        if badge_text.is_empty() {
+                            p.rounded(
+                                Rect::new(
+                                    (w - GROUP_EMPTY_DOT_SIZE) * 0.5,
+                                    (h - GROUP_EMPTY_DOT_SIZE) * 0.5,
+                                    GROUP_EMPTY_DOT_SIZE,
+                                    GROUP_EMPTY_DOT_SIZE,
+                                ),
+                                GROUP_EMPTY_DOT_SIZE * 0.5,
+                                fg_color.alpha(0.9),
+                            );
+                        } else {
+                            let max_text_w = if collapsed_active {
+                                (w - 7.0).max(8.0)
+                            } else {
+                                (w - 4.0).max(8.0)
+                            };
+                            let mut chosen_font = Font::ui(GROUP_COLLAPSED_FONT_SIZES[0]).bold();
+                            let mut chosen_w = p.measure(chosen_font, &badge_text);
+                            for &size in &GROUP_COLLAPSED_FONT_SIZES[1..] {
+                                if chosen_w <= max_text_w {
+                                    break;
+                                }
+                                chosen_font = Font::ui(size).bold();
+                                chosen_w = p.measure(chosen_font, &badge_text);
+                            }
+                            let text_x = (w - chosen_w) * 0.5;
+                            let text_y = (h - chosen_font.size * 1.2) * 0.5;
+                            p.text(chosen_font, (text_x, text_y), &badge_text, fg_color);
+                        }
+                    } else if trimmed_name.is_empty() {
+                        // Clean minimalist Edge colored dot pill.
+                        p.rounded(
+                            Rect::new(
+                                (w - GROUP_EMPTY_DOT_SIZE) * 0.5,
+                                (h - GROUP_EMPTY_DOT_SIZE) * 0.5,
+                                GROUP_EMPTY_DOT_SIZE,
+                                GROUP_EMPTY_DOT_SIZE,
+                            ),
+                            GROUP_EMPTY_DOT_SIZE * 0.5,
+                            fg_color.alpha(0.9),
+                        );
+                    } else {
+                        let font = label_font();
+                        let avail = (w - GROUP_PILL_PAD_X * 2.0).max(8.0);
+                        let label =
+                            truncate_for_width(&trimmed_name, avail, |s| p.measure(font, s));
+                        let label_w = p.measure(font, &label);
+                        let text_x = ((w - label_w) * 0.5).max(GROUP_PILL_PAD_X);
+                        p.text(font, (text_x, (h - 14.0) * 0.5), &label, fg_color);
+                    }
+                });
+            pill_resp_out = Some(resp);
+
+            if let Some(bar_color) = insert_before_color {
+                ui.row()
+                    .absolute()
+                    .inset_y(2)
+                    .left(0)
+                    .w(2)
+                    .bg(bar_color)
+                    .rounded(1)
+                    .children(|_| {});
             }
         });
+
+    let resp = pill_resp_out.expect("group pill canvas rendered");
 
     if !ui.is_dragging() {
         let state_hint = if collapsed {
@@ -281,7 +319,7 @@ mod tests {
             color: TabColor::Blue,
             collapsed,
             tab_count,
-            contains_active: false,
+            contains_active_tab: false,
         }
     }
 
@@ -361,7 +399,7 @@ mod tests {
                     .measure(label_font(), self.group.name.trim());
                 ui.row().p(8).children(|ui| {
                     self.pill_rect =
-                        render_horizontal_group_pill(ui, &self.group, false, &mut actions);
+                        render_horizontal_group_pill(ui, &self.group, false, None, &mut actions);
                 });
             }
         }
@@ -520,5 +558,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn offscreen_collapsed_horizontal_square_renders_active_ring_only_when_collapsed_and_active() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        struct ActiveRingHarness {
+            group: TabGroupView,
+            pill_rect: Rect,
+        }
+
+        impl App for ActiveRingHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let mut actions = Vec::new();
+                ui.row().p(8).bg(ChromeColors::TITLEBAR_BG).children(|ui| {
+                    self.pill_rect =
+                        render_horizontal_group_pill(ui, &self.group, false, None, &mut actions);
+                });
+            }
+        }
+
+        let count_near = |snap: &cpui::Snapshot, rect: Rect, color: Color, tol: i32| -> usize {
+            let tr = (color.r * 255.0).round() as i32;
+            let tg = (color.g * 255.0).round() as i32;
+            let tb = (color.b * 255.0).round() as i32;
+            let x0 = rect.x.floor().max(0.0) as u32;
+            let y0 = rect.y.floor().max(0.0) as u32;
+            let x1 = (rect.x + rect.w).ceil().min(snap.width as f32) as u32;
+            let y1 = (rect.y + rect.h).ceil().min(snap.height as f32) as u32;
+            let mut count = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let px = snap.pixels[(y * snap.width + x) as usize];
+                    let r = ((px >> 16) & 0xff) as i32;
+                    let g = ((px >> 8) & 0xff) as i32;
+                    let b = (px & 0xff) as i32;
+                    if (r - tr).abs() <= tol && (g - tg).abs() <= tol && (b - tb).abs() <= tol {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+
+        let mut target = Offscreen::new(240.0, 80.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+
+        // 1. Collapsed + contains_active_tab=true: outer top/bottom edge paints bright TEXT_PRIMARY ring.
+        let mut group = make_group("Prod", true, 2);
+        group.contains_active_tab = true;
+        let mut app = ActiveRingHarness {
+            group,
+            pill_rect: Rect::default(),
+        };
+        ctx.frame(&mut target, &mut app);
+        let r = app.pill_rect;
+        assert_eq!((r.w, r.h), (GROUP_PILL_HEIGHT, GROUP_PILL_HEIGHT));
+        let top_edge = Rect::new(r.x + 5.0, r.y, r.w - 10.0, 2.0);
+        let bottom_edge = Rect::new(r.x + 5.0, r.bottom() - 2.0, r.w - 10.0, 2.0);
+        let snap_active = target.snapshot();
+        assert!(
+            count_near(snap_active, top_edge, ChromeColors::TEXT_PRIMARY, 28) >= 12,
+            "collapsed active horizontal badge must paint crisp top highlight border"
+        );
+        assert!(
+            count_near(snap_active, bottom_edge, ChromeColors::TEXT_PRIMARY, 28) >= 12,
+            "collapsed active horizontal badge must paint crisp bottom highlight border"
+        );
+
+        // 2. Collapsed + contains_active_tab=false: no bright ring on top/bottom edges.
+        app.group.contains_active_tab = false;
+        ctx.frame(&mut target, &mut app);
+        let snap_inactive = target.snapshot();
+        assert_eq!(
+            count_near(snap_inactive, top_edge, ChromeColors::TEXT_PRIMARY, 28),
+            0,
+            "collapsed inactive badge must not paint active ring"
+        );
+        assert!(
+            count_near(
+                snap_inactive,
+                top_edge,
+                Color::hex(TabColor::Blue.hex()),
+                28
+            ) >= 12,
+            "collapsed inactive badge edge should show solid group color"
+        );
+
+        // 3. Expanded + contains_active_tab=true: no collapsed-active ring on expanded pill.
+        app.group.collapsed = false;
+        app.group.contains_active_tab = true;
+        ctx.frame(&mut target, &mut app);
+        let r_exp = app.pill_rect;
+        let exp_top = Rect::new(r_exp.x + 5.0, r_exp.y, r_exp.w - 10.0, 2.0);
+        let snap_exp = target.snapshot();
+        assert_eq!(
+            count_near(snap_exp, exp_top, ChromeColors::TEXT_PRIMARY, 28),
+            0,
+            "expanded group pill must not paint collapsed-active ring"
+        );
     }
 }

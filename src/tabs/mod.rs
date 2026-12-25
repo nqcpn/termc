@@ -939,14 +939,17 @@ impl TabManager {
         self.tab(tab_id).and_then(|tab| tab.group_id)
     }
 
-    /// Whether `tab` is hidden because its group is collapsed. The active tab
-    /// of a collapsed group stays visible so the terminal never shows nothing.
+    /// Whether `tab` is hidden because its group is collapsed.
+    ///
+    /// Edge behavior: collapsing a group hides every member tab from both the
+    /// horizontal tab strip and vertical tab rail, including when the active
+    /// tab belongs to that group. The active terminal viewport keeps rendering
+    /// the active tab normally while the collapsed group badge highlights itself.
     pub fn tab_is_hidden(&self, tab: &Tab) -> bool {
         let Some(group_id) = tab.group_id else {
             return false;
         };
-        let collapsed = self.group(group_id).is_some_and(|group| group.collapsed);
-        collapsed && self.active_tab().is_none_or(|active| active.id != tab.id)
+        self.group(group_id).is_some_and(|group| group.collapsed)
     }
 
     /// Group `tab_id` under a new group named `name`.
@@ -1026,10 +1029,11 @@ impl TabManager {
     /// Collapse or expand the group with `group_id`. Returns `false` if it
     /// does not exist.
     ///
-    /// Collapsing never invalidates the active tab: if the active tab belongs
-    /// to the group it stays selected and visible as the group's header tab
-    /// (Edge behavior) while its sibling tabs are hidden; see
-    /// [`Self::tab_is_hidden`].
+    /// Collapsing never invalidates or switches away from the active tab: if
+    /// the active tab belongs to the group it stays selected (and its terminal
+    /// viewport keeps rendering normally), while all member tabs — including
+    /// the active tab — are hidden from the tab strip/rail (Edge behavior);
+    /// see [`Self::tab_is_hidden`].
     pub fn set_group_collapsed(&mut self, group_id: TabGroupId, collapsed: bool) -> bool {
         let Some(group) = self.group_mut(group_id) else {
             return false;
@@ -2411,13 +2415,17 @@ mod tests {
         assert_eq!(mgr.toggle_group_collapsed(g), Some(false));
         assert!(!mgr.group(g).unwrap().collapsed);
 
-        // Collapse while an in-group tab is active: it stays the active tab.
+        // Collapse while an in-group tab is active: it stays the active tab,
+        // and Edge-style collapse hides ALL members of the collapsed group
+        // (including the active tab) from the tab strip/rail while keeping the
+        // active terminal viewport intact.
         assert!(mgr.select_tab(t2));
         assert!(mgr.set_group_collapsed(g, true));
         assert!(mgr.group(g).unwrap().collapsed);
         assert_eq!(mgr.active_tab().unwrap().id, t2);
-        assert!(!mgr.tab_is_hidden(mgr.active_tab().unwrap()));
+        assert!(mgr.tab_is_hidden(mgr.active_tab().unwrap()));
         assert!(mgr.tab_is_hidden(mgr.tab(t1).unwrap()));
+        assert!(!mgr.tab_is_hidden(mgr.tab(t3).unwrap()));
         // Active index remains valid after any later tab list change.
         assert_eq!(mgr.active_index(), 1);
 
@@ -2425,6 +2433,34 @@ mod tests {
         assert!(!mgr.group(g).unwrap().collapsed);
         assert_eq!(mgr.toggle_group_collapsed(TabGroupId(77)), None);
         assert!(!mgr.set_group_collapsed(TabGroupId(77), true));
+        assert_group_invariants(&mgr);
+    }
+
+    #[test]
+    fn collapsed_group_hides_all_members_including_active_and_preserves_active_pane() {
+        let mut mgr = TabManager::new();
+        let (t1, _) = add_plain_tab(&mut mgr, "a");
+        let (t2, _) = add_plain_tab(&mut mgr, "b");
+        let g = mgr
+            .create_group_with_tab(t1, "Solo", Some(TabColor::Cyan))
+            .unwrap();
+        assert!(mgr.add_tab_to_group(t2, g));
+        assert!(mgr.select_tab(t1));
+        let active_pane_before = mgr.active_pane().unwrap().id;
+
+        // Collapsing hides every member tab (even when ALL tabs are in this collapsed group),
+        // without switching away from the active tab or invalidating its terminal pane.
+        assert_eq!(mgr.toggle_group_collapsed(g), Some(true));
+        assert!(mgr.tab_is_hidden(mgr.tab(t1).unwrap()));
+        assert!(mgr.tab_is_hidden(mgr.tab(t2).unwrap()));
+        assert_eq!(mgr.active_tab().unwrap().id, t1);
+        assert_eq!(mgr.active_pane().unwrap().id, active_pane_before);
+
+        // Expanding restores visibility for all members while keeping t1 active.
+        assert_eq!(mgr.toggle_group_collapsed(g), Some(false));
+        assert!(!mgr.tab_is_hidden(mgr.tab(t1).unwrap()));
+        assert!(!mgr.tab_is_hidden(mgr.tab(t2).unwrap()));
+        assert_eq!(mgr.active_tab().unwrap().id, t1);
         assert_group_invariants(&mgr);
     }
 

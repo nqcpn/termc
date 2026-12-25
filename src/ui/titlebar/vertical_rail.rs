@@ -8,9 +8,8 @@ use crate::profile::SshProfile;
 use crate::session::ShellProfile;
 use crate::tabs::{TabGroupId, TabId};
 use crate::ui::titlebar::drag::{
-    InsertEdge, TabDragPayload, TabStripOrientation, compute_vertical_insert_slot,
-    hit_test_group_header, incoming_row_insert_edge, preview_group_feedback, row_insert_edge,
-    should_detach_tab_for_mode,
+    InsertEdge, InsertionBarAnchor, TabDragPayload, TabStripOrientation,
+    compute_live_drag_feedback, resolve_in_strip_drag_target, should_detach_tab_for_mode,
 };
 use crate::ui::titlebar::group_pill::{
     group_pill_text_color, group_surface_tint, render_group_context_menu,
@@ -158,7 +157,6 @@ pub fn render_vertical_rail(
     };
 
     let visible_tabs: Vec<&TabItemView> = tabs.iter().filter(|t| !t.hidden).collect();
-    let visible_count = visible_tabs.len();
     let total_tab_count = tabs.len();
     let can_drag_tabs = total_tab_count > 1 || !drag_ctx.other_windows.is_empty();
     let window_size = ui.window_size();
@@ -183,31 +181,33 @@ pub fn render_vertical_rail(
         }
     });
 
-    let drag_hovered_group = if drag_mode == Some(DragFeedbackMode::Reorder)
+    let in_strip_target = if drag_mode == Some(DragFeedbackMode::Reorder)
+        && let Some(ref payload) = active_drag
         && let Some(pt) = ui.pointer()
     {
-        hit_test_group_header(pt, drag_ctx.prev_group_rects)
+        resolve_in_strip_drag_target(
+            payload.tab_id,
+            pt,
+            drag_ctx.prev_tab_rects,
+            drag_ctx.prev_group_rects,
+            |id| {
+                visible_tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.group_id)
+            },
+            TabStripOrientation::Vertical,
+        )
     } else {
         None
     };
 
-    let reorder_preview = if drag_mode == Some(DragFeedbackMode::Reorder)
-        && drag_hovered_group.is_none()
-        && let Some(ref payload) = active_drag
-        && let Some((_, py)) = ui.pointer()
-        && let Some(from) = visible_tabs.iter().position(|t| t.id == payload.tab_id)
-    {
-        let slot = compute_vertical_insert_slot(py, drag_ctx.prev_tab_rects);
-        Some((from, slot))
-    } else {
-        None
-    };
-
-    let (preview_join_group, insert_color) = preview_group_feedback(
+    let (highlighted_group, insert_anchor, insert_color) = compute_live_drag_feedback(
         &visible_tabs,
         groups,
         drag_ctx.incoming_drop_slot,
-        reorder_preview,
+        in_strip_target,
+        TabStripOrientation::Vertical,
     );
 
     let receiving_drop = drag_ctx.incoming_drop_slot.is_some();
@@ -266,14 +266,20 @@ pub fn render_vertical_rail(
                             }
                             let group_slice = &tabs[start..idx];
                             if let Some(group) = groups.iter().find(|g| g.id == gid) {
-                                let is_drop_hovered = drag_hovered_group == Some(gid)
-                                    || preview_join_group == Some(gid);
+                                let is_drop_hovered = highlighted_group == Some(gid);
+                                let insert_before_color = matches!(
+                                    insert_anchor,
+                                    Some(InsertionBarAnchor::BeforeGroupHeader { group_id })
+                                        if group_id == gid
+                                )
+                                .then(|| insert_color.unwrap_or(ChromeColors::TAB_ACCENT));
                                 ui.key(("vgroup", gid), |ui| {
                                     let (grect, gcanvas) = render_vertical_group_header(
                                         ui,
                                         group,
                                         expanded_display,
                                         is_drop_hovered,
+                                        insert_before_color,
                                         &mut actions,
                                         &mut context_menu_open,
                                     );
@@ -305,12 +311,13 @@ pub fn render_vertical_rail(
                                                 let is_dragged = active_drag
                                                     .as_ref()
                                                     .is_some_and(|d| d.tab_id == tab.id);
-                                                let insert_edge = compute_vertical_insert_edge(
-                                                    *vi,
-                                                    visible_count,
-                                                    drag_ctx.incoming_drop_slot,
-                                                    reorder_preview,
-                                                );
+                                                let insert_edge = match insert_anchor {
+                                                    Some(InsertionBarAnchor::Tab {
+                                                        vis_idx,
+                                                        edge,
+                                                    }) if vis_idx == *vi => Some(edge),
+                                                    _ => None,
+                                                };
                                                 ui.key(("vtab", tab.id), |ui| {
                                                     let (rect, icon, badge, bar) =
                                                         render_vertical_tab_row(
@@ -361,12 +368,14 @@ pub fn render_vertical_rail(
                                 vis_idx += 1;
                                 let is_dragged =
                                     active_drag.as_ref().is_some_and(|d| d.tab_id == tab.id);
-                                let insert_edge = compute_vertical_insert_edge(
-                                    vi,
-                                    visible_count,
-                                    drag_ctx.incoming_drop_slot,
-                                    reorder_preview,
-                                );
+                                let insert_edge = match insert_anchor {
+                                    Some(InsertionBarAnchor::Tab { vis_idx, edge })
+                                        if vis_idx == vi =>
+                                    {
+                                        Some(edge)
+                                    }
+                                    _ => None,
+                                };
                                 ui.key(("vtab", tab.id), |ui| {
                                     let (rect, icon, badge, bar) = render_vertical_tab_row(
                                         ui,
@@ -446,20 +455,6 @@ pub fn render_vertical_rail(
         tab_badge_rects,
         active_bar_rect,
     }
-}
-
-fn compute_vertical_insert_edge(
-    vis_idx: usize,
-    visible_count: usize,
-    incoming_drop_slot: Option<usize>,
-    reorder_preview: Option<(usize, usize)>,
-) -> Option<InsertEdge> {
-    incoming_drop_slot
-        .and_then(|slot| incoming_row_insert_edge(vis_idx, slot, visible_count))
-        .or_else(|| {
-            reorder_preview
-                .and_then(|(from, slot)| row_insert_edge(vis_idx, from, slot, visible_count))
-        })
 }
 
 /// Renders the rail header and returns the collapse/expand toggle button's rect.
@@ -569,6 +564,7 @@ fn render_vertical_group_header(
     group: &TabGroupView,
     expanded_display: bool,
     is_drop_hovered: bool,
+    insert_before_color: Option<Color>,
     actions: &mut Vec<TitlebarAction>,
     context_menu_open: &mut bool,
 ) -> (Rect, Rect) {
@@ -576,154 +572,224 @@ fn render_vertical_group_header(
     let trimmed = group.name.trim().to_string();
     let collapsed = group.collapsed;
     let tab_count = group.tab_count;
-    let contains_active = group.contains_active;
+    let contains_active_tab = group.contains_active_tab;
+    let collapsed_active = collapsed && contains_active_tab;
     let aria = if trimmed.is_empty() {
         format!("{} Group ({} tabs)", group.color.label(), tab_count)
     } else {
         format!("{} Group ({} tabs)", trimmed, tab_count)
     };
 
-    let resp = if expanded_display {
-        ui.canvas(Sizing::FILL, VERTICAL_GROUP_HEADER_HEIGHT as u32)
-            .aria_label(&aria)
-            .paint(|p| {
-                let (w, h) = p.size();
-                let hovered = p.response().hovered();
-                let bg = if is_drop_hovered {
-                    group_surface_tint(group.color, 0.36)
-                } else if hovered {
-                    group_surface_tint(group.color, 0.26)
-                } else {
-                    group_surface_tint(group.color, 0.16)
-                };
-                p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
-
-                if is_drop_hovered || (collapsed && contains_active) {
-                    p.rounded(
-                        Rect::new(0.0, 0.0, 3.5, h),
-                        2.0,
-                        group_color.mix(Color::hex(0xffffff), 0.25),
-                    );
-                } else {
-                    p.rounded(Rect::new(0.0, 4.0, 3.0, h - 8.0), 1.5, group_color);
-                }
-
-                // Chevron (right when collapsed, down when expanded): centered on the
-                // shared x=20 icon spine inside the 32px collapsed row box (local x =
-                // 10.5..21.5, center 16.0 -> screen x = 20.0).
-                let chev = if collapsed {
-                    IconName::ChevronRight
-                } else {
-                    IconName::ChevronDown
-                };
-                p.icon(
-                    chev,
-                    Rect::new(
-                        GROUP_CHEVRON_X,
-                        (h - GROUP_CHEVRON_SIZE) * 0.5,
-                        GROUP_CHEVRON_SIZE,
-                        GROUP_CHEVRON_SIZE,
-                    ),
-                    ChromeColors::TEXT_MUTED,
-                );
-
-                // Crisp colored dot placed cleanly to the right of the collapse chevron
-                // (`local x = 28.0..36.0`) so chevron and dot never overlap.
-                p.rounded(
-                    Rect::new(
-                        GROUP_EXPANDED_DOT_X,
-                        (h - GROUP_DOT_SIZE) * 0.5,
-                        GROUP_DOT_SIZE,
-                        GROUP_DOT_SIZE,
-                    ),
-                    GROUP_DOT_SIZE * 0.5,
-                    group_color,
-                );
-
-                // Count badge on the right.
-                let count_str = tab_count.to_string();
-                let badge_font = Font::ui(10.5);
-                let cw = p.measure(badge_font, &count_str);
-                let bw = (cw + 8.0).max(18.0);
-                let bh = 16.0;
-                let bx = (w - bw - 6.0).max(GROUP_EXPANDED_LABEL_X + 12.0);
-                let by = (h - bh) * 0.5;
-                p.rounded(Rect::new(bx, by, bw, bh), 4.0, group_color.alpha(0.85));
-                p.text(
-                    badge_font,
-                    (bx + (bw - cw) * 0.5, by + (bh - 12.5) * 0.5),
-                    &count_str,
-                    group_pill_text_color(group.color),
-                );
-
-                // Truncated group name starting cleanly after the colored dot.
-                let label_font = Font::ui(11.5);
-                let label_x = GROUP_EXPANDED_LABEL_X;
-                let avail = (bx - label_x - 6.0).max(12.0);
-                let (display_text, label_color) = if trimmed.is_empty() {
-                    ("Unnamed Group", ChromeColors::TEXT_MUTED)
-                } else {
-                    (trimmed.as_str(), ChromeColors::TEXT_PRIMARY)
-                };
-                let label = truncate_for_width(display_text, avail, |s| p.measure(label_font, s));
-                p.text(label_font, (label_x, (h - 14.0) * 0.5), &label, label_color);
-            })
+    let row_w: Sizing = if expanded_display {
+        Sizing::FILL
     } else {
-        // Compact 40px rail group badge: same 28px height as the expanded group header so the
-        // group row never changes height/position when toggling the rail. Uses a contrasting
-        // surface tint + left accent stripe + visible colored dot and tab count.
-        ui.canvas(RAIL_ROW_BOX_W as u32, VERTICAL_GROUP_HEADER_HEIGHT as u32)
-            .aria_label(&aria)
-            .paint(|p| {
-                let (w, h) = p.size();
-                let hovered = p.response().hovered();
-                let bg = if is_drop_hovered {
-                    group_surface_tint(group.color, 0.36)
-                } else if hovered {
-                    group_surface_tint(group.color, 0.26)
-                } else {
-                    group_surface_tint(group.color, 0.18)
-                };
-                p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
-
-                if is_drop_hovered || (collapsed && contains_active) {
-                    p.rounded(
-                        Rect::new(0.0, 0.0, 3.5, h),
-                        2.0,
-                        group_color.mix(Color::hex(0xffffff), 0.25),
-                    );
-                } else {
-                    p.rounded(Rect::new(0.0, 4.0, 3.0, h - 8.0), 1.5, group_color);
-                }
-
-                let count_str = tab_count.to_string();
-                let count_font = Font::ui(10.5);
-                let cw = p.measure(count_font, &count_str);
-                let content_w = GROUP_COMPACT_DOT_SIZE + GROUP_COMPACT_DOT_GAP + cw;
-                let inner_left = 4.0;
-                let inner_w = (w - inner_left - 2.0).max(0.0);
-                let start_x = inner_left + ((inner_w - content_w) * 0.5).max(0.0);
-                p.rounded(
-                    Rect::new(
-                        start_x,
-                        (h - GROUP_COMPACT_DOT_SIZE) * 0.5,
-                        GROUP_COMPACT_DOT_SIZE,
-                        GROUP_COMPACT_DOT_SIZE,
-                    ),
-                    GROUP_COMPACT_DOT_SIZE * 0.5,
-                    group_color,
-                );
-                p.text(
-                    count_font,
-                    (
-                        start_x + GROUP_COMPACT_DOT_SIZE + GROUP_COMPACT_DOT_GAP,
-                        (h - 12.5) * 0.5,
-                    ),
-                    &count_str,
-                    ChromeColors::TEXT_PRIMARY,
-                );
-            })
+        Sizing::Fixed(RAIL_ROW_BOX_W)
     };
+
+    let mut header_resp_out = None;
+    ui.stack()
+        .w(row_w)
+        .h(VERTICAL_GROUP_HEADER_HEIGHT)
+        .children(|ui| {
+            let resp = if expanded_display {
+                ui.canvas(Sizing::FILL, VERTICAL_GROUP_HEADER_HEIGHT as u32)
+                    .aria_label(&aria)
+                    .paint(|p| {
+                        let (w, h) = p.size();
+                        let hovered = p.response().hovered();
+                        let bg = if is_drop_hovered {
+                            group_surface_tint(group.color, 0.36)
+                        } else if collapsed_active {
+                            if hovered {
+                                group_surface_tint(group.color, 0.30)
+                            } else {
+                                group_surface_tint(group.color, 0.24)
+                            }
+                        } else if hovered {
+                            group_surface_tint(group.color, 0.26)
+                        } else {
+                            group_surface_tint(group.color, 0.16)
+                        };
+
+                        if is_drop_hovered {
+                            p.rounded(
+                                Rect::new(0.0, 0.0, w, h),
+                                6.0,
+                                group_color.mix(ChromeColors::TEXT_PRIMARY, 0.45),
+                            );
+                            p.rounded(Rect::new(1.5, 1.5, w - 3.0, h - 3.0), 4.5, bg);
+                            p.rounded(
+                                Rect::new(1.5, 3.0, 3.0, h - 6.0),
+                                1.5,
+                                group_color.mix(Color::hex(0xffffff), 0.25),
+                            );
+                        } else if collapsed_active {
+                            // Crisp Edge-style active highlight border/ring + left active accent cue.
+                            p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, ChromeColors::TEXT_PRIMARY);
+                            p.rounded(Rect::new(1.5, 1.5, w - 3.0, h - 3.0), 4.5, bg);
+                            p.rounded(
+                                Rect::new(2.0, (h - 14.0) * 0.5, 3.0, 14.0),
+                                1.5,
+                                ChromeColors::TAB_ACCENT,
+                            );
+                        } else {
+                            p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
+                            p.rounded(Rect::new(0.0, 4.0, 3.0, h - 8.0), 1.5, group_color);
+                        }
+
+                        // Chevron (right when collapsed, down when expanded): centered on the
+                        // shared x=20 icon spine inside the 32px collapsed row box (local x =
+                        // 10.5..21.5, center 16.0 -> screen x = 20.0).
+                        let chev = if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        };
+                        p.icon(
+                            chev,
+                            Rect::new(
+                                GROUP_CHEVRON_X,
+                                (h - GROUP_CHEVRON_SIZE) * 0.5,
+                                GROUP_CHEVRON_SIZE,
+                                GROUP_CHEVRON_SIZE,
+                            ),
+                            ChromeColors::TEXT_MUTED,
+                        );
+
+                        // Crisp colored dot placed cleanly to the right of the collapse chevron
+                        // (`local x = 28.0..36.0`) so chevron and dot never overlap.
+                        p.rounded(
+                            Rect::new(
+                                GROUP_EXPANDED_DOT_X,
+                                (h - GROUP_DOT_SIZE) * 0.5,
+                                GROUP_DOT_SIZE,
+                                GROUP_DOT_SIZE,
+                            ),
+                            GROUP_DOT_SIZE * 0.5,
+                            group_color,
+                        );
+
+                        // Count badge on the right.
+                        let count_str = tab_count.to_string();
+                        let badge_font = Font::ui(10.5);
+                        let cw = p.measure(badge_font, &count_str);
+                        let bw = (cw + 8.0).max(18.0);
+                        let bh = 16.0;
+                        let bx = (w - bw - 6.0).max(GROUP_EXPANDED_LABEL_X + 12.0);
+                        let by = (h - bh) * 0.5;
+                        p.rounded(Rect::new(bx, by, bw, bh), 4.0, group_color.alpha(0.85));
+                        p.text(
+                            badge_font,
+                            (bx + (bw - cw) * 0.5, by + (bh - 12.5) * 0.5),
+                            &count_str,
+                            group_pill_text_color(group.color),
+                        );
+
+                        // Truncated group name starting cleanly after the colored dot.
+                        let label_font = Font::ui(11.5);
+                        let label_x = GROUP_EXPANDED_LABEL_X;
+                        let avail = (bx - label_x - 6.0).max(12.0);
+                        let (display_text, label_color) = if trimmed.is_empty() {
+                            ("Unnamed Group", ChromeColors::TEXT_MUTED)
+                        } else {
+                            (trimmed.as_str(), ChromeColors::TEXT_PRIMARY)
+                        };
+                        let label =
+                            truncate_for_width(display_text, avail, |s| p.measure(label_font, s));
+                        p.text(label_font, (label_x, (h - 14.0) * 0.5), &label, label_color);
+                    })
+            } else {
+                // Compact 40px rail group badge: same 28px height as the expanded group header so
+                // the group row never changes height/position when toggling the rail. Uses a
+                // contrasting surface tint + left accent stripe + visible colored dot and tab count.
+                ui.canvas(RAIL_ROW_BOX_W as u32, VERTICAL_GROUP_HEADER_HEIGHT as u32)
+                    .aria_label(&aria)
+                    .paint(|p| {
+                        let (w, h) = p.size();
+                        let hovered = p.response().hovered();
+                        let bg = if is_drop_hovered {
+                            group_surface_tint(group.color, 0.36)
+                        } else if collapsed_active {
+                            if hovered {
+                                group_surface_tint(group.color, 0.30)
+                            } else {
+                                group_surface_tint(group.color, 0.24)
+                            }
+                        } else if hovered {
+                            group_surface_tint(group.color, 0.26)
+                        } else {
+                            group_surface_tint(group.color, 0.18)
+                        };
+
+                        if is_drop_hovered {
+                            p.rounded(
+                                Rect::new(0.0, 0.0, w, h),
+                                6.0,
+                                group_color.mix(ChromeColors::TEXT_PRIMARY, 0.45),
+                            );
+                            p.rounded(Rect::new(1.5, 1.5, w - 3.0, h - 3.0), 4.5, bg);
+                            p.rounded(
+                                Rect::new(1.5, 3.0, 3.0, h - 6.0),
+                                1.5,
+                                group_color.mix(Color::hex(0xffffff), 0.25),
+                            );
+                        } else if collapsed_active {
+                            // Crisp Edge-style active highlight border/ring + left active accent cue.
+                            p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, ChromeColors::TEXT_PRIMARY);
+                            p.rounded(Rect::new(1.5, 1.5, w - 3.0, h - 3.0), 4.5, bg);
+                            p.rounded(
+                                Rect::new(2.0, (h - 14.0) * 0.5, 3.0, 14.0),
+                                1.5,
+                                ChromeColors::TAB_ACCENT,
+                            );
+                        } else {
+                            p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
+                            p.rounded(Rect::new(0.0, 4.0, 3.0, h - 8.0), 1.5, group_color);
+                        }
+
+                        let count_str = tab_count.to_string();
+                        let count_font = Font::ui(10.5);
+                        let cw = p.measure(count_font, &count_str);
+                        let content_w = GROUP_COMPACT_DOT_SIZE + GROUP_COMPACT_DOT_GAP + cw;
+                        let inner_left = if collapsed_active { 5.5 } else { 4.0 };
+                        let inner_w = (w - inner_left - 2.0).max(0.0);
+                        let start_x = inner_left + ((inner_w - content_w) * 0.5).max(0.0);
+                        p.rounded(
+                            Rect::new(
+                                start_x,
+                                (h - GROUP_COMPACT_DOT_SIZE) * 0.5,
+                                GROUP_COMPACT_DOT_SIZE,
+                                GROUP_COMPACT_DOT_SIZE,
+                            ),
+                            GROUP_COMPACT_DOT_SIZE * 0.5,
+                            group_color,
+                        );
+                        p.text(
+                            count_font,
+                            (
+                                start_x + GROUP_COMPACT_DOT_SIZE + GROUP_COMPACT_DOT_GAP,
+                                (h - 12.5) * 0.5,
+                            ),
+                            &count_str,
+                            ChromeColors::TEXT_PRIMARY,
+                        );
+                    })
+            };
+            header_resp_out = Some(resp);
+
+            if let Some(bar_color) = insert_before_color {
+                ui.row()
+                    .absolute()
+                    .inset_x(4)
+                    .top(0)
+                    .h(2)
+                    .bg(bar_color)
+                    .rounded(1)
+                    .children(|_| {});
+            }
+        });
+
+    let resp = header_resp_out.expect("vertical group header canvas rendered");
 
     if !ui.is_dragging() {
         let display = if trimmed.is_empty() {
@@ -1640,7 +1706,7 @@ mod tests {
                 color: TabColor::Green,
                 collapsed: false,
                 tab_count: 2,
-                contains_active: true,
+                contains_active_tab: true,
             }]
         };
 
@@ -2331,7 +2397,7 @@ mod tests {
                 color: TabColor::Green,
                 collapsed: false,
                 tab_count: 2,
-                contains_active: true,
+                contains_active_tab: true,
             }]
         };
         let mut coords = Vec::new();
@@ -2389,7 +2455,7 @@ mod tests {
                     color: TabColor::Green,
                     collapsed: false,
                     tab_count: 2,
-                    contains_active: true,
+                    contains_active_tab: true,
                 }],
                 expanded,
                 collapsed_pinned: !expanded,
@@ -2438,7 +2504,7 @@ mod tests {
             color: TabColor::Green,
             collapsed: false,
             tab_count: 3,
-            contains_active: false,
+            contains_active_tab: false,
         }];
 
         struct TitlebarRailHarness {
@@ -2593,7 +2659,7 @@ mod tests {
                 color: TabColor::Green,
                 collapsed: false,
                 tab_count: 2,
-                contains_active: true,
+                contains_active_tab: true,
             }]
         };
 
@@ -2693,5 +2759,225 @@ mod tests {
             count_near(c_snap, inner_band, ChromeColors::TEXT_PRIMARY, 65) >= 6,
             "collapsed group badge must display a visible count label"
         );
+    }
+
+    #[test]
+    fn offscreen_collapsed_vertical_group_hides_active_tab_and_renders_active_ring_in_both_rail_modes()
+     {
+        let gid = TabGroupId(33);
+        let make_tabs = |collapsed: bool| {
+            let mut g1 = make_tab(1, "API", true);
+            g1.group_id = Some(gid);
+            g1.hidden = collapsed;
+            let mut g2 = make_tab(2, "DB", false);
+            g2.group_id = Some(gid);
+            g2.hidden = collapsed;
+            vec![g1, g2, make_tab(3, "Logs", false)]
+        };
+
+        for expanded_rail in [true, false] {
+            // 1. Collapsed + contains_active_tab=true: hides ALL group members (including active)
+            //    and paints crisp TEXT_PRIMARY outer ring + TAB_ACCENT left cue.
+            let cap_active = Rc::new(RefCell::new(Captured::default()));
+            let groups_active = vec![TabGroupView {
+                id: gid,
+                name: "Prod".to_string(),
+                color: TabColor::Green,
+                collapsed: true,
+                tab_count: 2,
+                contains_active_tab: true,
+            }];
+            let (target_active, _ctx) = render_with_pointer(
+                cap_active.clone(),
+                make_tabs(true),
+                groups_active,
+                expanded_rail,
+                None,
+            );
+            let ca = cap_active.borrow();
+            assert_eq!(
+                ca.tab_rects.len(),
+                1,
+                "expanded_rail={expanded_rail}: collapsed group must hide active member tab too"
+            );
+            assert_eq!(ca.tab_rects[0].0, TabId(3));
+            let hdr = ca.group_header_canvas_rects[0].1;
+            let snap_a = target_active.snapshot();
+            let top_border = Rect::new(hdr.x + 6.0, hdr.y, hdr.w - 12.0, 2.0);
+            let bottom_border = Rect::new(hdr.x + 6.0, hdr.bottom() - 2.0, hdr.w - 12.0, 2.0);
+            let left_cue = Rect::new(hdr.x + 1.5, hdr.y + 6.0, 4.0, hdr.h - 12.0);
+            assert!(
+                count_near(snap_a, top_border, ChromeColors::TEXT_PRIMARY, 28) >= 12,
+                "expanded_rail={expanded_rail}: collapsed active group header must paint crisp top border"
+            );
+            assert!(
+                count_near(snap_a, bottom_border, ChromeColors::TEXT_PRIMARY, 28) >= 12,
+                "expanded_rail={expanded_rail}: collapsed active group header must paint crisp bottom border"
+            );
+            assert!(
+                count_near(snap_a, left_cue, ChromeColors::TAB_ACCENT, 28) >= 12,
+                "expanded_rail={expanded_rail}: collapsed active group header must paint left active accent cue"
+            );
+
+            // 2. Collapsed + contains_active_tab=false: no bright active border or accent cue.
+            let cap_inactive = Rc::new(RefCell::new(Captured::default()));
+            let groups_inactive = vec![TabGroupView {
+                id: gid,
+                name: "Prod".to_string(),
+                color: TabColor::Green,
+                collapsed: true,
+                tab_count: 2,
+                contains_active_tab: false,
+            }];
+            let (target_inactive, _ctx2) = render_with_pointer(
+                cap_inactive.clone(),
+                make_tabs(true),
+                groups_inactive,
+                expanded_rail,
+                None,
+            );
+            let snap_i = target_inactive.snapshot();
+            assert_eq!(
+                count_near(snap_i, top_border, ChromeColors::TEXT_PRIMARY, 28),
+                0,
+                "expanded_rail={expanded_rail}: collapsed inactive group header must not paint active ring"
+            );
+            assert_eq!(
+                count_near(snap_i, left_cue, ChromeColors::TAB_ACCENT, 28),
+                0,
+                "expanded_rail={expanded_rail}: collapsed inactive group header must not paint active accent cue"
+            );
+
+            // 3. Expanded + contains_active_tab=true: active tab is visible, so group header has no active ring.
+            let cap_exp = Rc::new(RefCell::new(Captured::default()));
+            let groups_exp = vec![TabGroupView {
+                id: gid,
+                name: "Prod".to_string(),
+                color: TabColor::Green,
+                collapsed: false,
+                tab_count: 2,
+                contains_active_tab: true,
+            }];
+            let (target_exp, _ctx3) = render_with_pointer(
+                cap_exp.clone(),
+                make_tabs(false),
+                groups_exp,
+                expanded_rail,
+                None,
+            );
+            assert_eq!(cap_exp.borrow().tab_rects.len(), 3);
+            assert_eq!(
+                count_near(
+                    target_exp.snapshot(),
+                    top_border,
+                    ChromeColors::TEXT_PRIMARY,
+                    28
+                ),
+                0,
+                "expanded_rail={expanded_rail}: expanded group header must not paint collapsed-active ring"
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_vertical_rail_live_drag_insertion_bar_switches_between_group_color_and_neutral() {
+        struct DragRailHarness {
+            tabs: Vec<TabItemView>,
+            groups: Vec<TabGroupView>,
+            tab_rects: Vec<(TabId, Rect)>,
+            group_rects: Vec<(TabGroupId, Rect)>,
+            shell: ShellProfile,
+        }
+
+        impl App for DragRailHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    let drag_ctx = TitlebarDragContext {
+                        prev_tab_rects: &self.tab_rects,
+                        prev_group_rects: &self.group_rects,
+                        ..Default::default()
+                    };
+                    let out = render_vertical_rail(
+                        ui,
+                        &self.tabs,
+                        &self.groups,
+                        false,
+                        true,
+                        false,
+                        &drag_ctx,
+                        std::slice::from_ref(&self.shell),
+                        &self.shell,
+                        &[],
+                    );
+                    self.tab_rects = out.tab_rects;
+                    self.group_rects = out.group_rects;
+                });
+            }
+        }
+
+        let gid = TabGroupId(5);
+        let group_color = Color::hex(TabColor::Green.hex());
+        let u0 = make_tab(1, "Shell", true);
+        let mut g0 = make_tab(2, "API", false);
+        g0.group_id = Some(gid);
+        let u1 = make_tab(3, "Logs", false);
+
+        let mut app = DragRailHarness {
+            tabs: vec![u0, g0, u1],
+            groups: vec![TabGroupView {
+                id: gid,
+                name: "Prod".to_string(),
+                color: TabColor::Green,
+                collapsed: false,
+                tab_count: 1,
+                contains_active_tab: false,
+            }],
+            tab_rects: Vec::new(),
+            group_rects: Vec::new(),
+            shell: shell(),
+        };
+        let mut target = Offscreen::new(400.0, 420.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        let ru0 = app.tab_rects[0].1;
+        let rg0 = app.tab_rects[1].1;
+        let ru1 = app.tab_rects[2].1;
+
+        // Grab u0 and drag into bottom half of 1-tab group member g0 -> green bottom bar on g0!
+        ctx.input.pointer = Some((ru0.x + 60.0, ru0.y + ru0.h * 0.5));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+
+        ctx.input.pointer = Some((rg0.x + 60.0, rg0.y + rg0.h * 0.75));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let g0_bottom_bar = Rect::new(rg0.x + 4.0, rg0.bottom() - 3.0, rg0.w - 8.0, 4.0);
+        assert!(
+            count_near(target.snapshot(), g0_bottom_bar, group_color, 28) >= 40,
+            "dragging into 1-tab vertical group bottom half must paint bar in group color"
+        );
+
+        // Move past g0 onto u1's top half -> immediately switches to neutral TAB_ACCENT on u1's top edge!
+        ctx.input.pointer = Some((ru1.x + 60.0, ru1.y + 6.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let u1_top_bar = Rect::new(ru1.x + 4.0, ru1.y, ru1.w - 8.0, 4.0);
+        assert!(
+            count_near(target.snapshot(), u1_top_bar, ChromeColors::TAB_ACCENT, 28) >= 40,
+            "moving outside vertical group into ungrouped space must switch bar to neutral TAB_ACCENT"
+        );
+        assert_eq!(
+            count_near(target.snapshot(), u1_top_bar, group_color, 28),
+            0,
+            "neutral ungrouped vertical bar must not keep group color"
+        );
+
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
     }
 }
