@@ -30,60 +30,43 @@ const GROUP_PILL_HEIGHT: f32 = 24.0;
 const GROUP_PILL_PAD_X: f32 = 8.0;
 const GROUP_PILL_MIN_WIDTH: f32 = 24.0;
 const GROUP_PILL_MAX_WIDTH: f32 = 132.0;
-const GROUP_BADGE_GAP: f32 = 5.0;
-const GROUP_BADGE_MIN_WIDTH: f32 = 16.0;
-const GROUP_BADGE_HEIGHT: f32 = 16.0;
-const GROUP_BADGE_PAD_X: f32 = 8.0;
-const GROUP_BADGE_RIGHT_PAD: f32 = 4.0;
 const GROUP_EMPTY_DOT_SIZE: f32 = 8.0;
-const GROUP_EMPTY_COLLAPSED_DOT_SIZE: f32 = 7.0;
-const GROUP_EMPTY_COLLAPSED_PAD_X: f32 = 7.0;
-const GROUP_EMPTY_COLLAPSED_GAP: f32 = 4.0;
+const GROUP_COLLAPSED_FONT_SIZES: [f32; 3] = [11.0, 9.5, 8.5];
 
 #[inline]
 fn label_font() -> Font {
     Font::ui(11.5)
 }
 
-#[inline]
-fn badge_font() -> Font {
-    Font::ui(10.5)
+/// Up to 2 uppercased Unicode characters used inside a collapsed horizontal group badge.
+pub(crate) fn collapsed_group_initials(name: &str) -> String {
+    name.trim()
+        .chars()
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
 }
 
 /// Exact width for a horizontal Edge-style group pill measured against the active font,
 /// keeping horizontal tab-strip budgeting tight and symmetric.
+///
+/// Collapsed groups collapse to a 1:1 square (`GROUP_PILL_HEIGHT` x `GROUP_PILL_HEIGHT`);
+/// expanded groups size tightly to their full measured label.
 pub(crate) fn measure_group_pill_width(
     group: &TabGroupView,
     mut measure: impl FnMut(Font, &str) -> f32,
 ) -> f32 {
+    if group.collapsed {
+        return GROUP_PILL_HEIGHT;
+    }
     let trimmed = group.name.trim();
     if trimmed.is_empty() {
-        if group.collapsed {
-            let count_str = group.tab_count.to_string();
-            let cw = measure(label_font(), &count_str);
-            (GROUP_EMPTY_COLLAPSED_PAD_X * 2.0
-                + GROUP_EMPTY_COLLAPSED_DOT_SIZE
-                + GROUP_EMPTY_COLLAPSED_GAP
-                + cw)
-                .ceil()
-                .clamp(34.0, GROUP_PILL_MAX_WIDTH)
-        } else {
-            GROUP_PILL_MIN_WIDTH
-        }
+        GROUP_PILL_MIN_WIDTH
     } else {
         let text_w = measure(label_font(), trimmed);
-        if group.collapsed {
-            let count_str = group.tab_count.to_string();
-            let cw = measure(badge_font(), &count_str);
-            let badge_w = (cw + GROUP_BADGE_PAD_X).max(GROUP_BADGE_MIN_WIDTH);
-            (GROUP_PILL_PAD_X + text_w + GROUP_BADGE_GAP + badge_w + GROUP_BADGE_RIGHT_PAD)
-                .ceil()
-                .clamp(GROUP_PILL_MIN_WIDTH, GROUP_PILL_MAX_WIDTH)
-        } else {
-            (text_w + GROUP_PILL_PAD_X * 2.0)
-                .ceil()
-                .clamp(GROUP_PILL_MIN_WIDTH, GROUP_PILL_MAX_WIDTH)
-        }
+        (text_w + GROUP_PILL_PAD_X * 2.0)
+            .ceil()
+            .clamp(GROUP_PILL_MIN_WIDTH, GROUP_PILL_MAX_WIDTH)
     }
 }
 
@@ -106,6 +89,7 @@ pub(crate) fn render_horizontal_group_pill(
     let group_color = Color::hex(group.color.hex());
     let fg_color = group_pill_text_color(group.color);
     let trimmed_name = group.name.trim().to_string();
+    let initials = collapsed_group_initials(&trimmed_name);
     let collapsed = group.collapsed;
     let tab_count = group.tab_count;
     let contains_active = group.contains_active;
@@ -141,35 +125,16 @@ pub(crate) fn render_horizontal_group_pill(
                 p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, fill);
             }
 
-            let font = label_font();
-            if trimmed_name.is_empty() {
-                if collapsed {
-                    // Compact centered dot + count inside the colored pill.
-                    let count_str = tab_count.to_string();
-                    let cw = p.measure(font, &count_str);
-                    let content_w = GROUP_EMPTY_COLLAPSED_DOT_SIZE + GROUP_EMPTY_COLLAPSED_GAP + cw;
-                    let start_x = ((w - content_w) * 0.5).max(GROUP_EMPTY_COLLAPSED_PAD_X);
-                    p.rounded(
-                        Rect::new(
-                            start_x,
-                            (h - GROUP_EMPTY_COLLAPSED_DOT_SIZE) * 0.5,
-                            GROUP_EMPTY_COLLAPSED_DOT_SIZE,
-                            GROUP_EMPTY_COLLAPSED_DOT_SIZE,
-                        ),
-                        GROUP_EMPTY_COLLAPSED_DOT_SIZE * 0.5,
-                        fg_color.alpha(0.9),
-                    );
-                    p.text(
-                        font,
-                        (
-                            start_x + GROUP_EMPTY_COLLAPSED_DOT_SIZE + GROUP_EMPTY_COLLAPSED_GAP,
-                            (h - 14.0) * 0.5,
-                        ),
-                        &count_str,
-                        fg_color,
-                    );
+            if collapsed {
+                let badge_text = if !initials.is_empty() {
+                    initials.clone()
+                } else if tab_count > 0 {
+                    tab_count.to_string()
                 } else {
-                    // Clean minimalist Edge colored dot pill.
+                    String::new()
+                };
+
+                if badge_text.is_empty() {
                     p.rounded(
                         Rect::new(
                             (w - GROUP_EMPTY_DOT_SIZE) * 0.5,
@@ -180,32 +145,35 @@ pub(crate) fn render_horizontal_group_pill(
                         GROUP_EMPTY_DOT_SIZE * 0.5,
                         fg_color.alpha(0.9),
                     );
+                } else {
+                    let max_text_w = (w - 4.0).max(8.0);
+                    let mut chosen_font = Font::ui(GROUP_COLLAPSED_FONT_SIZES[0]).bold();
+                    let mut chosen_w = p.measure(chosen_font, &badge_text);
+                    for &size in &GROUP_COLLAPSED_FONT_SIZES[1..] {
+                        if chosen_w <= max_text_w {
+                            break;
+                        }
+                        chosen_font = Font::ui(size).bold();
+                        chosen_w = p.measure(chosen_font, &badge_text);
+                    }
+                    let text_x = (w - chosen_w) * 0.5;
+                    let text_y = (h - chosen_font.size * 1.2) * 0.5;
+                    p.text(chosen_font, (text_x, text_y), &badge_text, fg_color);
                 }
-            } else if collapsed {
-                let count_str = tab_count.to_string();
-                let b_font = badge_font();
-                let cw = p.measure(b_font, &count_str);
-                let bw = (cw + GROUP_BADGE_PAD_X).max(GROUP_BADGE_MIN_WIDTH);
-                let bx = w - bw - GROUP_BADGE_RIGHT_PAD;
-                let by = (h - GROUP_BADGE_HEIGHT) * 0.5;
-                let avail = (bx - GROUP_BADGE_GAP - GROUP_PILL_PAD_X).max(8.0);
-                let label = truncate_for_width(&trimmed_name, avail, |s| p.measure(font, s));
-                let label_w = p.measure(font, &label);
-                let text_x = GROUP_PILL_PAD_X + ((avail - label_w) * 0.5).max(0.0);
-                p.text(font, (text_x, (h - 14.0) * 0.5), &label, fg_color);
-
+            } else if trimmed_name.is_empty() {
+                // Clean minimalist Edge colored dot pill.
                 p.rounded(
-                    Rect::new(bx, by, bw, GROUP_BADGE_HEIGHT),
-                    4.0,
-                    fg_color.alpha(0.18),
-                );
-                p.text(
-                    b_font,
-                    (bx + (bw - cw) * 0.5, by + (GROUP_BADGE_HEIGHT - 12.5) * 0.5),
-                    &count_str,
-                    fg_color,
+                    Rect::new(
+                        (w - GROUP_EMPTY_DOT_SIZE) * 0.5,
+                        (h - GROUP_EMPTY_DOT_SIZE) * 0.5,
+                        GROUP_EMPTY_DOT_SIZE,
+                        GROUP_EMPTY_DOT_SIZE,
+                    ),
+                    GROUP_EMPTY_DOT_SIZE * 0.5,
+                    fg_color.alpha(0.9),
                 );
             } else {
+                let font = label_font();
                 let avail = (w - GROUP_PILL_PAD_X * 2.0).max(8.0);
                 let label = truncate_for_width(&trimmed_name, avail, |s| p.measure(font, s));
                 let label_w = p.measure(font, &label);
@@ -318,19 +286,25 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_group_initials_extracts_up_to_two_uppercased_chars() {
+        assert_eq!(collapsed_group_initials("ssh"), "SS");
+        assert_eq!(collapsed_group_initials("  prod-db  "), "PR");
+        assert_eq!(collapsed_group_initials("a"), "A");
+        assert_eq!(collapsed_group_initials("工作"), "工作");
+        assert_eq!(collapsed_group_initials("工作组"), "工作");
+        assert_eq!(collapsed_group_initials(""), "");
+        assert_eq!(collapsed_group_initials("   \t  "), "");
+    }
+
+    #[test]
     fn pill_width_tracks_measured_text_and_collapse_state() {
         let measure = |font: Font, text: &str| -> f32 {
-            let scale = if (font.size - 10.5).abs() < 0.1 {
-                5.5
-            } else {
-                1.0
-            };
             if (font.size - 11.5).abs() < 0.1 {
                 text.chars()
                     .map(|c| if c.is_ascii() { 5.5 } else { 11.5 })
                     .sum()
             } else {
-                text.chars().count() as f32 * scale
+                text.chars().count() as f32 * 5.5
             }
         };
 
@@ -338,14 +312,25 @@ mod tests {
         // 3 * 5.5 = 16.5 text + 16.0 padding = 32.5 -> 33.0 (much tighter than old 44.0).
         assert_eq!(ssh_expanded, 33.0);
 
-        let ssh_collapsed = measure_group_pill_width(&make_group("ssh", true, 2), measure);
-        assert!(ssh_collapsed > ssh_expanded);
+        // Collapsed groups always shrink to a 1:1 square (24x24) regardless of name or count.
+        assert_eq!(
+            measure_group_pill_width(&make_group("ssh", true, 2), measure),
+            GROUP_PILL_HEIGHT
+        );
+        assert_eq!(
+            measure_group_pill_width(
+                &make_group("VeryLongProductionClusterGroup", true, 18),
+                measure
+            ),
+            GROUP_PILL_HEIGHT
+        );
+        assert_eq!(
+            measure_group_pill_width(&make_group("   ", true, 3), measure),
+            GROUP_PILL_HEIGHT
+        );
 
         let empty_expanded = measure_group_pill_width(&make_group("", false, 2), measure);
         assert_eq!(empty_expanded, 24.0);
-
-        let empty_collapsed = measure_group_pill_width(&make_group("   ", true, 2), measure);
-        assert!(empty_collapsed > empty_expanded);
 
         let cjk_expanded = measure_group_pill_width(&make_group("生产", false, 2), measure);
         // 2 * 11.5 = 23.0 + 16.0 = 39.0.
@@ -450,24 +435,90 @@ mod tests {
             app.measured_text_w
         );
 
-        // 2. Verify single-char, CJK, empty, collapsed, and long truncated variants render cleanly.
+        // 2. Collapsed "ssh" renders as a 1:1 square (24x24) with centered "SS" initials.
+        app.group = make_group("ssh", true, 3);
+        ctx.frame(&mut target, &mut app);
+        let sq = app.pill_rect;
+        assert_eq!(sq.w, GROUP_PILL_HEIGHT);
+        assert_eq!(sq.h, GROUP_PILL_HEIGHT);
+        assert_eq!(sq.w, sq.h);
+
+        let snap_sq = target.snapshot();
+        let sx0 = sq.x.round() as usize;
+        let sx1 = sq.right().round() as usize;
+        let sy0 = sq.y.round() as usize + 5;
+        let sy1 = sq.bottom().round() as usize - 5;
+        let mut sq_min_x = usize::MAX;
+        let mut sq_max_x = 0usize;
+        for y in sy0..sy1 {
+            for x in sx0..sx1 {
+                if is_foreground_glyph_pixel(snap_sq.pixels[y * snap_sq.width as usize + x]) {
+                    sq_min_x = sq_min_x.min(x);
+                    sq_max_x = sq_max_x.max(x);
+                }
+            }
+        }
+        assert!(
+            sq_min_x < sq_max_x && sq_min_x > sx0 && sq_max_x < sx1 - 1,
+            "collapsed 'SS' square should render centered glyph pixels inside [{sx0}..{sx1}), got {sq_min_x}..{sq_max_x}"
+        );
+        let sq_left = sq_min_x - sx0;
+        let sq_right = (sx1 - 1) - sq_max_x;
+        assert!(
+            sq_left.abs_diff(sq_right) <= 2,
+            "collapsed 'SS' initials should be horizontally centered: left={sq_left}px right={sq_right}px"
+        );
+
+        // Verify collapsed "ssh" matches collapsed "SS" pixel-for-pixel (proving "SS" is painted).
+        let ssh_sq_pixels: Vec<u32> = ((sq.y.round() as usize)..(sq.bottom().round() as usize))
+            .flat_map(|y| {
+                let row = y * snap_sq.width as usize;
+                snap_sq.pixels[row + sx0..row + sx1].iter().copied()
+            })
+            .collect();
+        app.group = make_group("SS", true, 3);
+        ctx.frame(&mut target, &mut app);
+        let snap_explicit = target.snapshot();
+        let explicit_sq_pixels: Vec<u32> = ((sq.y.round() as usize)
+            ..(sq.bottom().round() as usize))
+            .flat_map(|y| {
+                let row = y * snap_explicit.width as usize;
+                snap_explicit.pixels[row + sx0..row + sx1].iter().copied()
+            })
+            .collect();
+        assert_eq!(
+            ssh_sq_pixels, explicit_sq_pixels,
+            "collapsed 'ssh' square must render identically to 'SS'"
+        );
+
+        // 3. Verify 1-char, CJK, empty (with count and 0 count), and long variants.
         for (name, collapsed, count) in [
             ("a", false, 1),
-            ("ssh", true, 3),
+            ("a", true, 1),
             ("生产", false, 2),
             ("生产", true, 12),
             ("", false, 2),
-            ("", true, 4),
+            ("", true, 3),
+            ("", true, 0),
             ("VeryLongProductionClusterGroup", false, 5),
             ("VeryLongProductionClusterGroup", true, 5),
         ] {
             app.group = make_group(name, collapsed, count);
             ctx.frame(&mut target, &mut app);
-            assert!(
-                app.pill_rect.w >= GROUP_PILL_MIN_WIDTH && app.pill_rect.w <= GROUP_PILL_MAX_WIDTH,
-                "variant ({name:?}, collapsed={collapsed}) rect {:?} out of bounds",
-                app.pill_rect
-            );
+            if collapsed {
+                assert_eq!(
+                    (app.pill_rect.w, app.pill_rect.h),
+                    (GROUP_PILL_HEIGHT, GROUP_PILL_HEIGHT),
+                    "collapsed variant ({name:?}, count={count}) must be 1:1 square"
+                );
+            } else {
+                assert!(
+                    app.pill_rect.w >= GROUP_PILL_MIN_WIDTH
+                        && app.pill_rect.w <= GROUP_PILL_MAX_WIDTH,
+                    "expanded variant ({name:?}) rect {:?} out of bounds",
+                    app.pill_rect
+                );
+            }
         }
     }
 }

@@ -1523,7 +1523,7 @@ mod tests {
         let cx = pill_rect.x + pill_rect.w * 0.5;
         let cy = pill_rect.y + pill_rect.h * 0.5;
 
-        // Left-click pill -> ToggleGroupCollapsed(gid).
+        // Left-click expanded pill -> ToggleGroupCollapsed(gid), collapsing it to 24x24 square.
         ctx.input.pointer = Some((cx, cy));
         ctx.input.pressed = true;
         ctx.input.down = true;
@@ -1541,15 +1541,42 @@ mod tests {
             app.actions
         );
 
-        // Right-click pill -> click first menu item ("Rename Group…") -> RequestEditGroup(gid).
+        app.groups[0].collapsed = true;
         app.actions.clear();
-        ctx.input.pointer = Some((cx, cy));
+        ctx.frame(&mut target, &mut app);
+        let collapsed_rect = app.group_rects[0].1;
+        assert_eq!(collapsed_rect.w, 24.0);
+        assert_eq!(collapsed_rect.h, 24.0);
+        let ccx = collapsed_rect.x + collapsed_rect.w * 0.5;
+        let ccy = collapsed_rect.y + collapsed_rect.h * 0.5;
+
+        // Left-click collapsed 24x24 square -> ToggleGroupCollapsed(gid) to expand.
+        ctx.input.pointer = Some((ccx, ccy));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, TitlebarAction::ToggleGroupCollapsed(id) if *id == gid)),
+            "clicking collapsed 24x24 group square should emit ToggleGroupCollapsed, got {:?}",
+            app.actions
+        );
+
+        // Right-click collapsed square -> click first menu item ("Rename Group…") -> RequestEditGroup(gid).
+        app.actions.clear();
+        ctx.input.pointer = Some((ccx, ccy));
         ctx.input.secondary = true;
         ctx.frame(&mut target, &mut app);
         ctx.input.secondary = false;
         ctx.frame(&mut target, &mut app);
 
-        ctx.input.pointer = Some((cx + 30.0, cy + 16.0));
+        ctx.input.pointer = Some((ccx + 30.0, ccy + 16.0));
         ctx.input.pressed = true;
         ctx.input.down = true;
         ctx.frame(&mut target, &mut app);
