@@ -13,6 +13,7 @@ mod shortcuts;
 mod viewport;
 
 use std::collections::HashMap;
+#[cfg(not(test))]
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use crate::profile::{
 };
 use crate::session::ssh::HostKeyStore;
 use crate::session::{ShellProfile, default_local_shell, detect_local_shells};
+use crate::settings::{AppSettings, SettingsStore};
 use crate::tabs::{PaneId, TabGroupId, TabId, TabManager};
 use crate::terminal::palette::TerminalPalette;
 use crate::ui::notifications::NotificationCenter;
@@ -35,13 +37,29 @@ use crate::ui::titlebar::{
 use self::chrome::DragHoverRaiseState;
 use self::overlays::OverlayState;
 use self::session_ops::FileHostKeyStore;
-use self::viewport::{DEFAULT_FONT_SIZE, TERMINAL_AREA_TAG, ViewportState};
+use self::viewport::{TERMINAL_AREA_TAG, ViewportState};
+
+fn resolve_default_shell(
+    available_shells: &[ShellProfile],
+    preferred_id: Option<&str>,
+) -> ShellProfile {
+    if let Some(id) = preferred_id
+        && let Some(found) = available_shells.iter().find(|s| s.id == id)
+    {
+        return found.clone();
+    }
+    available_shells
+        .first()
+        .cloned()
+        .unwrap_or_else(default_local_shell)
+}
 
 /// Process-wide services shared across windows.
 struct AppServices {
     runtime: Arc<tokio::runtime::Runtime>,
     available_shells: Vec<ShellProfile>,
     default_shell: ShellProfile,
+    settings_store: SettingsStore,
     profile_store: ProfileStore,
     credentials: Arc<dyn CredentialStore>,
     host_keys: Arc<dyn HostKeyStore>,
@@ -50,6 +68,17 @@ struct AppServices {
 
 impl AppServices {
     fn new() -> Self {
+        #[cfg(not(test))]
+        {
+            Self::from_settings_store(SettingsStore::load_default())
+        }
+        #[cfg(test)]
+        {
+            Self::from_settings_store(SettingsStore::in_memory())
+        }
+    }
+
+    fn from_settings_store(settings_store: SettingsStore) -> Self {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -60,15 +89,32 @@ impl AppServices {
         );
 
         let available_shells = detect_local_shells();
-        let default_shell = available_shells
-            .first()
-            .cloned()
-            .unwrap_or_else(default_local_shell);
+        let default_shell = resolve_default_shell(
+            &available_shells,
+            settings_store.settings().default_shell_id.as_deref(),
+        );
 
-        let profile_store = ProfileStore::load(ProfileStore::default_config_path());
-        let credentials: Arc<dyn CredentialStore> = Arc::new(KeyringCredentialStore::default());
-        let known_hosts_path =
-            default_known_hosts_path().unwrap_or_else(|| PathBuf::from("known_hosts"));
+        #[cfg(not(test))]
+        let (profile_store, credentials, known_hosts_path) = {
+            let profile_store = ProfileStore::load(ProfileStore::default_config_path());
+            let credentials: Arc<dyn CredentialStore> = Arc::new(KeyringCredentialStore::default());
+            let known_hosts_path =
+                default_known_hosts_path().unwrap_or_else(|| PathBuf::from("known_hosts"));
+            (profile_store, credentials, known_hosts_path)
+        };
+        #[cfg(test)]
+        let (profile_store, credentials, known_hosts_path) = {
+            let _ = (KeyringCredentialStore::default, default_known_hosts_path);
+            let profile_store = ProfileStore::load(
+                std::env::temp_dir()
+                    .join(format!("termc-test-profiles-{}.toml", std::process::id())),
+            );
+            let credentials: Arc<dyn CredentialStore> =
+                Arc::new(crate::profile::MemoryCredentialStore::default());
+            let known_hosts_path =
+                std::env::temp_dir().join(format!("termc-test-known-hosts-{}", std::process::id()));
+            (profile_store, credentials, known_hosts_path)
+        };
         let host_keys: Arc<dyn HostKeyStore> = Arc::new(FileHostKeyStore::new(known_hosts_path));
         let app_icon = crate::load_app_icon();
 
@@ -76,11 +122,19 @@ impl AppServices {
             runtime,
             available_shells,
             default_shell,
+            settings_store,
             profile_store,
             credentials,
             host_keys,
             app_icon,
         }
+    }
+
+    fn sync_default_shell(&mut self) {
+        self.default_shell = resolve_default_shell(
+            &self.available_shells,
+            self.settings_store.settings().default_shell_id.as_deref(),
+        );
     }
 }
 
@@ -123,6 +177,7 @@ struct WindowState {
     spawn_error: Option<String>,
     palette: TerminalPalette,
     font_size: f32,
+    cursor_blink: bool,
     initialized: bool,
     /// True once this window donated its final tab to another window and is
     /// waiting for CPUI to finish closing it.
@@ -152,6 +207,8 @@ struct WindowState {
     vertical_rail_rect: Option<Rect>,
     #[cfg(test)]
     vertical_rail_launcher_button_rect: Option<Rect>,
+    #[cfg(test)]
+    settings_button_rect: Rect,
     /// Exact pointer coordinates captured on mouse-down over a tab so
     /// single-tab window drags preserve the grab offset cleanly.
     pending_tab_grab: Option<(TabId, (f32, f32))>,
@@ -163,18 +220,19 @@ struct WindowState {
 }
 
 impl WindowState {
-    fn new(window_number: u64) -> Self {
+    fn new(window_number: u64, settings: &AppSettings) -> Self {
         Self {
             window_number,
             tabs: TabManager::new(),
             sftp_states: HashMap::new(),
             spawn_error: None,
             palette: TerminalPalette::default(),
-            font_size: DEFAULT_FONT_SIZE,
+            font_size: settings.font_size,
+            cursor_blink: settings.cursor_blink,
             initialized: false,
             closing_after_transfer: false,
-            vertical_tabs: false,
-            vertical_rail_collapsed: false,
+            vertical_tabs: settings.default_vertical_tabs,
+            vertical_rail_collapsed: settings.default_vertical_rail_collapsed,
             vertical_rail_hover_peek: false,
             vertical_rail_expanded_menu_open: false,
             vertical_rail_peek_suppressed: false,
@@ -185,6 +243,8 @@ impl WindowState {
             vertical_rail_rect: None,
             #[cfg(test)]
             vertical_rail_launcher_button_rect: None,
+            #[cfg(test)]
+            settings_button_rect: Rect::default(),
             pending_tab_grab: None,
             geometry: WindowGeometry::default(),
             notifications: NotificationCenter::new(),
@@ -249,10 +309,20 @@ pub struct TermcApp {
 
 impl TermcApp {
     pub fn new() -> Self {
+        Self::from_services(AppServices::new())
+    }
+
+    #[cfg(test)]
+    fn new_with_settings_store(settings_store: SettingsStore) -> Self {
+        Self::from_services(AppServices::from_settings_store(settings_store))
+    }
+
+    fn from_services(services: AppServices) -> Self {
+        let initial_window = WindowState::new(1, services.settings_store.settings());
         Self {
-            services: AppServices::new(),
+            services,
             active_window: Window::MAIN,
-            window: WindowState::new(1),
+            window: initial_window,
             inactive_windows: HashMap::new(),
             next_window_id: 2,
             z_order_seq: 0,
@@ -272,7 +342,7 @@ impl TermcApp {
         let next_state = self.inactive_windows.remove(&target).unwrap_or_else(|| {
             let num = self.next_window_id;
             self.next_window_id += 1;
-            WindowState::new(num)
+            WindowState::new(num, self.services.settings_store.settings())
         });
         let prev_state = std::mem::replace(&mut self.window, next_state);
         let prev_window = std::mem::replace(&mut self.active_window, target);
@@ -449,7 +519,13 @@ impl App for TermcApp {
             .bg(self.window.palette.background)
             .children_with_response(|ui| {
                 self.render_top_titlebar(ui);
-                if self.window.vertical_tabs {
+                if self.window.overlays.settings.open {
+                    self.window.vertical_rail_hover_peek = false;
+                    self.window.vertical_rail_expanded_menu_open = false;
+                    self.window.vertical_rail_peek_suppressed = false;
+                    self.sync_terminal_blur_for_settings();
+                    self.render_settings_workspace(ui);
+                } else if self.window.vertical_tabs {
                     self.sync_vertical_rail_hover_peek(ui);
                     let is_peek_overlay =
                         self.window.vertical_rail_collapsed && self.window.vertical_rail_hover_peek;
@@ -525,9 +601,19 @@ mod tests {
         assert_eq!(app.window.tabs.len(), 2);
         assert_eq!(app.window.tabs.active_index(), 1);
 
-        // Open SSH Profiles sheet via Ctrl+Shift+P and render a frame cleanly.
+        // Open Settings directly to SSH Profiles via Ctrl+Shift+P and render cleanly.
         ctx.input.push_shortcut(Shortcut::command('p').shift());
         ctx.frame(&mut target, &mut app);
+        assert!(app.window.overlays.settings.open);
+        assert_eq!(
+            app.window.overlays.settings.active_category,
+            crate::ui::settings::SettingsCategory::Profiles
+        );
+
+        // Close Settings via Ctrl+, before testing tab switching shortcuts.
+        ctx.input.push_shortcut(Shortcut::command(','));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.overlays.settings.open);
 
         // Switch back to Tab 1 via Ctrl+1.
         ctx.input.push_shortcut(Shortcut::new('1').ctrl());
@@ -1201,7 +1287,7 @@ mod tests {
 
         // Window 2 at (900, 0) size (800, 600): Tab C + Tab D.
         let win2 = Window::named(("termc-window", 2u64));
-        let mut state2 = WindowState::new(2);
+        let mut state2 = WindowState::new(2, &AppSettings::default());
         state2.initialized = true;
         let (backend_c, closes_c, _in_c) = TrackingBackend::new();
         let (backend_d, closes_d, _in_d) = TrackingBackend::new();
@@ -2728,7 +2814,7 @@ mod tests {
 
         // Window 2 at (500, 0) size (800, 600) — overlaps MAIN across x in [500, 800)!
         let win2 = Window::named(("termc-window", 2u64));
-        let mut state2 = WindowState::new(2);
+        let mut state2 = WindowState::new(2, &AppSettings::default());
         state2.initialized = true;
         let (bc, cc, _) = TrackingBackend::new();
         state2.tabs.add_tab(
@@ -2739,7 +2825,7 @@ mod tests {
 
         // Window 3 at (1000, 0) size (800, 600) — overlaps win2 across x in [1000, 1300)!
         let win3 = Window::named(("termc-window", 3u64));
-        let mut state3 = WindowState::new(3);
+        let mut state3 = WindowState::new(3, &AppSettings::default());
         state3.initialized = true;
         let (bd, cd, _) = TrackingBackend::new();
         state3.tabs.add_tab(
@@ -2891,7 +2977,7 @@ mod tests {
 
         // Overlapping win2 at (500, 0) size (800, 600).
         let win2 = Window::named(("termc-window", 2u64));
-        let mut state2 = WindowState::new(2);
+        let mut state2 = WindowState::new(2, &AppSettings::default());
         state2.initialized = true;
         let (bb, cb, _) = TrackingBackend::new();
         state2.tabs.add_tab(
@@ -3423,7 +3509,7 @@ mod tests {
 
         // Window 2: SSH D (SFTP closed, /opt/d).
         let win2 = Window::named(("termc-window", 2u64));
-        let mut state2 = WindowState::new(2);
+        let mut state2 = WindowState::new(2, &AppSettings::default());
         state2.initialized = true;
         let (bd, cd, _) = TrackingBackend::new();
         let tab_d = state2.tabs.add_ssh_tab(
@@ -3600,5 +3686,546 @@ mod tests {
         assert_eq!(cb.load(Ordering::SeqCst), 1);
         assert_eq!(cc.load(Ordering::SeqCst), 1);
         assert_eq!(cd.load(Ordering::SeqCst), 1);
+    }
+
+    fn click_point(ctx: &mut Context, target: &mut Offscreen, app: &mut TermcApp, x: f32, y: f32) {
+        ctx.input.pointer = Some((x, y));
+        ctx.frame(target, app);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(target, app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(target, app);
+        ctx.input.released = false;
+        ctx.frame(target, app);
+    }
+
+    fn click_rect(ctx: &mut Context, target: &mut Offscreen, app: &mut TermcApp, rect: Rect) {
+        click_point(
+            ctx,
+            target,
+            app,
+            rect.x + rect.w * 0.5,
+            rect.y + rect.h * 0.5,
+        );
+    }
+
+    #[test]
+    fn offscreen_settings_open_close_gear_button_ctrl_comma_esc_and_focus_isolation() {
+        use crate::session::{PtySize, SessionBackend, SessionEvent};
+        use crate::ui::settings::SettingsCategory;
+        use parking_lot::Mutex;
+
+        struct RecordingBackend {
+            written: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl SessionBackend for RecordingBackend {
+            fn write(&self, data: &[u8]) -> std::io::Result<()> {
+                self.written.lock().push(data.to_vec());
+                Ok(())
+            }
+            fn resize(&self, _size: PtySize) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn try_recv(&self) -> Option<SessionEvent> {
+                None
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn close(&self) {}
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let term = TerminalState::new(
+            "focus-test",
+            GridSize::new(80, 24),
+            Box::new(RecordingBackend {
+                written: Arc::clone(&written),
+            }),
+        );
+        app.window
+            .tabs
+            .add_tab(app.services.default_shell.clone(), term);
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.viewport.terminal_focused);
+        assert!(!app.window.overlays.settings.open);
+
+        // 1. Open Settings via Horizontal titlebar gear button.
+        let gear = app.window.settings_button_rect;
+        assert!(gear.w > 0.0 && gear.h > 0.0);
+        click_rect(&mut ctx, &mut target, &mut app, gear);
+        assert!(app.window.overlays.settings.open);
+        assert_eq!(
+            app.window.overlays.settings.active_category,
+            SettingsCategory::Appearance
+        );
+        assert!(!app.window.viewport.terminal_focused);
+
+        // Typing text and pressing keys while Settings is open must NOT leak to the PTY.
+        written.lock().clear();
+        ctx.input.text = "echo leaked".to_string();
+        ctx.input.push_shortcut(Shortcut::new(Key::Enter));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.text.clear();
+        assert!(
+            written.lock().is_empty(),
+            "terminal must receive zero keystrokes while Settings is open, got {:?}",
+            *written.lock()
+        );
+
+        // Switch to SFTP category, close via Esc, verify focus returns to terminal.
+        let sftp_cat = app
+            .window
+            .overlays
+            .settings
+            .category_rects
+            .iter()
+            .find(|(c, _)| *c == SettingsCategory::Sftp)
+            .map(|(_, r)| *r)
+            .expect("SFTP category rect");
+        click_rect(&mut ctx, &mut target, &mut app, sftp_cat);
+        assert_eq!(
+            app.window.overlays.settings.active_category,
+            SettingsCategory::Sftp
+        );
+
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.overlays.settings.open);
+        assert!(
+            app.window.viewport.terminal_focused,
+            "closing Settings must restore terminal focus"
+        );
+
+        // 2. Re-open with Ctrl+, -> remembers last active category (SFTP), then close with Ctrl+,.
+        ctx.input.push_shortcut(Shortcut::command(','));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.overlays.settings.open);
+        assert_eq!(
+            app.window.overlays.settings.active_category,
+            SettingsCategory::Sftp
+        );
+
+        ctx.input.push_shortcut(Shortcut::command(','));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.overlays.settings.open);
+        assert!(app.window.viewport.terminal_focused);
+
+        // 3. Switch to Vertical Tabs and toggle Settings via Vertical compact titlebar gear button.
+        app.window.vertical_tabs = true;
+        ctx.frame(&mut target, &mut app);
+        let vgear = app.window.settings_button_rect;
+        assert!(vgear.w > 0.0 && vgear.h > 0.0);
+        click_rect(&mut ctx, &mut target, &mut app, vgear);
+        assert!(app.window.overlays.settings.open);
+        click_rect(&mut ctx, &mut target, &mut app, vgear);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.overlays.settings.open);
+        assert!(app.window.viewport.terminal_focused);
+
+        app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_settings_ctrl_shift_p_profiles_search_inline_form_esc_guard() {
+        use crate::ui::settings::SettingsCategory;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.services
+            .profile_store
+            .upsert(make_test_ssh_profile("prod-1", "10.0.0.1"));
+        app.window.overlays.profile_panel.search_query = "stale-filter".to_string();
+        app.window.overlays.profile_panel.selected_group = Some("Missing".to_string());
+
+        let (b1, _, _) = TrackingBackend::new();
+        app.window.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("Local".to_string(), GridSize::new(80, 24), b1),
+        );
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+
+        // Ctrl+Shift+P opens Settings directly to Profiles, clears stale filters, focuses search.
+        ctx.input.push_shortcut(Shortcut::command('p').shift());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.overlays.settings.open);
+        assert_eq!(
+            app.window.overlays.settings.active_category,
+            SettingsCategory::Profiles
+        );
+        assert!(app.window.overlays.profile_panel.search_query.is_empty());
+        assert_eq!(app.window.overlays.profile_panel.selected_group, None);
+        assert!(app.window.overlays.profile_panel.search_was_focused);
+        assert!(!app.window.viewport.terminal_focused);
+
+        // Open inline New Profile form: pressing Esc must NOT close Settings while inside the form.
+        let new_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .new_profile_btn
+            .expect("new profile btn");
+        click_rect(&mut ctx, &mut target, &mut app, new_btn);
+        assert!(app.window.overlays.profile_panel.form.is_some());
+
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.window.overlays.settings.open,
+            "Esc must not close Settings while inside the inline profile form"
+        );
+        assert!(app.window.overlays.profile_panel.form.is_some());
+
+        // Dismiss form, then Esc closes Settings cleanly.
+        app.window.overlays.profile_panel.form = None;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.overlays.settings.open);
+
+        app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_settings_edit_live_apply_persistence_reload_and_save_error_notification() {
+        use crate::ui::settings::SettingsCategory;
+
+        let dir =
+            std::env::temp_dir().join(format!("termc_settings_app_persist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let settings_path = dir.join("settings.toml");
+
+        let mut app =
+            TermcApp::new_with_settings_store(SettingsStore::load_from(settings_path.clone()));
+        app.window.initialized = true;
+        let (b1, _, _) = TrackingBackend::new();
+        app.window.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("Local".to_string(), GridSize::new(80, 24), b1),
+        );
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+
+        // Open Settings (Appearance).
+        ctx.input.push_shortcut(Shortcut::command(','));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.overlays.settings.open);
+
+        // 1. Appearance: toggle Vertical Tabs and Collapse Vertical Rail.
+        let vert_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .vertical_tabs_btn
+            .expect("vertical btn");
+        click_rect(&mut ctx, &mut target, &mut app, vert_btn);
+        assert!(app.window.vertical_tabs);
+        assert!(app.services.settings_store.settings().default_vertical_tabs);
+
+        let collapse_sw = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .collapse_rail_switch
+            .expect("collapse switch");
+        click_rect(&mut ctx, &mut target, &mut app, collapse_sw);
+        assert!(app.window.vertical_rail_collapsed);
+        assert!(
+            app.services
+                .settings_store
+                .settings()
+                .default_vertical_rail_collapsed
+        );
+
+        // 2. Terminal: font +1, cursor blink off, scrollback 50000, default shell update.
+        let term_cat = app
+            .window
+            .overlays
+            .settings
+            .category_rects
+            .iter()
+            .find(|(c, _)| *c == SettingsCategory::Terminal)
+            .map(|(_, r)| *r)
+            .expect("Terminal category");
+        click_rect(&mut ctx, &mut target, &mut app, term_cat);
+
+        let plus_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .font_plus_btn
+            .expect("font plus");
+        click_rect(&mut ctx, &mut target, &mut app, plus_btn);
+        assert_eq!(app.window.font_size, 15.0);
+        assert_eq!(app.services.settings_store.settings().font_size, 15.0);
+
+        let blink_sw = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .cursor_blink_switch
+            .expect("cursor blink switch");
+        click_rect(&mut ctx, &mut target, &mut app, blink_sw);
+        assert!(!app.window.cursor_blink);
+        assert!(!app.services.settings_store.settings().cursor_blink);
+
+        let scroll_50k = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .scrollback_presets
+            .iter()
+            .find(|(n, _)| *n == 50_000)
+            .map(|(_, r)| *r)
+            .expect("50000 preset");
+        click_rect(&mut ctx, &mut target, &mut app, scroll_50k);
+        assert_eq!(
+            app.services.settings_store.settings().scrollback_lines,
+            50_000
+        );
+
+        let reset_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .font_reset_btn
+            .expect("font reset");
+        click_rect(&mut ctx, &mut target, &mut app, reset_btn);
+        assert_eq!(app.window.font_size, 14.0);
+        assert_eq!(app.services.settings_store.settings().font_size, 14.0);
+        // Set font to 16.0 so reload check verifies non-default font_size too.
+        click_rect(&mut ctx, &mut target, &mut app, plus_btn);
+        click_rect(&mut ctx, &mut target, &mut app, plus_btn);
+        assert_eq!(app.window.font_size, 16.0);
+
+        // Select second shell if available via Settings update path.
+        if let Some(alt_shell) = app.services.available_shells.get(1).cloned() {
+            app.update_settings(|s| s.default_shell_id = Some(alt_shell.id.clone()));
+            app.services.sync_default_shell();
+            assert_eq!(app.services.default_shell.id, alt_shell.id);
+        }
+
+        // 3. SFTP: toggle default show hidden files on.
+        let sftp_cat = app
+            .window
+            .overlays
+            .settings
+            .category_rects
+            .iter()
+            .find(|(c, _)| *c == SettingsCategory::Sftp)
+            .map(|(_, r)| *r)
+            .expect("SFTP category");
+        click_rect(&mut ctx, &mut target, &mut app, sftp_cat);
+        let hidden_sw = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .sftp_show_hidden_switch
+            .expect("sftp hidden switch");
+        click_rect(&mut ctx, &mut target, &mut app, hidden_sw);
+        assert!(app.services.settings_store.settings().sftp_show_hidden);
+
+        // 4. Reload a fresh TermcApp from settings.toml and verify initialization!
+        assert!(settings_path.exists());
+        let reloaded =
+            TermcApp::new_with_settings_store(SettingsStore::load_from(settings_path.clone()));
+        assert!(reloaded.window.vertical_tabs);
+        assert!(reloaded.window.vertical_rail_collapsed);
+        assert_eq!(reloaded.window.font_size, 16.0);
+        assert!(!reloaded.window.cursor_blink);
+        assert_eq!(
+            reloaded.services.settings_store.settings().scrollback_lines,
+            50_000
+        );
+        assert!(reloaded.services.settings_store.settings().sftp_show_hidden);
+        if let Some(alt_shell) = app.services.available_shells.get(1) {
+            assert_eq!(reloaded.services.default_shell.id, alt_shell.id);
+        }
+
+        // Verify newly initialized SFTP sidebar inherits sftp_show_hidden == true.
+        let mut reloaded = reloaded;
+        reloaded.window.initialized = true;
+        let (b_ssh, _, _) = TrackingBackend::new();
+        let ssh_tab = reloaded.window.tabs.add_ssh_tab(
+            make_test_ssh_profile("ssh-hidden", "10.0.0.9"),
+            TerminalState::new("SSH".to_string(), GridSize::new(80, 24), b_ssh),
+        );
+        assert!(reloaded.window.tabs.set_tab_sftp_open(ssh_tab, true));
+        let ssh_pane = reloaded.window.tabs.active_pane().unwrap().id;
+        ctx.frame(&mut target, &mut reloaded);
+        assert!(
+            reloaded.window.sftp_states[&ssh_pane].show_hidden,
+            "newly opened SFTP sidebar must inherit sftp_show_hidden from settings"
+        );
+        reloaded.window.tabs.close_all();
+
+        // 5. Save failure routes an error notification into NotificationCenter.
+        let blocker_file = dir.join("not_a_dir");
+        std::fs::write(&blocker_file, b"x").expect("write blocker file");
+        app.services.settings_store = SettingsStore::load_from(blocker_file.join("settings.toml"));
+        app.window.notifications.clear();
+        app.update_settings(|s| s.sftp_show_hidden = false);
+        assert_eq!(app.window.notifications.len(), 1);
+        assert_eq!(
+            app.window.notifications.items()[0].title,
+            "Settings Save Failed"
+        );
+
+        app.window.tabs.close_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_settings_profiles_create_search_connect_and_block_sftp_drops() {
+        use crate::profile::{MemoryCredentialStore, ProfileStore};
+        use crate::ui::settings::SettingsCategory;
+
+        let dir = std::env::temp_dir().join(format!(
+            "termc_settings_profiles_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let profiles_path = dir.join("profiles.toml");
+        let drop_file = dir.join("upload.txt");
+        std::fs::write(&drop_file, b"hello").expect("write drop file");
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.services.profile_store = ProfileStore::load(profiles_path.clone());
+        app.services.credentials = Arc::new(MemoryCredentialStore::default());
+
+        // Start on an SSH tab with SFTP open so we can verify inbound drops are blocked
+        // while Settings covers the workspace.
+        let (b_ssh, _, _) = TrackingBackend::new();
+        let ssh_tab = app.window.tabs.add_ssh_tab(
+            make_test_ssh_profile("existing-ssh", "10.0.0.5"),
+            TerminalState::new("SSH".to_string(), GridSize::new(80, 24), b_ssh),
+        );
+        assert!(app.window.tabs.set_tab_sftp_open(ssh_tab, true));
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        // Open Settings directly to Profiles via Ctrl+Shift+P.
+        ctx.input.push_shortcut(Shortcut::command('p').shift());
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.overlays.settings.open);
+        assert_eq!(
+            app.window.overlays.settings.active_category,
+            SettingsCategory::Profiles
+        );
+
+        // Drop a file over the old SFTP sidebar region while Settings is open -> must NOT trigger SFTP notice/error.
+        ctx.input.pointer = Some((950.0, 300.0));
+        ctx.input.dropped = vec![drop_file.clone()];
+        ctx.frame(&mut target, &mut app);
+        ctx.input.dropped.clear();
+        let pane_id = app.window.tabs.active_pane().unwrap().id;
+        assert!(
+            app.window.sftp_states[&pane_id].notice.is_none()
+                && app.window.sftp_states[&pane_id].error.is_none(),
+            "inbound SFTP file drops must be blocked while Settings is open"
+        );
+
+        // Click "+ New Profile", fill out form, click "Save Profile".
+        let new_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .new_profile_btn
+            .expect("new profile btn");
+        click_rect(&mut ctx, &mut target, &mut app, new_btn);
+        let form = app
+            .window
+            .overlays
+            .profile_panel
+            .form
+            .as_mut()
+            .expect("inline profile form");
+        form.name = "Staging Box".to_string();
+        form.group = "Staging".to_string();
+        form.host = "staging.internal".to_string();
+        form.port = "2222".to_string();
+        form.username = "deploy".to_string();
+        ctx.frame(&mut target, &mut app);
+
+        let save_rect = app
+            .window
+            .overlays
+            .profile_panel
+            .form
+            .as_ref()
+            .and_then(|f| f.save_btn_rect)
+            .expect("save btn rect");
+        click_rect(&mut ctx, &mut target, &mut app, save_rect);
+        assert!(app.window.overlays.profile_panel.form.is_none());
+        assert_eq!(app.services.profile_store.profiles().len(), 1);
+        assert!(profiles_path.exists());
+        let saved_id = app.services.profile_store.profiles()[0].id.clone();
+
+        // Filter search for "staging", verify Connect button is present, and click Connect.
+        app.window.overlays.profile_panel.search_query = "staging".to_string();
+        ctx.frame(&mut target, &mut app);
+        let connect_rect = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .profile_connect_btns
+            .iter()
+            .find(|(id, _)| id == &saved_id)
+            .map(|(_, r)| *r)
+            .expect("connect btn rect for Staging Box");
+        click_rect(&mut ctx, &mut target, &mut app, connect_rect);
+
+        // Connecting closes Settings and opens the secret prompt dialog (no password stored yet).
+        assert!(!app.window.overlays.settings.open);
+        assert!(
+            app.window.overlays.secret_prompt.is_some(),
+            "Connect on password profile without stored secret should open secret prompt"
+        );
+        assert_eq!(
+            app.window
+                .overlays
+                .secret_prompt
+                .as_ref()
+                .unwrap()
+                .profile
+                .host,
+            "staging.internal"
+        );
+
+        app.window.tabs.close_all();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

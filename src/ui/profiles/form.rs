@@ -8,7 +8,7 @@ use crate::profile::{SshAuthMethod, SshProfile};
 use crate::ui::ChromeColors;
 use crate::ui::profiles::ProfilePanelAction;
 
-pub(super) const KEY_FILE_DIALOG_KEY: &str = "ssh-private-key-file";
+pub(crate) const KEY_FILE_DIALOG_KEY: &str = "ssh-private-key-file";
 
 /// Editable form fields for creating or updating an [`SshProfile`].
 #[derive(Debug, Clone)]
@@ -27,6 +27,8 @@ pub struct ProfileFormState {
     pub secret: String,
     pub keepalive_secs: String,
     pub error: Option<String>,
+    #[cfg(test)]
+    pub save_btn_rect: Option<cpui::Rect>,
 }
 
 impl Default for ProfileFormState {
@@ -43,6 +45,8 @@ impl Default for ProfileFormState {
             secret: String::new(),
             keepalive_secs: "30".to_string(),
             error: None,
+            #[cfg(test)]
+            save_btn_rect: None,
         }
     }
 }
@@ -67,6 +71,8 @@ impl ProfileFormState {
             secret: String::new(),
             keepalive_secs: profile.keepalive_secs.to_string(),
             error: None,
+            #[cfg(test)]
+            save_btn_rect: None,
         }
     }
 
@@ -143,7 +149,7 @@ impl ProfileFormState {
     }
 }
 
-pub(super) fn render_profile_form(
+pub(crate) fn render_profile_form(
     ui: &mut Ui<'_>,
     form: &mut ProfileFormState,
     actions: &mut Vec<ProfilePanelAction>,
@@ -261,7 +267,12 @@ pub(super) fn render_profile_form(
         if ui.button("Cancel").outline().clicked() {
             close_form = true;
         }
-        if ui.button("Save Profile").primary().clicked() {
+        let save_resp = ui.button("Save Profile").primary().response();
+        #[cfg(test)]
+        {
+            form.save_btn_rect = Some(save_resp.rect());
+        }
+        if save_resp.clicked() {
             match form.validate() {
                 Ok((profile, secret)) => {
                     form.error = None;

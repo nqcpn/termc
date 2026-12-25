@@ -132,6 +132,7 @@ pub enum TitlebarAction {
     NewShellTab(ShellProfile),
     ConnectSshProfile(SshProfile),
     OpenProfilesManager,
+    ToggleSettings,
     Minimize,
     ToggleMaximize,
     RequestClose,
@@ -145,6 +146,8 @@ pub struct TitlebarOutput {
     pub tab_rects: Vec<(TabId, Rect)>,
     pub group_rects: Vec<(TabGroupId, Rect)>,
     pub pending_tab_grab: Option<(TabId, (f32, f32))>,
+    #[cfg(test)]
+    pub settings_button_rect: Rect,
 }
 
 /// Compute `(tab_width, tab_strip_width)` so tabs shrink gracefully as more are
@@ -174,13 +177,14 @@ fn compute_tab_layout(
 
 /// Render the top titlebar in either Horizontal Tabs mode (full tab strip with
 /// Edge-style group pills) or Vertical Tabs mode (compact titlebar with active
-/// tab title + Profiles/SFTP buttons + window controls).
+/// tab title + Settings/SFTP buttons + window controls).
 #[allow(clippy::too_many_arguments)]
 pub fn render_titlebar(
     ui: &mut Ui<'_>,
     tabs: &[TabItemView],
     groups: &[TabGroupView],
     vertical_tabs: bool,
+    settings_open: bool,
     sftp_open: bool,
     active_is_ssh: bool,
     drag_ctx: &TitlebarDragContext<'_>,
@@ -192,6 +196,7 @@ pub fn render_titlebar(
     let mut tab_rects = Vec::new();
     let mut group_rects = Vec::new();
     let mut pending_tab_grab = drag_ctx.pending_tab_grab;
+    let mut settings_button_rect = Rect::default();
     let mut popup_trigger_hovered = false;
     let is_maximized = ui.window_maximized();
     let window_size = ui.window_size();
@@ -358,24 +363,27 @@ pub fn render_titlebar(
                         ui.spacer();
                     });
 
-                // Compact utility controls: [Profiles] [SFTP].
+                // Compact utility controls: [Settings gear] [SFTP].
+                // Keep [SFTP] as the rightmost button so its position stays anchored
+                // beside the caption controls.
                 ui.row()
                     .h(30)
                     .pr(6)
                     .gap(4)
                     .items_center()
                     .children(|ui| {
-                        let profiles_btn = titlebar_compact_button(
+                        let settings_btn = titlebar_toggle_icon_button(
                             ui,
-                            IconName::Lock,
-                            "Profiles",
-                            false,
-                            true,
-                            "SSH Profiles",
+                            IconName::Gear,
+                            28,
+                            26,
+                            settings_open,
+                            "Settings",
                         );
-                        ui.tooltip(&profiles_btn, "SSH Profiles (Ctrl+Shift+P)");
-                        if profiles_btn.clicked() {
-                            actions.push(TitlebarAction::OpenProfilesManager);
+                        ui.tooltip(&settings_btn, "Settings (Ctrl+,)");
+                        settings_button_rect = settings_btn.rect();
+                        if settings_btn.clicked() {
+                            actions.push(TitlebarAction::ToggleSettings);
                         }
 
                         let sftp_icon = if sftp_open && active_is_ssh {
@@ -399,7 +407,7 @@ pub fn render_titlebar(
                         } else {
                             ui.tooltip(&sftp_btn, "SFTP Browser (available on SSH tabs)");
                         }
-                        popup_trigger_hovered = profiles_btn.hovered() || sftp_btn.hovered();
+                        popup_trigger_hovered = settings_btn.hovered() || sftp_btn.hovered();
                     });
             } else {
                 // Horizontal mode: Edge-style tab groups + tab pills + launcher + drag space.
@@ -619,13 +627,20 @@ pub fn render_titlebar(
                             );
                         });
 
-                        let ssh_btn =
-                            titlebar_icon_button(ui, IconName::Lock, 26, 26, "SSH Profiles");
-                        ui.tooltip(&ssh_btn, "SSH Profiles (Ctrl+Shift+P)");
-                        if ssh_btn.clicked() {
-                            actions.push(TitlebarAction::OpenProfilesManager);
+                        let settings_btn = titlebar_toggle_icon_button(
+                            ui,
+                            IconName::Gear,
+                            26,
+                            26,
+                            settings_open,
+                            "Settings",
+                        );
+                        ui.tooltip(&settings_btn, "Settings (Ctrl+,)");
+                        settings_button_rect = settings_btn.rect();
+                        if settings_btn.clicked() {
+                            actions.push(TitlebarAction::ToggleSettings);
                         }
-                        popup_trigger_hovered = picker_resp.hovered() || ssh_btn.hovered();
+                        popup_trigger_hovered = picker_resp.hovered() || settings_btn.hovered();
                     });
 
                 // Center: Flexible draggable empty space (guaranteed >= MIN_DRAG_SPACE_WIDTH),
@@ -723,11 +738,16 @@ pub fn render_titlebar(
         actions.push(TitlebarAction::KeepTerminalFocus);
     }
 
+    #[cfg(not(test))]
+    let _ = settings_button_rect;
+
     TitlebarOutput {
         actions,
         tab_rects,
         group_rects,
         pending_tab_grab,
+        #[cfg(test)]
+        settings_button_rect,
     }
 }
 
@@ -782,17 +802,37 @@ fn titlebar_icon_button(
     height: u32,
     label: &str,
 ) -> cpui::Response {
+    titlebar_toggle_icon_button(ui, icon, width, height, false, label)
+}
+
+fn titlebar_toggle_icon_button(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    width: u32,
+    height: u32,
+    active: bool,
+    label: &str,
+) -> cpui::Response {
     ui.canvas(width, height).aria_label(label).paint(|p| {
         let (w, h) = p.size();
         let hovered = p.response().hovered();
-        if hovered {
+        if active {
+            let bg = if hovered {
+                ChromeColors::TAB_ACCENT.alpha(0.26)
+            } else {
+                ChromeColors::TAB_ACCENT.alpha(0.18)
+            };
+            p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, bg);
+        } else if hovered {
             p.rounded(
                 Rect::new(0.0, 0.0, w, h),
                 5.0,
                 ChromeColors::WINDOW_BTN_HOVER,
             );
         }
-        let icon_color = if hovered {
+        let icon_color = if active {
+            ChromeColors::TAB_ACCENT
+        } else if hovered {
             ChromeColors::TEXT_PRIMARY
         } else {
             ChromeColors::TEXT_MUTED
@@ -945,6 +985,7 @@ mod tests {
                         self.vertical_tabs,
                         false,
                         false,
+                        false,
                         &drag_ctx,
                         std::slice::from_ref(&self.shell),
                         &self.shell,
@@ -1024,6 +1065,7 @@ mod tests {
                         ui,
                         &self.tabs,
                         &[],
+                        false,
                         false,
                         false,
                         false,
@@ -1107,6 +1149,7 @@ mod tests {
                         ui,
                         &self.tabs,
                         &[],
+                        false,
                         false,
                         false,
                         false,
@@ -1230,6 +1273,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                         &drag_ctx,
                         std::slice::from_ref(&self.shell),
                         &self.shell,
@@ -1317,6 +1361,7 @@ mod tests {
                         ui,
                         &self.tabs,
                         &self.groups,
+                        false,
                         false,
                         false,
                         false,
@@ -1411,5 +1456,114 @@ mod tests {
             "right-clicking group pill and choosing Rename Group… should emit RequestEditGroup, got {:?}",
             app.actions
         );
+    }
+
+    #[test]
+    fn settings_gear_button_emits_toggle_and_highlights_when_open_in_both_modes() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        struct SettingsBtnHarness {
+            tabs: Vec<TabItemView>,
+            vertical_tabs: bool,
+            settings_open: bool,
+            settings_rect: Rect,
+            shell: ShellProfile,
+            actions: Vec<TitlebarAction>,
+        }
+
+        impl App for SettingsBtnHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    let drag_ctx = TitlebarDragContext::default();
+                    let out = render_titlebar(
+                        ui,
+                        &self.tabs,
+                        &[],
+                        self.vertical_tabs,
+                        self.settings_open,
+                        false,
+                        true,
+                        &drag_ctx,
+                        std::slice::from_ref(&self.shell),
+                        &self.shell,
+                        &[],
+                    );
+                    self.settings_rect = out.settings_button_rect;
+                    self.actions.extend(out.actions);
+                });
+            }
+        }
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        for vertical in [false, true] {
+            let mut app = SettingsBtnHarness {
+                tabs: vec![make_tab(1, "SSH", true)],
+                vertical_tabs: vertical,
+                settings_open: false,
+                settings_rect: Rect::default(),
+                shell: shell.clone(),
+                actions: Vec::new(),
+            };
+            let mut target = Offscreen::new(1100.0, 400.0, 1.0).expect("offscreen");
+            let mut ctx = Context::new(Theme::dark());
+            ctx.frame(&mut target, &mut app);
+            let rect = app.settings_rect;
+            assert!(rect.w > 0.0 && rect.h > 0.0);
+
+            let has_accent = |snap: &cpui::Snapshot| -> bool {
+                let x0 = rect.x.max(0.0) as usize;
+                let x1 = rect.right().min(snap.width as f32) as usize;
+                let y0 = rect.y.max(0.0) as usize;
+                let y1 = rect.bottom().min(snap.height as f32) as usize;
+                (y0..y1).any(|y| {
+                    (x0..x1).any(|x| {
+                        let px = snap.pixels[y * snap.width as usize + x];
+                        let r = ((px >> 16) & 0xff) as i32;
+                        let g = ((px >> 8) & 0xff) as i32;
+                        let b = (px & 0xff) as i32;
+                        (r - 0x61).abs() <= 20 && (g - 0xaf).abs() <= 20 && (b - 0xef).abs() <= 20
+                    })
+                })
+            };
+
+            assert!(
+                !has_accent(target.snapshot()),
+                "vertical={vertical}: inactive Settings gear should not render accent highlight"
+            );
+
+            // Click Settings gear -> emits ToggleSettings.
+            ctx.input.pointer = Some((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            assert!(
+                app.actions
+                    .iter()
+                    .any(|a| matches!(a, TitlebarAction::ToggleSettings)),
+                "vertical={vertical}: clicking Settings gear must emit ToggleSettings, got {:?}",
+                app.actions
+            );
+
+            // Active state renders accent highlight.
+            app.settings_open = true;
+            ctx.input.pointer = Some((500.0, 200.0));
+            ctx.frame(&mut target, &mut app);
+            assert!(
+                has_accent(target.snapshot()),
+                "vertical={vertical}: open Settings gear should render accent highlight"
+            );
+        }
     }
 }

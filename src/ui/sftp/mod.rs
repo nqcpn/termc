@@ -92,6 +92,15 @@ impl Default for PaneSftpState {
 }
 
 impl PaneSftpState {
+    /// Construct a new SFTP sidebar state initialized with the user's preferred
+    /// hidden-file visibility.
+    pub fn with_show_hidden(show_hidden: bool) -> Self {
+        Self {
+            show_hidden,
+            ..Self::default()
+        }
+    }
+
     /// Drain all pending [`SftpEvent`]s from the background SFTP client.
     pub fn poll_events(&mut self) -> bool {
         let Some(client) = &self.client else {

@@ -14,6 +14,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use cpui::{CursorIcon, Font, Frame, Key, KeyCode, Rect, Response, Shortcut, Sizing, Ui};
 
+use crate::settings::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::terminal::input::{
     MouseButton, MouseEvent, MouseEventKind, MouseModifiers, MouseWheel, encode_mouse_event,
     encode_paste, encode_shortcut,
@@ -25,9 +26,6 @@ use super::TermcApp;
 use super::shortcuts::TERMINAL_CLAIMED_KEYS;
 
 pub(super) const TERMINAL_AREA_TAG: u32 = 1;
-pub(super) const DEFAULT_FONT_SIZE: f32 = 14.0;
-const MIN_FONT_SIZE: f32 = 10.0;
-const MAX_FONT_SIZE: f32 = 28.0;
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(450);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
@@ -808,7 +806,8 @@ impl TermcApp {
             match self.window.tabs.active_pane() {
                 Some(pane) => {
                     let cursor_shape = pane.terminal.term.renderable_content().cursor.shape;
-                    let blink = self.window.viewport.terminal_focused
+                    let blink = self.window.cursor_blink
+                        && self.window.viewport.terminal_focused
                         && window_focused
                         && pane.terminal.is_alive()
                         && pane.terminal.preedit().is_empty()

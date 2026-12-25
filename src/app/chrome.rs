@@ -410,6 +410,7 @@ impl TermcApp {
             &tab_views,
             &group_views,
             self.window.vertical_tabs,
+            self.window.overlays.settings.open,
             active_sftp_open,
             active_is_ssh,
             &drag_ctx,
@@ -417,6 +418,10 @@ impl TermcApp {
             &self.services.default_shell,
             self.services.profile_store.profiles(),
         );
+        #[cfg(test)]
+        {
+            self.window.settings_button_rect = out.settings_button_rect;
+        }
         if !self.window.vertical_tabs {
             self.window.tab_strip_rects = out.tab_rects;
             self.window.group_header_rects = out.group_rects;
@@ -484,7 +489,9 @@ impl TermcApp {
                     self.window.vertical_rail_hover_peek = false;
                     self.window.vertical_rail_expanded_menu_open = false;
                     self.window.vertical_rail_peek_suppressed = false;
-                    self.window.viewport.request_focus();
+                    if !self.has_blocking_modal(ui) {
+                        self.window.viewport.request_focus();
+                    }
                 }
                 TitlebarAction::ToggleVerticalRailCollapsed => {
                     self.window.vertical_rail_collapsed = !self.window.vertical_rail_collapsed;
@@ -495,12 +502,17 @@ impl TermcApp {
                         self.window.vertical_rail_hover_peek = false;
                         self.window.vertical_rail_peek_suppressed = false;
                     }
-                    self.window.viewport.request_focus();
+                    if !self.has_blocking_modal(ui) {
+                        self.window.viewport.request_focus();
+                    }
                 }
                 TitlebarAction::ToggleSftp => {
                     self.toggle_active_tab_sftp();
                 }
                 TitlebarAction::SelectTab(id) => {
+                    if self.window.overlays.settings.open {
+                        self.close_settings(ui);
+                    }
                     if self.window.tabs.select_tab(id) {
                         self.window.viewport.clear_selection_drag();
                         self.reset_cursor_blink();
@@ -580,6 +592,9 @@ impl TermcApp {
                     self.window.viewport.request_focus();
                 }
                 TitlebarAction::NewTabInGroup(group_id) => {
+                    if self.window.overlays.settings.open {
+                        self.close_settings(ui);
+                    }
                     let shell = self.services.default_shell.clone();
                     let waker = ui.waker();
                     if let Some(new_tab_id) = self.spawn_tab(&shell, waker) {
@@ -597,19 +612,31 @@ impl TermcApp {
                     self.handle_close_group(group_id, ui);
                 }
                 TitlebarAction::NewDefaultTab => {
+                    if self.window.overlays.settings.open {
+                        self.close_settings(ui);
+                    }
                     let shell = self.services.default_shell.clone();
                     let waker = ui.waker();
                     self.spawn_tab(&shell, waker);
                 }
                 TitlebarAction::NewShellTab(shell) => {
+                    if self.window.overlays.settings.open {
+                        self.close_settings(ui);
+                    }
                     let waker = ui.waker();
                     self.spawn_tab(&shell, waker);
                 }
                 TitlebarAction::ConnectSshProfile(profile) => {
+                    if self.window.overlays.settings.open {
+                        self.close_settings(ui);
+                    }
                     self.begin_ssh_connect(profile, false, ui);
                 }
                 TitlebarAction::OpenProfilesManager => {
-                    self.open_profiles_sheet(ui);
+                    self.open_settings_to_profiles(ui);
+                }
+                TitlebarAction::ToggleSettings => {
+                    self.toggle_settings(ui);
                 }
                 TitlebarAction::Minimize => ui.minimize_window(),
                 TitlebarAction::ToggleMaximize => {
@@ -641,7 +668,12 @@ impl TermcApp {
             return;
         }
 
-        let sftp_state = self.window.sftp_states.entry(pane_id).or_default();
+        let default_show_hidden = self.services.settings_store.settings().sftp_show_hidden;
+        let sftp_state = self
+            .window
+            .sftp_states
+            .entry(pane_id)
+            .or_insert_with(|| PaneSftpState::with_show_hidden(default_show_hidden));
 
         if ssh_connected
             && sftp_state.client.is_none()

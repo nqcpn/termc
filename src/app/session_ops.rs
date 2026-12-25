@@ -205,7 +205,13 @@ impl TermcApp {
         match LocalPtySession::spawn(shell, size.to_pty_size(), on_event) {
             Ok(session) => {
                 self.window.spawn_error = None;
-                let term = TerminalState::new(shell.name.clone(), size, Box::new(session));
+                let scrollback = self.services.settings_store.settings().scrollback_lines;
+                let term = TerminalState::with_scrollback(
+                    shell.name.clone(),
+                    size,
+                    Box::new(session),
+                    scrollback,
+                );
                 let id = self.window.tabs.add_tab(shell.clone(), term);
                 self.window.viewport.on_session_started();
                 Some(id)
@@ -275,7 +281,13 @@ impl TermcApp {
             on_event,
         );
 
-        let mut term = TerminalState::new(profile.name.clone(), size, Box::new(session));
+        let scrollback = self.services.settings_store.settings().scrollback_lines;
+        let mut term = TerminalState::with_scrollback(
+            profile.name.clone(),
+            size,
+            Box::new(session),
+            scrollback,
+        );
         term.set_connecting(format!("Connecting to {}:{}…", profile.host, profile.port));
 
         if reconnect_active_tab && let Some(pane) = self.window.tabs.active_pane() {
@@ -319,7 +331,13 @@ impl TermcApp {
                 match LocalPtySession::spawn(&shell, size.to_pty_size(), on_event) {
                     Ok(session) => {
                         self.window.spawn_error = None;
-                        let term = TerminalState::new(shell.name.clone(), size, Box::new(session));
+                        let scrollback = self.services.settings_store.settings().scrollback_lines;
+                        let term = TerminalState::with_scrollback(
+                            shell.name.clone(),
+                            size,
+                            Box::new(session),
+                            scrollback,
+                        );
                         if self.window.tabs.active_pane().is_some() {
                             self.window.tabs.replace_active_pane_terminal(shell, term);
                         } else {
@@ -519,10 +537,11 @@ impl TermcApp {
         let id = self.next_window_id;
         self.next_window_id += 1;
 
-        let mut new_state = WindowState::new(id);
+        let mut new_state = WindowState::new(id, self.services.settings_store.settings());
         new_state.initialized = true;
         new_state.palette = self.window.palette.clone();
         new_state.font_size = self.window.font_size;
+        new_state.cursor_blink = self.window.cursor_blink;
         new_state.vertical_tabs = self.window.vertical_tabs;
         new_state.vertical_rail_collapsed = self.window.vertical_rail_collapsed;
 
