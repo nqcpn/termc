@@ -380,15 +380,12 @@ pub(crate) fn render_tab_context_menu(
     other_windows: &[WindowTargetView],
     actions: &mut Vec<TitlebarAction>,
 ) -> bool {
-    let menu_open = ui.context_menu(anchor).children(|ui| {
-        let mut submenu_open = false;
-        if ui.menu_item("Rename…").icon(IconName::Edit).clicked() {
-            actions.push(TitlebarAction::RequestRenameTab(tab.id));
-        }
-        submenu_open |= ui
-            .submenu("Color")
-            .icon(IconName::Palette)
-            .children(|ui| {
+    ui.context_menu(anchor)
+        .children(|ui| {
+            if ui.menu_item("Rename…").icon(IconName::Edit).clicked() {
+                actions.push(TitlebarAction::RequestRenameTab(tab.id));
+            }
+            ui.submenu("Color").icon(IconName::Palette).children(|ui| {
                 if ui
                     .menu_item("Default")
                     .icon(IconName::Ban)
@@ -408,118 +405,115 @@ pub(crate) fn render_tab_context_menu(
                         actions.push(TitlebarAction::SetTabColor(tab.id, Some(color)));
                     }
                 }
-            })
-            .is_some();
-        ui.menu_separator();
-        match tab.group_id {
-            None => {
-                if ui
-                    .menu_item("Add Tab to New Group")
-                    .icon(IconName::FolderPlus)
-                    .clicked()
-                {
-                    actions.push(TitlebarAction::CreateGroupWithTab(tab.id));
-                }
-                if !groups.is_empty() {
-                    submenu_open |= ui
-                        .submenu("Add Tab to Group")
-                        .icon(IconName::Layers)
-                        .children(|ui| {
-                            for group in groups {
-                                let label = group_menu_label(group);
-                                if ui
-                                    .menu_item(&label)
-                                    .icon(tab_color_swatch(group.color))
-                                    .clicked()
-                                {
-                                    actions.push(TitlebarAction::AddTabToGroup(tab.id, group.id));
-                                }
-                            }
-                        })
-                        .is_some();
-                }
-            }
-            Some(current_gid) => {
-                if ui
-                    .menu_item("Remove from Group")
-                    .icon(IconName::Layers)
-                    .clicked()
-                {
-                    actions.push(TitlebarAction::RemoveTabFromGroup(tab.id));
-                }
-                if ui
-                    .menu_item("Add Tab to New Group")
-                    .icon(IconName::FolderPlus)
-                    .clicked()
-                {
-                    actions.push(TitlebarAction::CreateGroupWithTab(tab.id));
-                }
-                let other_groups: Vec<&TabGroupView> =
-                    groups.iter().filter(|g| g.id != current_gid).collect();
-                if !other_groups.is_empty() {
-                    submenu_open |= ui
-                        .submenu("Move to Group")
-                        .icon(IconName::Folder)
-                        .children(|ui| {
-                            for group in other_groups {
-                                let label = group_menu_label(group);
-                                if ui
-                                    .menu_item(&label)
-                                    .icon(tab_color_swatch(group.color))
-                                    .clicked()
-                                {
-                                    actions.push(TitlebarAction::AddTabToGroup(tab.id, group.id));
-                                }
-                            }
-                        })
-                        .is_some();
-                }
-            }
-        }
-        ui.menu_separator();
-        if ui
-            .menu_item("Move to New Window")
-            .icon(IconName::ExternalLink)
-            .disabled(tab_count <= 1)
-            .clicked()
-        {
-            actions.push(TitlebarAction::DetachTab(tab.id));
-        }
-        if !other_windows.is_empty() {
-            submenu_open |= ui
-                .submenu("Merge into Window")
-                .icon(IconName::WindowRestore)
-                .children(|ui| {
-                    for target in other_windows {
-                        if ui.menu_item(&target.label).clicked() {
-                            actions.push(TitlebarAction::MergeTabIntoWindow(tab.id, target.window));
-                        }
+            });
+            ui.menu_separator();
+            match tab.group_id {
+                None => {
+                    if ui
+                        .menu_item("Add Tab to New Group")
+                        .icon(IconName::FolderPlus)
+                        .clicked()
+                    {
+                        actions.push(TitlebarAction::CreateGroupWithTab(tab.id));
                     }
-                })
-                .is_some();
-        }
-        ui.menu_separator();
-        if ui
-            .menu_item("Close")
-            .icon(IconName::Close)
-            .shortcut(Shortcut::new('w').ctrl().shift())
-            .clicked()
-        {
-            actions.push(TitlebarAction::CloseTab(tab.id));
-        }
-        if ui
-            .menu_item("Close Others")
-            .disabled(tab_count <= 1)
-            .clicked()
-        {
-            actions.push(TitlebarAction::CloseOtherTabs(tab.id));
-        }
-        if ui.menu_item("Close All").danger().clicked() {
-            actions.push(TitlebarAction::CloseAllTabs);
-        }
-        submenu_open
-    });
-    menu_open.is_some() || menu_open.unwrap_or(false)
+                    if !groups.is_empty() {
+                        ui.submenu("Add Tab to Group")
+                            .icon(IconName::Layers)
+                            .children(|ui| {
+                                for group in groups {
+                                    let label = group_menu_label(group);
+                                    if ui
+                                        .menu_item(&label)
+                                        .icon(tab_color_swatch(group.color))
+                                        .clicked()
+                                    {
+                                        actions
+                                            .push(TitlebarAction::AddTabToGroup(tab.id, group.id));
+                                    }
+                                }
+                            });
+                    }
+                }
+                Some(current_gid) => {
+                    if ui
+                        .menu_item("Remove from Group")
+                        .icon(IconName::Layers)
+                        .clicked()
+                    {
+                        actions.push(TitlebarAction::RemoveTabFromGroup(tab.id));
+                    }
+                    if ui
+                        .menu_item("Add Tab to New Group")
+                        .icon(IconName::FolderPlus)
+                        .clicked()
+                    {
+                        actions.push(TitlebarAction::CreateGroupWithTab(tab.id));
+                    }
+                    let other_groups: Vec<&TabGroupView> =
+                        groups.iter().filter(|g| g.id != current_gid).collect();
+                    if !other_groups.is_empty() {
+                        ui.submenu("Move to Group")
+                            .icon(IconName::Folder)
+                            .children(|ui| {
+                                for group in other_groups {
+                                    let label = group_menu_label(group);
+                                    if ui
+                                        .menu_item(&label)
+                                        .icon(tab_color_swatch(group.color))
+                                        .clicked()
+                                    {
+                                        actions
+                                            .push(TitlebarAction::AddTabToGroup(tab.id, group.id));
+                                    }
+                                }
+                            });
+                    }
+                }
+            }
+            ui.menu_separator();
+            if ui
+                .menu_item("Move to New Window")
+                .icon(IconName::ExternalLink)
+                .disabled(tab_count <= 1)
+                .clicked()
+            {
+                actions.push(TitlebarAction::DetachTab(tab.id));
+            }
+            if !other_windows.is_empty() {
+                ui.submenu("Merge into Window")
+                    .icon(IconName::WindowRestore)
+                    .children(|ui| {
+                        for target in other_windows {
+                            if ui.menu_item(&target.label).clicked() {
+                                actions.push(TitlebarAction::MergeTabIntoWindow(
+                                    tab.id,
+                                    target.window,
+                                ));
+                            }
+                        }
+                    });
+            }
+            ui.menu_separator();
+            if ui
+                .menu_item("Close")
+                .icon(IconName::Close)
+                .shortcut(Shortcut::new('w').ctrl().shift())
+                .clicked()
+            {
+                actions.push(TitlebarAction::CloseTab(tab.id));
+            }
+            if ui
+                .menu_item("Close Others")
+                .disabled(tab_count <= 1)
+                .clicked()
+            {
+                actions.push(TitlebarAction::CloseOtherTabs(tab.id));
+            }
+            if ui.menu_item("Close All").danger().clicked() {
+                actions.push(TitlebarAction::CloseAllTabs);
+            }
+        })
+        .is_some()
 }
 
 /// Return a cached 16×16 anti-aliased circular swatch [`Bitmap`] for `color`.

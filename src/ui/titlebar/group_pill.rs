@@ -174,15 +174,12 @@ pub(crate) fn render_group_context_menu(
 ) -> bool {
     let group_id = group.id;
     let current_color = group.color;
-    let menu_open = ui.context_menu(anchor).children(|ui| {
-        let mut submenu_open = false;
-        if ui.menu_item("Rename Group…").icon(IconName::Edit).clicked() {
-            actions.push(TitlebarAction::RequestEditGroup(group_id));
-        }
-        submenu_open |= ui
-            .submenu("Color")
-            .icon(IconName::Palette)
-            .children(|ui| {
+    ui.context_menu(anchor)
+        .children(|ui| {
+            if ui.menu_item("Rename Group…").icon(IconName::Edit).clicked() {
+                actions.push(TitlebarAction::RequestEditGroup(group_id));
+            }
+            ui.submenu("Color").icon(IconName::Palette).children(|ui| {
                 for &color in TabColor::ALL {
                     if ui
                         .menu_item(color.label())
@@ -193,31 +190,29 @@ pub(crate) fn render_group_context_menu(
                         actions.push(TitlebarAction::SetGroupColor(group_id, color));
                     }
                 }
-            })
-            .is_some();
-        ui.menu_separator();
-        if ui
-            .menu_item("New Tab in Group")
-            .icon(IconName::Plus)
-            .clicked()
-        {
-            actions.push(TitlebarAction::NewTabInGroup(group_id));
-        }
-        ui.menu_separator();
-        if ui.menu_item("Ungroup").icon(IconName::Layers).clicked() {
-            actions.push(TitlebarAction::Ungroup(group_id));
-        }
-        if ui
-            .menu_item("Close Group")
-            .icon(IconName::Trash)
-            .danger()
-            .clicked()
-        {
-            actions.push(TitlebarAction::CloseGroup(group_id));
-        }
-        submenu_open
-    });
-    menu_open.is_some() || menu_open.unwrap_or(false)
+            });
+            ui.menu_separator();
+            if ui
+                .menu_item("New Tab in Group")
+                .icon(IconName::Plus)
+                .clicked()
+            {
+                actions.push(TitlebarAction::NewTabInGroup(group_id));
+            }
+            ui.menu_separator();
+            if ui.menu_item("Ungroup").icon(IconName::Layers).clicked() {
+                actions.push(TitlebarAction::Ungroup(group_id));
+            }
+            if ui
+                .menu_item("Close Group")
+                .icon(IconName::Trash)
+                .danger()
+                .clicked()
+            {
+                actions.push(TitlebarAction::CloseGroup(group_id));
+            }
+        })
+        .is_some()
 }
 
 /// Subtle accent color derived from a group's palette color for container borders/tints.

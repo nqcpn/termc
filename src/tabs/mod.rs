@@ -240,8 +240,6 @@ pub struct TabManager {
     next_tab_id: u64,
     next_pane_id: u64,
     groups: Vec<TabGroup>,
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     next_group_id: u64,
 }
 
@@ -671,8 +669,10 @@ impl TabManager {
 
     /// Restore contiguity for every group after an arbitrary reorder: any
     /// member that ended up separated from its first member is pulled back
-    /// next to it, preserving the order of the other tabs.
+    /// next to it, preserving the order of the other tabs and the active tab.
     fn normalize_groups(&mut self) {
+        let active_id = self.active_tab().map(|tab| tab.id);
+        let mut changed = false;
         // Each group's members must form a run starting at the first member's
         // current index. Iterating until stable handles groups that overlap.
         for _ in 0..self.tabs.len() {
@@ -692,7 +692,7 @@ impl TabManager {
                     .count();
                 (contiguous != total).then_some((group.id, start))
             }) else {
-                return;
+                break;
             };
             // Pull every straggler member next to the run's end.
             let mut insert_at = start + 1;
@@ -708,8 +708,9 @@ impl TabManager {
                     cursor += 1;
                 }
             }
-            // Membership changed order; re-derive active index from the tab id.
-            let active_id = self.active_tab().map(|tab| tab.id);
+            changed = true;
+        }
+        if changed {
             self.restore_active(active_id);
         }
     }
@@ -829,8 +830,6 @@ impl TabManager {
     // -----------------------------------------------------------------------
 
     /// All open tab groups, in the order they were created.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn groups(&self) -> &[TabGroup] {
         &self.groups
     }
@@ -841,16 +840,12 @@ impl TabManager {
     }
 
     /// Number of tabs currently in the group with `id` (0 if it does not exist).
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn group_tab_count(&self, id: TabGroupId) -> usize {
         self.group_span(id)
             .map_or(0, |(start, end)| end - start + 1)
     }
 
     /// The tabs of the group with `id`, in display order.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn group_tabs(&self, id: TabGroupId) -> Vec<&Tab> {
         match self.group_span(id) {
             Some((start, end)) => self.tabs[start..=end].iter().collect(),
@@ -859,23 +854,17 @@ impl TabManager {
     }
 
     /// Look up a tab by id.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn tab(&self, id: TabId) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
     }
 
     /// The group id of the tab with `tab_id`, if the tab exists and is grouped.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn tab_group_id(&self, tab_id: TabId) -> Option<TabGroupId> {
         self.tab(tab_id).and_then(|tab| tab.group_id)
     }
 
     /// Whether `tab` is hidden because its group is collapsed. The active tab
     /// of a collapsed group stays visible so the terminal never shows nothing.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn tab_is_hidden(&self, tab: &Tab) -> bool {
         let Some(group_id) = tab.group_id else {
             return false;
@@ -892,8 +881,6 @@ impl TabManager {
     /// it sat in the middle of its old group it slides to that group's nearer
     /// edge so the remaining members stay contiguous. The tab becomes the
     /// active tab. Returns `None` if `tab_id` does not exist.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn create_group_with_tab(
         &mut self,
         tab_id: TabId,
@@ -934,8 +921,6 @@ impl TabManager {
     }
 
     /// Rename the group with `group_id`. Returns `false` if it does not exist.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn rename_group(&mut self, group_id: TabGroupId, name: impl Into<String>) -> bool {
         let Some(group) = self.group_mut(group_id) else {
             return false;
@@ -946,8 +931,6 @@ impl TabManager {
 
     /// Change the accent color of the group with `group_id`. Returns `false`
     /// if it does not exist.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn set_group_color(&mut self, group_id: TabGroupId, color: TabColor) -> bool {
         let Some(group) = self.group_mut(group_id) else {
             return false;
@@ -958,8 +941,6 @@ impl TabManager {
 
     /// Toggle the collapsed state of the group with `group_id`, returning the
     /// new state, or `None` if the group does not exist.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn toggle_group_collapsed(&mut self, group_id: TabGroupId) -> Option<bool> {
         let group = self.group_mut(group_id)?;
         group.collapsed = !group.collapsed;
@@ -973,8 +954,6 @@ impl TabManager {
     /// to the group it stays selected and visible as the group's header tab
     /// (Edge behavior) while its sibling tabs are hidden; see
     /// [`Self::tab_is_hidden`].
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn set_group_collapsed(&mut self, group_id: TabGroupId, collapsed: bool) -> bool {
         let Some(group) = self.group_mut(group_id) else {
             return false;
@@ -989,8 +968,6 @@ impl TabManager {
     /// expanded so the tab is visible. A tab coming from another group leaves
     /// that group first (which is deleted if it becomes empty). Returns
     /// `false` if an id is unknown or the tab is already in that group.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn add_tab_to_group(&mut self, tab_id: TabId, group_id: TabGroupId) -> bool {
         let Some(from) = self.tab_index(tab_id) else {
             return false;
@@ -1020,8 +997,6 @@ impl TabManager {
     /// its first half, otherwise immediately after it, so the remaining members
     /// stay contiguous. An emptied group is deleted. Returns `false` if the tab
     /// does not exist or is not grouped.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn remove_tab_from_group(&mut self, tab_id: TabId) -> bool {
         let Some(index) = self.tab_index(tab_id) else {
             return false;
@@ -1045,8 +1020,6 @@ impl TabManager {
     /// Dissolve the group with `group_id`: every member stays open in place,
     /// only its group membership is cleared. Returns `false` if the group does
     /// not exist.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn ungroup(&mut self, group_id: TabGroupId) -> bool {
         let Some((start, end)) = self.group_span(group_id) else {
             return false;
@@ -1066,8 +1039,6 @@ impl TabManager {
     /// it was inside, the tab now occupying the group's old start index (or
     /// the new last tab) becomes active. Returns an empty list if the group
     /// does not exist.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn close_group(&mut self, group_id: TabGroupId) -> Vec<Tab> {
         let Some((start, end)) = self.group_span(group_id) else {
             return Vec::new();
@@ -1105,8 +1076,6 @@ impl TabManager {
     /// - An ungrouped tab dropped inside another group's span is inserted at
     ///   the span's start or end, whichever side of the midpoint the drop
     ///   lands on.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn move_tab_to_slot(&mut self, tab_id: TabId, slot: usize) -> bool {
         let Some(from) = self.tab_index(tab_id) else {
             return false;
@@ -1132,7 +1101,10 @@ impl TabManager {
         let to = to.min(self.tabs.len());
         let insert_at = match self.groups.iter().find_map(|group| {
             let (s, e) = self.group_span(group.id)?;
-            ((s..=e).contains(&to)).then_some((s, e))
+            // Inserting at `to == s` places the tab cleanly before the group without
+            // splitting it (including 1-tab groups where `s == e`); only strictly
+            // interior positions `(s + 1)..=e` would split a multi-tab group.
+            ((s + 1)..=e).contains(&to).then_some((s, e))
         }) {
             Some((start, end)) => {
                 let before = to < start + (end + 1 - start) / 2;
@@ -1159,8 +1131,6 @@ impl TabManager {
     ///   The group is expanded so the tab is visible.
     ///
     /// Returns `false` if an id is unknown or nothing changed.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     pub fn drag_tab(
         &mut self,
         tab_id: TabId,
@@ -1205,11 +1175,13 @@ impl TabManager {
                 if self.group_span(group_id).is_none() {
                     return self.reorder_tab_in_place(from, to);
                 }
-                // Leaving the group is a plain reorder to the requested slot;
-                // any other group's span the tab would split is restored by
-                // `normalize_groups` inside the reorder helper.
+                // Leaving the group is a plain reorder to the requested slot; even when
+                // `from == to`, restore contiguity so an interior member never leaves
+                // its former group split into two non-contiguous halves.
                 self.tabs[from].group_id = None;
-                self.reorder_tab_in_place(from, to);
+                if !self.reorder_tab_in_place(from, to) {
+                    self.normalize_groups();
+                }
                 self.prune_empty_group(Some(group_id));
                 true
             }
@@ -1259,8 +1231,6 @@ impl TabManager {
 
     /// Pick a palette color not used by any live group, cycling through the
     /// palette once all colors are taken.
-    // Wired in Stage 2 vertical tabs & tab groups UI
-    #[allow(dead_code)]
     fn next_group_color(&self) -> TabColor {
         TabColor::ALL
             .iter()
@@ -2895,6 +2865,153 @@ mod tests {
         assert_eq!(group_of(&mgr, new_edge), None);
         assert_eq!(tab_ids(&mgr), vec![g1, new_edge, g0, new_in, u0, u1, g2]);
         assert_group_invariants(&mgr);
+    }
+
+    #[test]
+    fn normalize_groups_preserves_active_tab_when_pulling_stragglers() {
+        let mut mgr = TabManager::new();
+        let (g0, _) = add_plain_tab(&mut mgr, "g0");
+        let (g1, _) = add_plain_tab(&mut mgr, "g1");
+        let (u0, _) = add_plain_tab(&mut mgr, "u0");
+        let (u1, _) = add_plain_tab(&mut mgr, "u1");
+        let g = mgr.create_group_with_tab(g0, "G", None).unwrap();
+        assert!(mgr.add_tab_to_group(g1, g));
+        // Order: [g0(G), g1(G), u0, u1]. Select u0, then move u0 into index 1 (splitting G)
+        // via `move_tab` so `normalize_groups()` pulls g1 back beside g0 and shifts u0.
+        assert!(mgr.select_tab(u0));
+        assert!(mgr.move_tab(2, 1));
+        assert_eq!(tab_ids(&mgr), vec![g0, g1, u0, u1]);
+        assert_eq!(
+            mgr.active_tab().unwrap().id,
+            u0,
+            "normalize_groups must keep u0 active even after shifting it past g1"
+        );
+        assert_group_invariants(&mgr);
+
+        // Also test direct non-contiguous state with active tab on the straggler itself.
+        let g1_tab = mgr.tabs.remove(1);
+        mgr.tabs.insert(2, g1_tab); // [g0(G), u0, g1(G), u1]
+        assert!(mgr.select_tab(u0));
+        mgr.normalize_groups();
+        assert_eq!(tab_ids(&mgr), vec![g0, g1, u0, u1]);
+        assert_eq!(mgr.active_tab().unwrap().id, u0);
+        assert_group_invariants(&mgr);
+
+        let g1_tab = mgr.tabs.remove(1);
+        mgr.tabs.insert(2, g1_tab); // [g0(G), u0, g1(G), u1]
+        assert!(mgr.select_tab(g1));
+        mgr.normalize_groups();
+        assert_eq!(tab_ids(&mgr), vec![g0, g1, u0, u1]);
+        assert_eq!(mgr.active_tab().unwrap().id, g1);
+        assert_group_invariants(&mgr);
+    }
+
+    #[test]
+    fn drag_tab_mid_to_same_slot_none_preserves_group_contiguity_and_leaves_no_orphans() {
+        let mut mgr = TabManager::new();
+        let (a, _) = add_plain_tab(&mut mgr, "a");
+        let (b, _) = add_plain_tab(&mut mgr, "b");
+        let (c, _) = add_plain_tab(&mut mgr, "c");
+        let g = mgr.create_group_with_tab(a, "G", None).unwrap();
+        assert!(mgr.add_tab_to_group(b, g));
+        assert!(mgr.add_tab_to_group(c, g));
+        // Order: [a(G), b(G), c(G)], active = b.
+        assert!(mgr.select_tab(b));
+
+        // Ungroup middle member b in place (`from == to == 1`, `target_group == None`):
+        // must still normalize G so [a(G), c(G)] stay contiguous and active stays b.
+        assert!(mgr.drag_tab(b, 1, None));
+        assert_eq!(group_of(&mgr, b), None);
+        assert_eq!(mgr.group_span(g), Some((0, 1)));
+        assert_eq!(mgr.group_tab_count(g), 2);
+        assert_eq!(tab_ids(&mgr), vec![a, c, b]);
+        assert_eq!(mgr.active_tab().unwrap().id, b);
+        assert_group_invariants(&mgr);
+
+        // Closing G must remove both a and c with no dangling group_id on any survivor.
+        let closed = mgr.close_group(g);
+        assert_eq!(closed.len(), 2);
+        assert_eq!(tab_ids(&mgr), vec![b]);
+        assert_eq!(group_of(&mgr, b), None);
+        assert_group_invariants(&mgr);
+
+        // Single-tab group ungrouped in place (`from == to == 0`) deletes the empty group.
+        let g2 = mgr.create_group_with_tab(b, "Solo", None).unwrap();
+        assert!(mgr.drag_tab(b, 0, None));
+        assert!(mgr.group(g2).is_none());
+        assert_eq!(group_of(&mgr, b), None);
+        assert_group_invariants(&mgr);
+    }
+
+    #[test]
+    fn drag_tab_from_before_group_prepends_without_off_by_one_and_preserves_interior_join() {
+        // 1-tab group: [u0, g0(G)]. Prepending u0 (`slot = 0` as used by DropOnGroup, or
+        // `slot = start - 1`) must place u0 BEFORE g0, not at the back of G.
+        let mut solo = TabManager::new();
+        let (u0, _) = add_plain_tab(&mut solo, "u0");
+        let (g0, _) = add_plain_tab(&mut solo, "g0");
+        let g = solo.create_group_with_tab(g0, "Solo", None).unwrap();
+        let (start, _) = solo.group_span(g).unwrap();
+        assert_eq!(start, 1);
+        assert!(solo.drag_tab(u0, start - 1, Some(g)));
+        assert_eq!(tab_ids(&solo), vec![u0, g0]);
+        assert_eq!(group_of(&solo, u0), Some(g));
+        assert_group_invariants(&solo);
+
+        // Multi-tab group with tabs before G: [a, b, g0(G), g1(G), g2(G)].
+        let mut mgr = TabManager::new();
+        let (a, _) = add_plain_tab(&mut mgr, "a");
+        let (b, _) = add_plain_tab(&mut mgr, "b");
+        let (g0, _) = add_plain_tab(&mut mgr, "g0");
+        let (g1, _) = add_plain_tab(&mut mgr, "g1");
+        let (g2, _) = add_plain_tab(&mut mgr, "g2");
+        let g = mgr.create_group_with_tab(g0, "Work", None).unwrap();
+        assert!(mgr.add_tab_to_group(g1, g));
+        assert!(mgr.add_tab_to_group(g2, g));
+        assert!(mgr.select_tab(a));
+
+        // DropOnGroup (`slot = 0`, `from = 0 < start = 2`): clamps to `g_start = 1`,
+        // prepending `a` right before `g0` -> [b, a(G), g0(G), g1(G), g2(G)].
+        assert!(mgr.drag_tab(a, 0, Some(g)));
+        assert_eq!(tab_ids(&mgr), vec![b, a, g0, g1, g2]);
+        assert_eq!(group_of(&mgr, a), Some(g));
+        assert_eq!(mgr.active_tab().unwrap().id, a);
+        assert_group_invariants(&mgr);
+
+        // Interior group-join from before G: `b` at index 0, G at 1..=4, post-removal
+        // interior slot 2 (between `g0` and `g1`) inserts `b` strictly between them.
+        assert!(mgr.drag_tab(b, 2, Some(g)));
+        assert_eq!(tab_ids(&mgr), vec![a, g0, b, g1, g2]);
+        assert_eq!(group_of(&mgr, b), Some(g));
+        assert_group_invariants(&mgr);
+    }
+
+    #[test]
+    fn move_tab_to_slot_places_ungrouped_tab_before_single_tab_group() {
+        let mut mgr = TabManager::new();
+        let (b, _) = add_plain_tab(&mut mgr, "b");
+        let (a, _) = add_plain_tab(&mut mgr, "a");
+        let g = mgr.create_group_with_tab(b, "Solo", None).unwrap();
+        // Order: [b(G), a(None)]. Moving ungrouped `a` to slot 0 must place it before `b(G)`.
+        assert!(mgr.select_tab(a));
+        assert!(mgr.move_tab_to_slot(a, 0));
+        assert_eq!(tab_ids(&mgr), vec![a, b]);
+        assert_eq!(group_of(&mgr, a), None);
+        assert_eq!(group_of(&mgr, b), Some(g));
+        assert_eq!(mgr.active_tab().unwrap().id, a);
+        assert_group_invariants(&mgr);
+
+        // Also works when another ungrouped tab precedes the 1-tab group: [x, b(G), a] -> [x, a, b(G)].
+        let mut mgr2 = TabManager::new();
+        let (x, _) = add_plain_tab(&mut mgr2, "x");
+        let (b2, _) = add_plain_tab(&mut mgr2, "b2");
+        let (a2, _) = add_plain_tab(&mut mgr2, "a2");
+        let g2 = mgr2.create_group_with_tab(b2, "Solo2", None).unwrap();
+        assert!(mgr2.move_tab_to_slot(a2, 1));
+        assert_eq!(tab_ids(&mgr2), vec![x, a2, b2]);
+        assert_eq!(group_of(&mgr2, a2), None);
+        assert_eq!(group_of(&mgr2, b2), Some(g2));
+        assert_group_invariants(&mgr2);
     }
 
     #[test]

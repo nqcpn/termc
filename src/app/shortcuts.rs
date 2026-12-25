@@ -71,6 +71,7 @@ impl TermcApp {
             {
                 self.window.vertical_tabs = !self.window.vertical_tabs;
                 self.window.vertical_rail_hover_peek = false;
+                self.window.vertical_rail_expanded_menu_open = false;
                 self.window.vertical_rail_peek_suppressed = false;
                 self.window.viewport.request_focus();
                 consumed = Some(shortcut);

@@ -14,6 +14,7 @@ use crate::sftp::{SftpClient, shell_quote_single};
 use crate::tabs::{TabId, TabManager};
 use crate::ui::sftp::{PaneSftpState, SftpSidebarAction, render_sftp_sidebar};
 use crate::ui::statusbar::{STATUSBAR_HEIGHT, StatusbarAction, StatusbarView, render_statusbar};
+use crate::ui::titlebar::drag::rect_contains_half_open;
 use crate::ui::titlebar::{
     CrossWindowDropTarget, DragFeedbackMode, TITLEBAR_HEIGHT, TabDragPayload, TabDropOutcome,
     TabGroupView, TabItemView, TabStripOrientation, TitlebarAction, TitlebarDragContext,
@@ -173,14 +174,7 @@ pub(super) fn hit_test_hovered_window(
 ) -> Option<Window> {
     candidates
         .iter()
-        .filter(|c| {
-            c.bounds.w > 0.0
-                && c.bounds.h > 0.0
-                && cursor_screen.0 >= c.bounds.x
-                && cursor_screen.0 < c.bounds.x + c.bounds.w
-                && cursor_screen.1 >= c.bounds.y
-                && cursor_screen.1 < c.bounds.y + c.bounds.h
-        })
+        .filter(|c| rect_contains_half_open(c.bounds, cursor_screen.0, cursor_screen.1))
         .max_by_key(|c| c.z_order)
         .map(|c| c.window)
 }
@@ -487,6 +481,7 @@ impl TermcApp {
                 TitlebarAction::ToggleVerticalTabs => {
                     self.window.vertical_tabs = !self.window.vertical_tabs;
                     self.window.vertical_rail_hover_peek = false;
+                    self.window.vertical_rail_expanded_menu_open = false;
                     self.window.vertical_rail_peek_suppressed = false;
                     self.window.viewport.request_focus();
                 }

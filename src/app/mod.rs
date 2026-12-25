@@ -346,6 +346,12 @@ impl App for TermcApp {
             .collect();
         for win in stale {
             self.drag_hover_raise.on_window_closed(win);
+            if self
+                .cross_window_hover
+                .is_some_and(|h| h.source_window == win || h.target.target_window == win)
+            {
+                self.cross_window_hover = None;
+            }
             if let Some(mut state) = self.inactive_windows.remove(&win) {
                 state.close_all_sessions();
             }
@@ -353,7 +359,13 @@ impl App for TermcApp {
         if !open_windows.contains(&self.active_window)
             && let Some(&next_win) = self.inactive_windows.keys().next()
         {
-            self.drag_hover_raise.on_window_closed(self.active_window);
+            let closed_active = self.active_window;
+            self.drag_hover_raise.on_window_closed(closed_active);
+            if self.cross_window_hover.is_some_and(|h| {
+                h.source_window == closed_active || h.target.target_window == closed_active
+            }) {
+                self.cross_window_hover = None;
+            }
             self.window.close_all_sessions();
             if let Some(next_state) = self.inactive_windows.remove(&next_win) {
                 self.active_window = next_win;
@@ -444,6 +456,7 @@ impl App for TermcApp {
                 } else {
                     self.window.vertical_rail_rect = None;
                     self.window.vertical_rail_hover_peek = false;
+                    self.window.vertical_rail_expanded_menu_open = false;
                     self.window.vertical_rail_peek_suppressed = false;
                     ui.row().fill().children(|ui| {
                         self.render_terminal_viewport(ui, consumed_shortcut);

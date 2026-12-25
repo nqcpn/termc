@@ -89,10 +89,7 @@ pub struct AppNotification {
     pub title: String,
     pub message: String,
     pub source: Option<String>,
-    #[allow(dead_code)]
-    pub created_at: Instant,
     pub updated_at: Instant,
-    pub timestamp_label: String,
     pub read: bool,
     pub toast_visible: bool,
     pub toast_expires_at: Option<Instant>,
@@ -218,7 +215,6 @@ impl NotificationCenter {
             let mut existing = self.items.remove(idx).expect("index verified");
             existing.repeat_count = existing.repeat_count.saturating_add(1);
             existing.updated_at = now;
-            existing.timestamp_label = "Just now".to_string();
             if !self.panel_open {
                 existing.read = false;
                 existing.toast_visible = true;
@@ -242,9 +238,7 @@ impl NotificationCenter {
             title,
             message,
             source,
-            created_at: now,
             updated_at: now,
-            timestamp_label: "Just now".to_string(),
             read: self.panel_open,
             toast_visible: show_toast,
             toast_expires_at,

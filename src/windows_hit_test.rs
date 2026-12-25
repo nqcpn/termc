@@ -1,17 +1,23 @@
 //! Win32 Z-order, full-window hover detection, non-activating window raise, and
 //! screen-space cursor hit-testing for cross-window tab drags and drops.
 //!
-//! Uses `GetCursorPos`, `GetTopWindow` / `GetWindow(GW_HWNDNEXT)`, `GetWindowRect`,
-//! `GetClientRect`, `GetDpiForWindow`, and `SetWindowPos(..., HWND_TOP, ..., SWP_NOACTIVATE)`
-//! so dragging a tab across monitors (including mixed-DPI setups) smoothly raises
-//! whichever open Termc window the cursor hovers over (full window rect, not just
-//! the narrow titlebar strip) without stealing keyboard focus or breaking mouse
-//! pointer capture, while never reaching through an occluding foreign application window.
+//! Uses `GetCursorPos`, `GetTopWindow` / `GetWindow(GW_HWNDNEXT)`, `DwmGetWindowAttribute`
+//! (`DWMWA_CLOAKED` / `DWMWA_EXTENDED_FRAME_BOUNDS`), `ClientToScreen`, `GetClientRect`,
+//! `GetWindowRect`, `GetDpiForWindow`, and `SetWindowPos(..., HWND_TOP, ..., SWP_NOACTIVATE)`
+//! so dragging a tab across monitors (including mixed-DPI and maximized frameless setups)
+//! smoothly raises whichever open Termc window the cursor hovers over (full window rect, not
+//! just the narrow titlebar strip) without stealing keyboard focus or breaking mouse pointer
+//! capture, while never reaching through an occluding foreign application window or getting
+//! blocked by invisible DWM-cloaked UWP/virtual-desktop windows.
 
 #![cfg(windows)]
 
 use cpui::{Rect, Window};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GW_HWNDNEXT, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetTopWindow, GetWindow, GetWindowLongW,
@@ -22,6 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::tabs::TabId;
 use crate::ui::titlebar::drag::{
     CrossWindowDropTarget, TabStripDropZone, WindowDropCandidate, hit_test_window_tab_strip_drop,
+    rect_contains_half_open,
 };
 
 /// A tracked Termc window with its native Win32 HWND, local tab rects, and active drop zone.
@@ -54,18 +61,6 @@ pub(crate) struct NativeDragHitTest {
 pub(crate) struct ZOrderWindowRect {
     pub hwnd: usize,
     pub rect: Rect,
-}
-
-/// Half-open screen-pixel containment check matching Win32 `RECT` semantics
-/// (`left <= x < right && top <= y < bottom`) so adjacent snapped windows never
-/// double-match on their shared seam pixel.
-pub(crate) fn rect_contains_half_open(rect: Rect, x: f32, y: f32) -> bool {
-    rect.w > 0.0
-        && rect.h > 0.0
-        && x >= rect.x
-        && x < rect.x + rect.w
-        && y >= rect.y
-        && y < rect.y + rect.h
 }
 
 /// Resolve the topmost visible window in `windows_front_to_back` containing `cursor`,
@@ -131,11 +126,13 @@ pub(crate) fn hit_test_native_drag(
     let drop_target = if entry.window == source_window {
         None
     } else {
-        let bounds = physical_client_bounds(topmost_hwnd).unwrap_or(topmost_rect);
+        // `topmost_rect` was already resolved via `physical_client_bounds` (with
+        // `physical_window_rect` fallback) for tracked Termc windows in
+        // `topmost_visible_window_at`, so reuse it directly without a second syscall.
         let scale = window_scale(topmost_hwnd, entry.fallback_scale);
         let candidate = WindowDropCandidate {
             window: entry.window,
-            bounds,
+            bounds: topmost_rect,
             scale,
             tab_rects: entry.tab_rects.to_vec(),
             drop_zone: entry.drop_zone,
@@ -181,6 +178,55 @@ pub(crate) fn raise_window_no_activate(hwnd: usize) -> bool {
     }
 }
 
+/// Return `true` when a top-level Win32 window should be ignored during Z-order
+/// hit-testing (invisible, minimized, DWM-cloaked UWP/other-desktop window, or
+/// click-through/tool window).
+fn should_skip_top_level_window(visible: bool, iconic: bool, ex_style: u32, cloaked: bool) -> bool {
+    !visible || iconic || cloaked || (ex_style & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW) != 0)
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    // SAFETY: queries `DWMWA_CLOAKED` into a valid `u32` out buffer.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr >= 0 && cloaked != 0
+}
+
+fn rect_from_win32_rect(rect: RECT) -> Option<Rect> {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(Rect::new(
+        rect.left as f32,
+        rect.top as f32,
+        w as f32,
+        h as f32,
+    ))
+}
+
+fn client_rect_from_origin(origin: POINT, client_rect: RECT) -> Option<Rect> {
+    let client_w = client_rect.right - client_rect.left;
+    let client_h = client_rect.bottom - client_rect.top;
+    if client_w <= 0 || client_h <= 0 {
+        return None;
+    }
+    Some(Rect::new(
+        (origin.x + client_rect.left) as f32,
+        (origin.y + client_rect.top) as f32,
+        client_w as f32,
+        client_h as f32,
+    ))
+}
+
 fn topmost_visible_window_at(
     x: i32,
     y: i32,
@@ -196,18 +242,21 @@ fn topmost_visible_window_at(
         let iconic = unsafe { IsIconic(hwnd) != 0 };
         if visible && !iconic {
             let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-            let skip = ex_style & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW) != 0;
-            if !skip {
+            let cloaked =
+                (ex_style & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW) == 0) && is_window_cloaked(hwnd);
+            if !should_skip_top_level_window(visible, iconic, ex_style, cloaked) {
                 // For tracked frameless Termc windows (`decorations(false)`), test the
-                // visible client bounds rather than `GetWindowRect` so the invisible ~7px
-                // DWM resize border never occludes an adjacent snapped Termc window.
+                // exact visible client bounds (`ClientToScreen` + `GetClientRect`) rather
+                // than `GetWindowRect` so invisible DWM resize borders never shift maximized
+                // coordinates or occlude adjacent snapped Termc windows. For foreign windows,
+                // prefer `DWMWA_EXTENDED_FRAME_BOUNDS` to exclude invisible ~7px shadow borders.
                 let is_termc = entries
                     .iter()
                     .any(|e| e.hwnd != 0 && e.hwnd == hwnd as usize);
                 let rect = if is_termc {
                     physical_client_bounds(hwnd).or_else(|| physical_window_rect(hwnd))
                 } else {
-                    physical_window_rect(hwnd)
+                    physical_foreign_window_rect(hwnd)
                 };
                 if let Some(rect) = rect
                     && rect_contains_half_open(rect, xf, yf)
@@ -222,6 +271,30 @@ fn topmost_visible_window_at(
     None
 }
 
+fn physical_foreign_window_rect(hwnd: HWND) -> Option<Rect> {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: queries `DWMWA_EXTENDED_FRAME_BOUNDS` into a valid `RECT` out buffer.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if hr >= 0
+        && let Some(bounds) = rect_from_win32_rect(rect)
+    {
+        return Some(bounds);
+    }
+    physical_window_rect(hwnd)
+}
+
 fn physical_window_rect(hwnd: HWND) -> Option<Rect> {
     let mut rect = RECT {
         left: 0,
@@ -233,56 +306,29 @@ fn physical_window_rect(hwnd: HWND) -> Option<Rect> {
     if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
         return None;
     }
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    Some(Rect::new(
-        rect.left as f32,
-        rect.top as f32,
-        w as f32,
-        h as f32,
-    ))
+    rect_from_win32_rect(rect)
 }
 
-/// Compute the physical screen-pixel bounds of `hwnd`'s client area.
-///
-/// For frameless Termc windows (`decorations(false)`), the top edge of the
-/// client area aligns with `window_rect.top`, while horizontal sizing borders
-/// are symmetric on the left and right edges.
+/// Compute the physical screen-pixel bounds of `hwnd`'s client area using
+/// Win32 `GetClientRect` + `ClientToScreen(hwnd, (0, 0))` so maximized
+/// frameless windows (whose `WM_NCCALCSIZE` insets the top border below
+/// `GetWindowRect().top`) report exact client coordinates without intruding
+/// onto an upper monitor.
 fn physical_client_bounds(hwnd: HWND) -> Option<Rect> {
-    let mut win_rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
     let mut client_rect = RECT {
         left: 0,
         top: 0,
         right: 0,
         bottom: 0,
     };
+    let mut origin = POINT { x: 0, y: 0 };
     // SAFETY: valid out parameters for a live HWND.
-    if unsafe { GetWindowRect(hwnd, &mut win_rect) } == 0
-        || unsafe { GetClientRect(hwnd, &mut client_rect) } == 0
+    if unsafe { GetClientRect(hwnd, &mut client_rect) } == 0
+        || unsafe { ClientToScreen(hwnd, &mut origin) } == 0
     {
         return None;
     }
-    let win_w = win_rect.right - win_rect.left;
-    let client_w = client_rect.right - client_rect.left;
-    let client_h = client_rect.bottom - client_rect.top;
-    if client_w <= 0 || client_h <= 0 {
-        return None;
-    }
-    let border_x = ((win_w - client_w) / 2).max(0);
-    Some(Rect::new(
-        (win_rect.left + border_x) as f32,
-        win_rect.top as f32,
-        client_w as f32,
-        client_h as f32,
-    ))
+    client_rect_from_origin(origin, client_rect)
 }
 
 fn window_scale(hwnd: HWND, fallback: f32) -> f32 {
@@ -440,5 +486,89 @@ mod tests {
     #[test]
     fn raise_window_no_activate_rejects_null_hwnd_safely() {
         assert!(!raise_window_no_activate(0));
+    }
+
+    #[test]
+    fn client_rect_from_origin_handles_maximized_frameless_window_without_upper_monitor_intrusion()
+    {
+        // Maximized frameless window on a lower monitor (y = 1080..2120):
+        // Win32 `GetWindowRect` would report top = 1072 (-8px border intruding onto the
+        // upper monitor), whereas `ClientToScreen(hwnd, (0, 0))` reports (0, 1080) and
+        // `GetClientRect` reports (0, 0, 1920, 1040).
+        let origin = POINT { x: 0, y: 1080 };
+        let client_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let bounds = client_rect_from_origin(origin, client_rect).expect("valid bounds");
+        assert_eq!(bounds, Rect::new(0.0, 1080.0, 1920.0, 1040.0));
+        // Point on the upper monitor (inside the invisible 8px top resize border) must NOT hit.
+        assert!(!rect_contains_half_open(bounds, 500.0, 1075.0));
+        // Exact top edge and bottom pixel of the client area DO hit.
+        assert!(rect_contains_half_open(bounds, 500.0, 1080.0));
+        assert!(rect_contains_half_open(bounds, 500.0, 2119.0));
+        assert!(!rect_contains_half_open(bounds, 500.0, 2120.0));
+
+        // Degenerate zero-size client rects are rejected.
+        assert_eq!(
+            client_rect_from_origin(
+                origin,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 1040,
+                }
+            ),
+            None
+        );
+        assert_eq!(physical_client_bounds(std::ptr::null_mut()), None);
+    }
+
+    #[test]
+    fn should_skip_top_level_window_filters_dwm_cloaked_and_extended_styles() {
+        // Normal visible, unminimized, uncloaked top-level window is considered.
+        assert!(!should_skip_top_level_window(true, false, 0, false));
+        // DWM-cloaked UWP / other-virtual-desktop window MUST be skipped even when
+        // `IsWindowVisible == TRUE`, `IsIconic == FALSE`, and ex_style == 0.
+        assert!(should_skip_top_level_window(true, false, 0, true));
+        // Invisible, minimized, transparent, and tool windows are skipped.
+        assert!(should_skip_top_level_window(false, false, 0, false));
+        assert!(should_skip_top_level_window(true, true, 0, false));
+        assert!(should_skip_top_level_window(
+            true,
+            false,
+            WS_EX_TRANSPARENT,
+            false
+        ));
+        assert!(should_skip_top_level_window(
+            true,
+            false,
+            WS_EX_TOOLWINDOW,
+            false
+        ));
+        // Null HWND query never reports cloaked.
+        assert!(!is_window_cloaked(std::ptr::null_mut()));
+        // Valid vs degenerate Win32 RECT conversion (used for DWMWA_EXTENDED_FRAME_BOUNDS).
+        assert_eq!(
+            rect_from_win32_rect(RECT {
+                left: 800,
+                top: 0,
+                right: 1600,
+                bottom: 900,
+            }),
+            Some(Rect::new(800.0, 0.0, 800.0, 900.0))
+        );
+        assert_eq!(
+            rect_from_win32_rect(RECT {
+                left: 100,
+                top: 100,
+                right: 100,
+                bottom: 500,
+            }),
+            None
+        );
     }
 }

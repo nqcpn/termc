@@ -359,6 +359,18 @@ pub(crate) fn preview_group_feedback(
     (join_group, color)
 }
 
+/// Half-open rectangle containment (`x in [rect.x, rect.x + rect.w)` and
+/// `y in [rect.y, rect.y + rect.h)`), matching Win32 `RECT` semantics so
+/// adjacent snapped windows hand off cleanly at their shared seam boundary.
+pub(crate) fn rect_contains_half_open(rect: Rect, x: f32, y: f32) -> bool {
+    rect.w > 0.0
+        && rect.h > 0.0
+        && x >= rect.x
+        && x < rect.x + rect.w
+        && y >= rect.y
+        && y < rect.y + rect.h
+}
+
 /// Test whether `cursor` (in `candidate.bounds` coordinate space) falls inside
 /// `candidate`'s active tab-strip drop zone (horizontal titlebar OR left vertical
 /// rail), returning the computed visual insertion slot in `0..=candidate.tab_rects.len()`.
@@ -368,7 +380,7 @@ pub fn hit_test_window_tab_strip_drop(
 ) -> Option<CrossWindowDropTarget> {
     let (cx, cy) = cursor;
     let b = candidate.bounds;
-    if b.w <= 0.0 || b.h <= 0.0 || !b.contains(cx, cy) {
+    if !rect_contains_half_open(b, cx, cy) {
         return None;
     }
     let scale = if candidate.scale > 0.0 {
@@ -420,11 +432,7 @@ pub fn hit_test_cross_window_target(
 ) -> Option<CrossWindowDropTarget> {
     let topmost = candidates
         .iter()
-        .filter(|c| {
-            c.bounds.w > 0.0
-                && c.bounds.h > 0.0
-                && c.bounds.contains(cursor_screen.0, cursor_screen.1)
-        })
+        .filter(|c| rect_contains_half_open(c.bounds, cursor_screen.0, cursor_screen.1))
         .max_by_key(|c| c.z_order)?;
     if topmost.window == source_window {
         return None;
@@ -1088,6 +1096,38 @@ mod tests {
             Some(CrossWindowDropTarget {
                 target_window: win_b,
                 insert_slot: 2,
+            })
+        );
+
+        // Half-open [x, x+w) x [y, y+h) bounds ensure adjacent snapped windows hand off
+        // cleanly at their shared seam pixel without double-matching the left window.
+        let snapped = vec![
+            WindowDropCandidate {
+                window: win_a,
+                bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+                scale: 1.0,
+                tab_rects: sample_tabs(),
+                drop_zone: TabStripDropZone::HorizontalTitlebar,
+                z_order: 2,
+            },
+            WindowDropCandidate {
+                window: win_b,
+                bounds: Rect::new(800.0, 0.0, 800.0, 600.0),
+                scale: 1.0,
+                tab_rects: sample_tabs(),
+                drop_zone: TabStripDropZone::HorizontalTitlebar,
+                z_order: 1,
+            },
+        ];
+        assert_eq!(
+            hit_test_window_tab_strip_drop((800.0, 20.0), &snapped[0]),
+            None
+        );
+        assert_eq!(
+            hit_test_cross_window_target(win_a, (800.0, 20.0), &snapped),
+            Some(CrossWindowDropTarget {
+                target_window: win_b,
+                insert_slot: 0,
             })
         );
     }

@@ -49,6 +49,18 @@ const RAIL_TOGGLE_BTN_W: f32 = 28.0;
 const RAIL_TOGGLE_ICON_SIZE: f32 = 14.0;
 const VERTICAL_TAB_ROW_HEIGHT: f32 = 32.0;
 const VERTICAL_GROUP_HEADER_HEIGHT: f32 = 28.0;
+/// Collapse chevron geometry in the expanded group header: 11px glyph centered on the
+/// shared x=24 icon spine inside the 36px row box (`(36 - 11) / 2 = 12.5px`).
+const GROUP_CHEVRON_SIZE: f32 = 11.0;
+const GROUP_CHEVRON_X: f32 = (RAIL_ROW_BOX_W - GROUP_CHEVRON_SIZE) * 0.5;
+/// Colored group indicator dot geometry in the expanded group header: placed cleanly to
+/// the right of the collapse chevron (`12.5 + 11.0 + 4.5 = 28.0px`) so they never overlap.
+const GROUP_DOT_SIZE: f32 = 8.0;
+const GROUP_EXPANDED_DOT_X: f32 = GROUP_CHEVRON_X + GROUP_CHEVRON_SIZE + 4.5;
+const GROUP_EXPANDED_LABEL_X: f32 = GROUP_EXPANDED_DOT_X + GROUP_DOT_SIZE + 6.0;
+/// Compact 48px group badge dot and spacing before its tab count.
+const GROUP_COMPACT_DOT_SIZE: f32 = 7.0;
+const GROUP_COMPACT_DOT_GAP: f32 = 3.0;
 
 /// Padding between the rail edge and the launcher rows / tab list contents (x = 6).
 const RAIL_LIST_PADDING_X: f32 = 6.0;
@@ -95,6 +107,8 @@ pub struct VerticalRailOutput {
     pub toggle_button_rect: Rect,
     /// Screen-space rect of the group header canvases (expanded header / compact badge).
     pub group_header_canvas_rects: Vec<(TabGroupId, Rect)>,
+    /// Screen-space rect of the expanded-mode left group guide bar beside each group's members.
+    pub group_guide_bar_rects: Vec<(TabGroupId, Rect)>,
     /// Screen-space icon rects drawn inside each vertical tab row, keyed by tab id.
     pub tab_icon_rects: Vec<(TabId, Rect)>,
     /// Screen-space Design A1 micro status badge rects anchored to each tab icon's
@@ -132,6 +146,7 @@ pub fn render_vertical_rail(
     let mut context_menu_open = false;
     let mut toggle_button_rect = Rect::default();
     let mut group_header_canvas_rects = Vec::with_capacity(groups.len());
+    let mut group_guide_bar_rects = Vec::with_capacity(groups.len());
     let mut tab_icon_rects = Vec::with_capacity(tabs.len());
     let mut tab_badge_rects = Vec::with_capacity(tabs.len());
     let mut active_bar_rect: Option<Rect> = None;
@@ -278,13 +293,13 @@ pub fn render_vertical_rail(
                                 if !visible_members.is_empty() {
                                     let group_color = Color::hex(group.color.hex());
                                     // Both modes lay the grouped member rows out identically
-                                    // (same column, gap 2, no extra gutter). In the expanded
-                                    // 220px rail the signature Edge group guide bar is drawn
-                                    // afterwards as a passive overlay at the rail's left edge,
-                                    // so grouped rows keep the exact same (x, y) as collapsed
-                                    // and as ungrouped rows.
-                                    let (_, members_resp) =
-                                        ui.column().w_fill().gap(2).children_with_response(|ui| {
+                                    // (same column, gap 2, no extra gutter). Wrapping the
+                                    // members column in a stack lets the expanded-mode left
+                                    // guide bar position itself relative to the members stack
+                                    // (at rail-local x=1..4 = stack-local x=-5..-2), so it
+                                    // tracks member Y exactly on frame 1 and across scrolling.
+                                    ui.stack().w_fill().children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
                                             for (vi, tab) in &visible_members {
                                                 let is_dragged = active_drag
                                                     .as_ref()
@@ -322,21 +337,19 @@ pub fn render_vertical_rail(
                                                 });
                                             }
                                         });
-                                    if expanded_display {
-                                        let mrect = members_resp.rect();
-                                        let guide_y = mrect.y + 2.0;
-                                        let guide_h = (mrect.h - 4.0).max(1.0);
-                                        ui.stack().absolute().left(1.0).top(guide_y).children(
-                                            |ui| {
-                                                ui.row()
-                                                    .w(3)
-                                                    .h(guide_h)
-                                                    .rounded(2)
-                                                    .bg(group_color)
-                                                    .children(|_| {});
-                                            },
-                                        );
-                                    }
+                                        if expanded_display {
+                                            let (_, guide_resp) = ui
+                                                .row()
+                                                .absolute()
+                                                .left(-5.0)
+                                                .inset_y(2)
+                                                .w(3)
+                                                .rounded(2)
+                                                .bg(group_color)
+                                                .children_with_response(|_| {});
+                                            group_guide_bar_rects.push((gid, guide_resp.rect()));
+                                        }
+                                    });
                                 }
                             }
                         } else {
@@ -427,6 +440,7 @@ pub fn render_vertical_rail(
         context_menu_open,
         toggle_button_rect,
         group_header_canvas_rects,
+        group_guide_bar_rects,
         tab_icon_rects,
         tab_badge_rects,
         active_bar_rect,
@@ -595,7 +609,7 @@ fn render_vertical_group_header(
 
                 // Chevron (right when collapsed, down when expanded): centered on the
                 // shared x=24 icon spine inside the 36px collapsed row box (local x =
-                // 24 - 6 - 5.5 = 12.5 for an 11px glyph) in BOTH expanded and collapsed modes.
+                // 12.5..23.5, center 18.0 -> screen x = 24.0).
                 let chev = if collapsed {
                     IconName::ChevronRight
                 } else {
@@ -603,14 +617,27 @@ fn render_vertical_group_header(
                 };
                 p.icon(
                     chev,
-                    Rect::new((RAIL_ROW_BOX_W - 11.0) * 0.5, (h - 11.0) * 0.5, 11.0, 11.0),
+                    Rect::new(
+                        GROUP_CHEVRON_X,
+                        (h - GROUP_CHEVRON_SIZE) * 0.5,
+                        GROUP_CHEVRON_SIZE,
+                        GROUP_CHEVRON_SIZE,
+                    ),
                     ChromeColors::TEXT_MUTED,
                 );
 
-                // Crisp colored dot centered on the shared x=24 icon spine (local 18 - radius
-                // 4 = 14 inside the 36px row box that starts at rail x=6), identical to the
-                // compact 48px group badge below so toggling never shifts the dot.
-                p.rounded(Rect::new(14.0, (h - 8.0) * 0.5, 8.0, 8.0), 4.0, group_color);
+                // Crisp colored dot placed cleanly to the right of the collapse chevron
+                // (`local x = 28.0..36.0`) so chevron and dot never overlap.
+                p.rounded(
+                    Rect::new(
+                        GROUP_EXPANDED_DOT_X,
+                        (h - GROUP_DOT_SIZE) * 0.5,
+                        GROUP_DOT_SIZE,
+                        GROUP_DOT_SIZE,
+                    ),
+                    GROUP_DOT_SIZE * 0.5,
+                    group_color,
+                );
 
                 // Count badge on the right.
                 let count_str = tab_count.to_string();
@@ -618,7 +645,7 @@ fn render_vertical_group_header(
                 let cw = p.measure(badge_font, &count_str);
                 let bw = (cw + 8.0).max(18.0);
                 let bh = 16.0;
-                let bx = (w - bw - 6.0).max(36.0);
+                let bx = (w - bw - 6.0).max(GROUP_EXPANDED_LABEL_X + 12.0);
                 let by = (h - bh) * 0.5;
                 p.rounded(Rect::new(bx, by, bw, bh), 4.0, group_color.alpha(0.85));
                 p.text(
@@ -628,11 +655,9 @@ fn render_vertical_group_header(
                     group_pill_text_color(group.color),
                 );
 
-                // Truncated group name.
+                // Truncated group name starting cleanly after the colored dot.
                 let label_font = Font::ui(11.5);
-                // Label starts 8px after the 8px dot that is centered on the x=24 spine
-                // (dot right edge = 14 + 8 = 22, label = 22 + 8 = 30).
-                let label_x = 30.0;
+                let label_x = GROUP_EXPANDED_LABEL_X;
                 let avail = (bx - label_x - 6.0).max(12.0);
                 let (display_text, label_color) = if trimmed.is_empty() {
                     ("Unnamed Group", ChromeColors::TEXT_MUTED)
@@ -644,27 +669,58 @@ fn render_vertical_group_header(
             })
     } else {
         // Compact 48px rail group badge: same 28px height as the expanded group header so the
-        // group row never changes height/position when toggling the rail. Width stays inside
-        // the 48px rail (36px icon column, same as compact tab rows).
+        // group row never changes height/position when toggling the rail. Uses a contrasting
+        // surface tint + left accent stripe + visible colored dot and tab count.
         ui.canvas(36, VERTICAL_GROUP_HEADER_HEIGHT as u32)
             .aria_label(&aria)
             .paint(|p| {
                 let (w, h) = p.size();
                 let hovered = p.response().hovered();
-                let fill = if is_drop_hovered {
-                    group_color.mix(Color::hex(0xffffff), 0.22)
+                let bg = if is_drop_hovered {
+                    group_surface_tint(group.color, 0.36)
                 } else if hovered {
-                    group_color.mix(Color::hex(0xffffff), 0.1)
+                    group_surface_tint(group.color, 0.26)
                 } else {
-                    group_color.alpha(0.9)
+                    group_surface_tint(group.color, 0.18)
                 };
-                p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, fill);
-                let font = Font::ui(10.5);
-                // Colored dot at the exact same screen (x, y) as the expanded group header's dot:
-                // both canvases start at the same x and draw the 8px dot at local x=14 (center
-                // x = 6 + 14 + 4 = 24.0 on the shared icon spine), y=(h-8)/2.
-                p.rounded(Rect::new(14.0, (h - 8.0) * 0.5, 8.0, 8.0), 4.0, group_color);
-                let _ = font;
+                p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
+
+                if is_drop_hovered || (collapsed && contains_active) {
+                    p.rounded(
+                        Rect::new(0.0, 0.0, 3.5, h),
+                        2.0,
+                        group_color.mix(Color::hex(0xffffff), 0.25),
+                    );
+                } else {
+                    p.rounded(Rect::new(0.0, 4.0, 3.0, h - 8.0), 1.5, group_color);
+                }
+
+                let count_str = tab_count.to_string();
+                let count_font = Font::ui(10.5);
+                let cw = p.measure(count_font, &count_str);
+                let content_w = GROUP_COMPACT_DOT_SIZE + GROUP_COMPACT_DOT_GAP + cw;
+                let inner_left = 4.0;
+                let inner_w = (w - inner_left - 2.0).max(0.0);
+                let start_x = inner_left + ((inner_w - content_w) * 0.5).max(0.0);
+                p.rounded(
+                    Rect::new(
+                        start_x,
+                        (h - GROUP_COMPACT_DOT_SIZE) * 0.5,
+                        GROUP_COMPACT_DOT_SIZE,
+                        GROUP_COMPACT_DOT_SIZE,
+                    ),
+                    GROUP_COMPACT_DOT_SIZE * 0.5,
+                    group_color,
+                );
+                p.text(
+                    count_font,
+                    (
+                        start_x + GROUP_COMPACT_DOT_SIZE + GROUP_COMPACT_DOT_GAP,
+                        (h - 12.5) * 0.5,
+                    ),
+                    &count_str,
+                    ChromeColors::TEXT_PRIMARY,
+                );
             })
     };
 
@@ -1200,13 +1256,12 @@ fn render_rail_launcher_rows(
             ui.tooltip(&picker, "New Tab with Shell or SSH…");
             // Always open downward from the trigger's start so the menu never covers the
             // chevron row itself in either rail mode.
-            let mut submenu_open = false;
             let dropdown_open = ui
                 .dropdown_menu(&picker)
                 .side(cpui::Side::Bottom)
                 .align(Align::Start)
                 .children(|ui| {
-                    submenu_open = launcher_menu::render_launcher_dropdown(
+                    launcher_menu::render_launcher_dropdown(
                         ui,
                         available_shells,
                         default_shell,
@@ -1215,7 +1270,7 @@ fn render_rail_launcher_rows(
                     );
                 })
                 .is_some();
-            *context_menu_open |= dropdown_open || submenu_open;
+            *context_menu_open |= dropdown_open;
         });
 
     RailLauncherRects {
@@ -1273,6 +1328,7 @@ mod tests {
         tab_list_rect: Option<Rect>,
         toggle_button_rect: Rect,
         group_header_canvas_rects: Vec<(TabGroupId, Rect)>,
+        group_guide_bar_rects: Vec<(TabGroupId, Rect)>,
         tab_icon_rects: Vec<(TabId, Rect)>,
         tab_badge_rects: Vec<(TabId, Rect)>,
         active_bar_rect: Option<Rect>,
@@ -1313,6 +1369,7 @@ mod tests {
                 cap.tab_list_rect = out.tab_list_rect;
                 cap.toggle_button_rect = out.toggle_button_rect;
                 cap.group_header_canvas_rects = out.group_header_canvas_rects;
+                cap.group_guide_bar_rects = out.group_guide_bar_rects;
                 cap.tab_icon_rects = out.tab_icon_rects;
                 cap.tab_badge_rects = out.tab_badge_rects;
                 cap.active_bar_rect = out.active_bar_rect;
@@ -2323,5 +2380,287 @@ mod tests {
             assert!(row.y >= bottom_tab - 0.5);
             assert!(row.y - bottom_tab <= 12.0);
         }
+    }
+
+    #[test]
+    fn expanded_vertical_group_guide_bar_aligns_with_members_under_titlebar_and_scroll() {
+        // Place a 38px top titlebar above the vertical rail (mirroring real Termc layout)
+        // so window-global Y differs from scroll-area local Y by ~75px. The guide bar
+        // must align with the group's members on frame 1, paint colored pixels right next
+        // to them, and track member rows with zero double-drift when scrolled.
+        let gid = TabGroupId(42);
+        let mut tabs = Vec::new();
+        for i in 1..=6u64 {
+            tabs.push(make_tab(i, &format!("Top {i}"), i == 1));
+        }
+        for i in 7..=9u64 {
+            let mut t = make_tab(i, &format!("Grouped {i}"), false);
+            t.group_id = Some(gid);
+            tabs.push(t);
+        }
+        for i in 10..=14u64 {
+            tabs.push(make_tab(i, &format!("Bottom {i}"), false));
+        }
+        let groups = vec![TabGroupView {
+            id: gid,
+            name: "Prod".to_string(),
+            color: TabColor::Green,
+            collapsed: false,
+            tab_count: 3,
+            contains_active: false,
+        }];
+
+        struct TitlebarRailHarness {
+            tabs: Vec<TabItemView>,
+            groups: Vec<TabGroupView>,
+            shell: ShellProfile,
+            captured: Rc<RefCell<Captured>>,
+        }
+
+        impl App for TitlebarRailHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    // Simulated 38px titlebar above the vertical rail.
+                    ui.row()
+                        .w_fill()
+                        .h(38)
+                        .bg(ChromeColors::TITLEBAR_BG)
+                        .children(|_| {});
+                    ui.row().w_fill().h_fill().children(|ui| {
+                        let drag_ctx = TitlebarDragContext::default();
+                        let out = render_vertical_rail(
+                            ui,
+                            &self.tabs,
+                            &self.groups,
+                            false,
+                            true,
+                            false,
+                            &drag_ctx,
+                            std::slice::from_ref(&self.shell),
+                            &self.shell,
+                            &[],
+                        );
+                        let mut cap = self.captured.borrow_mut();
+                        cap.rail_rect = out.rail_rect;
+                        cap.tab_rects = out.tab_rects;
+                        cap.tab_list_rect = out.tab_list_rect;
+                        cap.group_guide_bar_rects = out.group_guide_bar_rects;
+                    });
+                });
+            }
+        }
+
+        let cap = Rc::new(RefCell::new(Captured::default()));
+        let mut app = TitlebarRailHarness {
+            tabs,
+            groups,
+            shell: shell(),
+            captured: cap.clone(),
+        };
+        let mut target = Offscreen::new(900.0, 420.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        let check_alignment = |cap: &Captured, snap: &cpui::Snapshot, label: &str| {
+            let guide = cap
+                .group_guide_bar_rects
+                .iter()
+                .find(|(id, _)| *id == gid)
+                .map(|(_, r)| *r)
+                .expect("guide bar rect");
+            let first = cap
+                .tab_rects
+                .iter()
+                .find(|(id, _)| *id == TabId(7))
+                .map(|(_, r)| *r)
+                .expect("first grouped tab");
+            let last = cap
+                .tab_rects
+                .iter()
+                .find(|(id, _)| *id == TabId(9))
+                .map(|(_, r)| *r)
+                .expect("last grouped tab");
+
+            assert!(
+                (guide.x - (cap.rail_rect.x + 1.0)).abs() < 0.5,
+                "{label}: guide x {} expected {}",
+                guide.x,
+                cap.rail_rect.x + 1.0
+            );
+            assert!(
+                (guide.y - (first.y + 2.0)).abs() < 0.5,
+                "{label}: guide y {} expected {} (first member y={})",
+                guide.y,
+                first.y + 2.0,
+                first.y
+            );
+            let expected_bottom = last.y + last.h - 2.0;
+            assert!(
+                ((guide.y + guide.h) - expected_bottom).abs() < 0.5,
+                "{label}: guide bottom {} expected {}",
+                guide.y + guide.h,
+                expected_bottom
+            );
+
+            // Pixel check inside the visible scroll viewport: green guide pixels appear at
+            // the guide bar rect right beside the grouped members.
+            let list = cap.tab_list_rect.expect("tab list rect");
+            let vis_top = guide.y.max(list.y);
+            let vis_bottom = (guide.y + guide.h).min(list.y + list.h);
+            assert!(vis_bottom > vis_top + 10.0, "{label}: guide bar visible");
+            let visible_guide = Rect::new(guide.x, vis_top, guide.w, vis_bottom - vis_top);
+            let green_px = count_near(snap, visible_guide, Color::hex(TabColor::Green.hex()), 25);
+            assert!(
+                green_px >= 20,
+                "{label}: expected green guide bar pixels in {visible_guide:?}, got {green_px}"
+            );
+            (first.y, guide.y)
+        };
+
+        let (before_member_y, before_guide_y) =
+            check_alignment(&cap.borrow(), target.snapshot(), "unscrolled");
+
+        // Scroll the vertical tab list downward and verify the guide bar moves by the
+        // exact same delta as the member tabs (zero double-drift).
+        let list = cap.borrow().tab_list_rect.expect("tab list rect");
+        ctx.input.pointer = Some((list.x + 80.0, list.y + 80.0));
+        ctx.input.scroll = 90.0;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.scroll = 0.0;
+        ctx.frame(&mut target, &mut app);
+
+        let (after_member_y, after_guide_y) =
+            check_alignment(&cap.borrow(), target.snapshot(), "scrolled");
+        let member_delta = before_member_y - after_member_y;
+        let guide_delta = before_guide_y - after_guide_y;
+        assert!(
+            member_delta > 10.0,
+            "list should have scrolled (member_delta={member_delta})"
+        );
+        assert!(
+            (member_delta - guide_delta).abs() < 0.5,
+            "guide bar scrolled by {guide_delta} vs member delta {member_delta}"
+        );
+    }
+
+    #[test]
+    fn vertical_group_header_separates_chevron_and_dot_and_collapsed_badge_contrasts() {
+        let gid = TabGroupId(9);
+        let group_color = Color::hex(TabColor::Green.hex());
+        let make_tabs = || {
+            let mut t1 = make_tab(1, "API", true);
+            t1.group_id = Some(gid);
+            let mut t2 = make_tab(2, "DB", false);
+            t2.group_id = Some(gid);
+            vec![t1, t2]
+        };
+        let make_groups = || {
+            vec![TabGroupView {
+                id: gid,
+                name: "Prod".to_string(),
+                color: TabColor::Green,
+                collapsed: false,
+                tab_count: 2,
+                contains_active: true,
+            }]
+        };
+
+        // 1. Expanded group header: chevron centered on x=24 spine, dot cleanly to its right
+        //    with zero overlap.
+        const {
+            assert!(GROUP_CHEVRON_X + GROUP_CHEVRON_SIZE + 2.0 <= GROUP_EXPANDED_DOT_X);
+        }
+
+        let e_cap = Rc::new(RefCell::new(Captured::default()));
+        let (e_target, _e_ctx) =
+            render_with_pointer(e_cap.clone(), make_tabs(), make_groups(), true, None);
+        let e_snap = e_target.snapshot();
+        let e_header = e_cap.borrow().group_header_canvas_rects[0].1;
+
+        let chevron_rect = Rect::new(
+            e_header.x + GROUP_CHEVRON_X,
+            e_header.y + (e_header.h - GROUP_CHEVRON_SIZE) * 0.5,
+            GROUP_CHEVRON_SIZE,
+            GROUP_CHEVRON_SIZE,
+        );
+        assert!(
+            (chevron_rect.x + chevron_rect.w * 0.5 - RAIL_ICON_SPINE_X).abs() < 0.01,
+            "expanded group chevron must stay centered on x=24 spine"
+        );
+        let dot_rect = Rect::new(
+            e_header.x + GROUP_EXPANDED_DOT_X,
+            e_header.y + (e_header.h - GROUP_DOT_SIZE) * 0.5,
+            GROUP_DOT_SIZE,
+            GROUP_DOT_SIZE,
+        );
+        assert_eq!(
+            count_near(e_snap, chevron_rect, group_color, 35),
+            0,
+            "colored dot must not overlap/cover the collapse chevron"
+        );
+        // The thin anti-aliased chevron glyph paints lighter neutral pixels over the dark
+        // surface tint background (verify clear luminance lift above the header tint).
+        let header_bg = group_surface_tint(TabColor::Green, 0.16);
+        let bg_luma = (header_bg.r + header_bg.g + header_bg.b) * 255.0;
+        let mut chevron_stroke_px = 0usize;
+        for y in (chevron_rect.y.floor() as u32)..(chevron_rect.y + chevron_rect.h).ceil() as u32 {
+            for x in
+                (chevron_rect.x.floor() as u32)..(chevron_rect.x + chevron_rect.w).ceil() as u32
+            {
+                let px = e_snap.pixels[(y * e_snap.width + x) as usize];
+                let r = ((px >> 16) & 0xff) as f32;
+                let g = ((px >> 8) & 0xff) as f32;
+                let b = (px & 0xff) as f32;
+                if r + g + b > bg_luma + 45.0 {
+                    chevron_stroke_px += 1;
+                }
+            }
+        }
+        assert!(
+            chevron_stroke_px >= 6,
+            "collapse chevron must be visibly painted (got {chevron_stroke_px} stroke px)"
+        );
+        assert!(
+            count_near(e_snap, dot_rect, group_color, 35) >= 24,
+            "group colored dot must be visibly painted beside the chevron"
+        );
+
+        // 2. Collapsed 48px group badge: dark surface tint background (NOT solid group_color),
+        //    with a clearly contrasting saturated group_color dot and bright count text.
+        let c_cap = Rc::new(RefCell::new(Captured::default()));
+        let (c_target, _c_ctx) =
+            render_with_pointer(c_cap.clone(), make_tabs(), make_groups(), false, None);
+        let c_snap = c_target.snapshot();
+        let c_badge = c_cap.borrow().group_header_canvas_rects[0].1;
+        let expected_tint = group_surface_tint(TabColor::Green, 0.18);
+
+        // Top interior strip of the badge should show the contrasting dark tint, not solid green.
+        let top_strip = Rect::new(c_badge.x + 6.0, c_badge.y + 2.0, c_badge.w - 10.0, 4.0);
+        assert!(
+            count_near(c_snap, top_strip, expected_tint, 18) >= 40,
+            "collapsed group badge background must use contrasting surface tint"
+        );
+        assert_eq!(
+            count_near(c_snap, top_strip, group_color, 35),
+            0,
+            "collapsed group badge must not flood background with solid group_color"
+        );
+        // Center band of the badge (excluding the 3px left bar) must contain BOTH saturated
+        // group_color dot pixels AND bright primary-text count pixels.
+        let inner_band = Rect::new(
+            c_badge.x + 5.0,
+            c_badge.y + 6.0,
+            c_badge.w - 7.0,
+            c_badge.h - 12.0,
+        );
+        assert!(
+            count_near(c_snap, inner_band, group_color, 35) >= 16,
+            "collapsed group badge must display a visible colored dot"
+        );
+        assert!(
+            count_near(c_snap, inner_band, ChromeColors::TEXT_PRIMARY, 65) >= 6,
+            "collapsed group badge must display a visible count label"
+        );
     }
 }
