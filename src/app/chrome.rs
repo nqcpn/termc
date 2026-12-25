@@ -1000,8 +1000,8 @@ impl TermcApp {
                     self.merge_tab_into_window(tab_id, target_window, full_slot, ui);
                 }
                 TabDropOutcome::DropOnGroup { tab_id, group_id } => {
-                    let start = self.window.tabs.group_span(group_id).map_or(0, |(s, _)| s);
-                    if self.window.tabs.drag_tab(tab_id, start, Some(group_id)) {
+                    // Prepend to the group's start (`0` clamps to `g_start`).
+                    if self.window.tabs.drag_tab(tab_id, 0, Some(group_id)) {
                         self.window.viewport.request_focus();
                     }
                     if last_raised.is_some_and(|w| w != self.active_window) {
@@ -1222,6 +1222,61 @@ mod tests {
         assert_eq!(visual_slot_to_full_insert_index(&mgr, &vis, 0), 0);
         assert_eq!(visual_slot_to_full_insert_index(&mgr, &vis, 1), 3);
         assert_eq!(visual_slot_to_full_insert_index(&mgr, &vis, 2), 4);
+    }
+
+    #[test]
+    fn apply_in_window_tab_drop_joins_exact_interior_index_keeps_boundary_ungrouped_and_ungroups_outward()
+     {
+        let mut mgr = TabManager::new();
+        let u0 = add_dummy(&mut mgr, "U0");
+        let g0 = add_dummy(&mut mgr, "G0");
+        let g1 = add_dummy(&mut mgr, "G1");
+        let g2 = add_dummy(&mut mgr, "G2");
+        let u1 = add_dummy(&mut mgr, "U1");
+
+        let g = mgr
+            .create_group_with_tab(g0, "Prod", Some(TabColor::Green))
+            .unwrap();
+        assert!(mgr.add_tab_to_group(g1, g));
+        assert!(mgr.add_tab_to_group(g2, g));
+        // Order: [u0, g0(G), g1(G), g2(G), u1]
+
+        // 1. Drag ungrouped u0 into the interior gap between g0 and g1 (visual_slot = 2)
+        //    -> joins G at exact position between g0 and g1: [g0, u0, g1, g2, u1].
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop(&mut mgr, &vis, u0, 2));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![g0, u0, g1, g2, u1]);
+        assert_eq!(mgr.tab_group_id(u0), Some(g));
+
+        // 2. Drag grouped u0 out past ungrouped u1 to the end (visual_slot = 5) -> leaves G cleanly.
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop(&mut mgr, &vis, u0, vis.len()));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![g0, g1, g2, u1, u0]);
+        assert_eq!(mgr.tab_group_id(u0), None);
+
+        // 3. Drag ungrouped u1 into the interior gap between g1 and g2 (visual_slot = 2)
+        //    -> joins G at exact position between g1 and g2: [g0, g1, u1, g2, u0].
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop(&mut mgr, &vis, u1, 2));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![g0, g1, u1, g2, u0]);
+        assert_eq!(mgr.tab_group_id(u1), Some(g));
+
+        // 4. Drag ungrouped u0 to the left boundary before g0 (visual_slot = 0) -> stays ungrouped!
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop(&mut mgr, &vis, u0, 0));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![u0, g0, g1, u1, g2]);
+        assert_eq!(mgr.tab_group_id(u0), None);
+
+        // 5. Drag ungrouped u0 to the right boundary after g2 (visual_slot = 5) -> stays ungrouped!
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop(&mut mgr, &vis, u0, vis.len()));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![g0, g1, u1, g2, u0]);
+        assert_eq!(mgr.tab_group_id(u0), None);
     }
 
     #[test]

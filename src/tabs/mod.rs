@@ -788,15 +788,27 @@ impl TabManager {
         }
 
         detached.tab.id = new_tab_id;
-        detached.tab.group_id = None;
+        let idx = insert_index.min(self.tabs.len());
+        let inferred_group = (idx > 0 && idx < self.tabs.len())
+            .then(|| {
+                let prev = self.tabs[idx - 1].group_id;
+                let next = self.tabs[idx].group_id;
+                prev.filter(|&g| Some(g) == next)
+            })
+            .flatten();
+        detached.tab.group_id = inferred_group;
         detached.tab.root.remap_pane_ids(&id_map);
         if let Some(&new_active) = id_map.get(&detached.tab.active_pane) {
             detached.tab.active_pane = new_active;
         }
 
-        let idx = insert_index.min(self.tabs.len());
         self.tabs.insert(idx, detached.tab);
         self.active_index = idx;
+        if let Some(gid) = inferred_group
+            && let Some(group) = self.group_mut(gid)
+        {
+            group.collapsed = false;
+        }
         self.normalize_groups();
         (new_tab_id, remapping)
     }
@@ -1135,15 +1147,16 @@ impl TabManager {
     }
 
     /// Drag the tab with `tab_id` onto the drop slot at `slot`, where
-    /// `target_group` is the group of the tab (or group header) under the
-    /// pointer (`None` for an ungrouped tab or the empty strip). This is the
-    /// single entry point for Stage-2 UI drag-and-drop:
+    /// `target_group` is the group of the drop target (`None` for an ungrouped
+    /// tab or the empty strip). This is the single entry point for Stage-2 UI
+    /// drag-and-drop:
     ///
     /// - `target_group == None`: the tab leaves any group it was in and is
     ///   moved to `slot`.
-    /// - `target_group == Some(g)`: the tab joins group `g`. A tab dropped on
-    ///   or before the group's first slot is prepended; otherwise it is
-    ///   appended to the group. The group is expanded so the tab is visible.
+    /// - `target_group == Some(g)`: the tab joins group `g` at `slot` (clamped
+    ///   to `g`'s span in post-removal coordinates so dropping between two
+    ///   members inserts at that exact interior position, and `0` prepends).
+    ///   The group is expanded so the tab is visible.
     ///
     /// Returns `false` if an id is unknown or nothing changed.
     // Wired in Stage 2 vertical tabs & tab groups UI
@@ -1170,14 +1183,12 @@ impl TabManager {
                     }
                     return self.reorder_tab_in_place(from, target);
                 }
-                let prepend = to <= start;
-                let destination = if prepend {
-                    start
-                } else if from < start {
-                    end
+                let (g_start, g_end) = if from < start {
+                    (start - 1, end - 1)
                 } else {
-                    end + 1
+                    (start, end)
                 };
+                let destination = to.clamp(g_start, g_end + 1);
                 let previous_group = self.tabs[from].group_id;
                 self.regroup_tab(from, Some(group_id), destination);
                 // Leaving the old group may have emptied it.
@@ -2833,6 +2844,57 @@ mod tests {
         // Unknown ids are rejected.
         assert!(!mgr.drag_tab(TabId(999), 0, None));
         assert!(!mgr.drag_tab(t4, 0, Some(TabGroupId(999))));
+    }
+
+    #[test]
+    fn drag_tab_joins_group_at_exact_interior_slot_and_cross_window_attach_joins_interior_group() {
+        let mut mgr = TabManager::new();
+        let (u0, _) = add_plain_tab(&mut mgr, "u0");
+        let (g0, _) = add_plain_tab(&mut mgr, "g0");
+        let (g1, _) = add_plain_tab(&mut mgr, "g1");
+        let (g2, _) = add_plain_tab(&mut mgr, "g2");
+        let (u1, _) = add_plain_tab(&mut mgr, "u1");
+        let g = mgr
+            .create_group_with_tab(g0, "Work", Some(TabColor::Green))
+            .unwrap();
+        assert!(mgr.add_tab_to_group(g1, g));
+        assert!(mgr.add_tab_to_group(g2, g));
+        // Order: [u0, g0(G), g1(G), g2(G), u1]
+
+        // Dragging u0 (before G) into post-removal slot 1 (between g0 and g1) joins at index 1.
+        assert!(mgr.drag_tab(u0, 1, Some(g)));
+        assert_eq!(tab_ids(&mgr), vec![g0, u0, g1, g2, u1]);
+        assert_eq!(group_of(&mgr, u0), Some(g));
+        assert_group_invariants(&mgr);
+
+        // Dragging u1 (after G) into slot 3 (between g1 and g2) joins at index 3.
+        assert!(mgr.drag_tab(u1, 3, Some(g)));
+        assert_eq!(tab_ids(&mgr), vec![g0, u0, g1, u1, g2]);
+        assert_eq!(group_of(&mgr, u1), Some(g));
+        assert_group_invariants(&mgr);
+
+        // Dragging g1 out to slot 0 (outside G) leaves G without splitting remaining members.
+        assert!(mgr.drag_tab(g1, 0, None));
+        assert_eq!(tab_ids(&mgr), vec![g1, g0, u0, u1, g2]);
+        assert_eq!(group_of(&mgr, g1), None);
+        assert_group_invariants(&mgr);
+
+        // Cross-window attach_tab_at strictly inside G's span (between g0 and u0) joins G at that slot.
+        let mut other = TabManager::new();
+        let (ext_in, _) = add_plain_tab(&mut other, "ext-in");
+        let (ext_edge, _) = add_plain_tab(&mut other, "ext-edge");
+        let d_in = other.detach_tab_allow_empty(ext_in).unwrap();
+        let (new_in, _) = mgr.attach_tab_at(d_in, 2);
+        assert_eq!(group_of(&mgr, new_in), Some(g));
+        assert_eq!(tab_ids(&mgr), vec![g1, g0, new_in, u0, u1, g2]);
+        assert_group_invariants(&mgr);
+
+        // Cross-window attach_tab_at at G's boundary (between ungrouped g1 and grouped g0) stays ungrouped.
+        let d_edge = other.detach_tab_allow_empty(ext_edge).unwrap();
+        let (new_edge, _) = mgr.attach_tab_at(d_edge, 1);
+        assert_eq!(group_of(&mgr, new_edge), None);
+        assert_eq!(tab_ids(&mgr), vec![g1, new_edge, g0, new_in, u0, u1, g2]);
+        assert_group_invariants(&mgr);
     }
 
     #[test]

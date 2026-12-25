@@ -314,6 +314,51 @@ pub fn incoming_row_insert_edge(
     }
 }
 
+/// If `insert_slot` (`0..=visible_tabs.len()`) lies strictly between two visible
+/// members of the same group, return that group's id so both the insertion
+/// indicator and drop handler treat it as joining/reordering inside the group.
+pub(crate) fn interior_group_for_slot(
+    visible_tabs: &[&super::TabItemView],
+    insert_slot: usize,
+) -> Option<TabGroupId> {
+    let prev_gid = insert_slot
+        .checked_sub(1)
+        .and_then(|i| visible_tabs.get(i))?
+        .group_id?;
+    let next_gid = visible_tabs.get(insert_slot)?.group_id?;
+    (prev_gid == next_gid).then_some(prev_gid)
+}
+
+/// Compute the active group-join highlight target (`join_group`) and group-colored
+/// insertion bar tint (`insert_color`) for the current drag preview slot.
+pub(crate) fn preview_group_feedback(
+    visible_tabs: &[&super::TabItemView],
+    groups: &[super::TabGroupView],
+    incoming_drop_slot: Option<usize>,
+    reorder_preview: Option<(usize, usize)>,
+) -> (Option<TabGroupId>, Option<cpui::Color>) {
+    let (slot, dragged_group) = if let Some(slot) = incoming_drop_slot {
+        (slot, None)
+    } else if let Some((from, slot)) = reorder_preview {
+        if slot_to_move_index(from, slot, visible_tabs.len()).is_none() {
+            return (None, None);
+        }
+        (slot, visible_tabs.get(from).and_then(|t| t.group_id))
+    } else {
+        return (None, None);
+    };
+
+    let Some(gid) = interior_group_for_slot(visible_tabs, slot) else {
+        return (None, None);
+    };
+    let color = groups
+        .iter()
+        .find(|g| g.id == gid)
+        .map(|g| cpui::Color::hex(g.color.hex()));
+    let join_group = (dragged_group != Some(gid)).then_some(gid);
+    (join_group, color)
+}
+
 /// Test whether `cursor` (in `candidate.bounds` coordinate space) falls inside
 /// `candidate`'s active tab-strip drop zone (horizontal titlebar OR left vertical
 /// rail), returning the computed visual insertion slot in `0..=candidate.tab_rects.len()`.
@@ -1088,6 +1133,107 @@ mod tests {
         assert_eq!(
             compute_detached_window_position(None, (1100.0, 700.0), None, &monitors),
             None
+        );
+    }
+
+    #[test]
+    fn interior_group_slot_and_preview_feedback_cover_join_boundary_and_modes() {
+        use super::super::{TabGroupView, TabItemView};
+
+        let gid = TabGroupId(10);
+        let group = TabGroupView {
+            id: gid,
+            name: "Prod".to_string(),
+            color: TabColor::Green,
+            collapsed: false,
+            tab_count: 3,
+            contains_active: false,
+        };
+        let make_view = |id: u64, group_id: Option<TabGroupId>| TabItemView {
+            id: TabId(id),
+            title: format!("T{id}"),
+            detail: String::new(),
+            color: None,
+            group_id,
+            is_ssh: false,
+            active: id == 0,
+            alive: true,
+            connecting: false,
+            hidden: false,
+        };
+        // [u0(0), g0(1, G), g1(2, G), g2(3, G), u1(4)]
+        let owned = [
+            make_view(0, None),
+            make_view(1, Some(gid)),
+            make_view(2, Some(gid)),
+            make_view(3, Some(gid)),
+            make_view(4, None),
+        ];
+        let refs: Vec<&TabItemView> = owned.iter().collect();
+        let groups = [group];
+        let expected_color = cpui::Color::hex(TabColor::Green.hex());
+
+        // Strictly interior slots (between g0/g1 and g1/g2) infer G; boundary slots return None.
+        assert_eq!(interior_group_for_slot(&refs, 0), None);
+        assert_eq!(interior_group_for_slot(&refs, 1), None);
+        assert_eq!(interior_group_for_slot(&refs, 2), Some(gid));
+        assert_eq!(interior_group_for_slot(&refs, 3), Some(gid));
+        assert_eq!(interior_group_for_slot(&refs, 4), None);
+        assert_eq!(interior_group_for_slot(&refs, 5), None);
+
+        // Dragging ungrouped u0 (index 0) into interior slot 2 highlights G and colors the bar.
+        assert_eq!(
+            preview_group_feedback(&refs, &groups, None, Some((0, 2))),
+            (Some(gid), Some(expected_color))
+        );
+        // Dragging u0 to boundary slot 4 (after g2) leaves join_group & insert_color None.
+        assert_eq!(
+            preview_group_feedback(&refs, &groups, None, Some((0, 4))),
+            (None, None)
+        );
+        // Reordering member g0 (index 1) within G to slot 3 tints the bar without join_group highlight.
+        assert_eq!(
+            preview_group_feedback(&refs, &groups, None, Some((1, 3))),
+            (None, Some(expected_color))
+        );
+        // Incoming cross-window drop into interior slot 3 highlights G and colors the bar.
+        assert_eq!(
+            preview_group_feedback(&refs, &groups, Some(3), None),
+            (Some(gid), Some(expected_color))
+        );
+        // Incoming cross-window drop at boundary slot 1 stays ungrouped.
+        assert_eq!(
+            preview_group_feedback(&refs, &groups, Some(1), None),
+            (None, None)
+        );
+
+        // Vertical mode drop between two members resolves Reorder with that exact visual_slot.
+        let v_rects = vec![
+            (TabId(0), Rect::new(6.0, 40.0, 208.0, 32.0)),
+            (TabId(1), Rect::new(6.0, 106.0, 208.0, 32.0)),
+            (TabId(2), Rect::new(6.0, 140.0, 208.0, 32.0)),
+            (TabId(3), Rect::new(6.0, 174.0, 208.0, 32.0)),
+            (TabId(4), Rect::new(6.0, 210.0, 208.0, 32.0)),
+        ];
+        assert_eq!(
+            evaluate_tab_drop_for_mode(
+                &payload(TabId(0)),
+                Some((80.0, 150.0)), // between g0(mid=122) and g1(mid=156) -> slot 2
+                (1100.0, 700.0),
+                false,
+                &v_rects,
+                &[(gid, Rect::new(6.0, 76.0, 208.0, 28.0))],
+                5,
+                TabStripOrientation::Vertical,
+                220.0,
+                None,
+            ),
+            TabDropOutcome::Reorder {
+                tab_id: TabId(0),
+                from: 0,
+                to: 1,
+                visual_slot: 2,
+            }
         );
     }
 }

@@ -9,7 +9,8 @@ use crate::session::ShellProfile;
 use crate::tabs::{TabGroupId, TabId};
 use crate::ui::titlebar::drag::{
     InsertEdge, TabDragPayload, TabStripOrientation, compute_vertical_insert_slot,
-    hit_test_group_header, incoming_row_insert_edge, row_insert_edge, should_detach_tab_for_mode,
+    hit_test_group_header, incoming_row_insert_edge, preview_group_feedback, row_insert_edge,
+    should_detach_tab_for_mode,
 };
 use crate::ui::titlebar::group_pill::{
     group_pill_text_color, group_surface_tint, render_group_context_menu,
@@ -186,6 +187,13 @@ pub fn render_vertical_rail(
         None
     };
 
+    let (preview_join_group, insert_color) = preview_group_feedback(
+        &visible_tabs,
+        groups,
+        drag_ctx.incoming_drop_slot,
+        reorder_preview,
+    );
+
     let receiving_drop = drag_ctx.incoming_drop_slot.is_some();
     let rail_bg = if receiving_drop {
         ChromeColors::TITLEBAR_BG.mix(ChromeColors::TAB_ACCENT, 0.12)
@@ -242,7 +250,8 @@ pub fn render_vertical_rail(
                             }
                             let group_slice = &tabs[start..idx];
                             if let Some(group) = groups.iter().find(|g| g.id == gid) {
-                                let is_drop_hovered = drag_hovered_group == Some(gid);
+                                let is_drop_hovered = drag_hovered_group == Some(gid)
+                                    || preview_join_group == Some(gid);
                                 ui.key(("vgroup", gid), |ui| {
                                     let (grect, gcanvas) = render_vertical_group_header(
                                         ui,
@@ -300,6 +309,7 @@ pub fn render_vertical_rail(
                                                             &mut pending_tab_grab,
                                                             is_dragged,
                                                             insert_edge,
+                                                            insert_color,
                                                             &mut actions,
                                                             &mut context_menu_open,
                                                         );
@@ -356,6 +366,7 @@ pub fn render_vertical_rail(
                                         &mut pending_tab_grab,
                                         is_dragged,
                                         insert_edge,
+                                        insert_color,
                                         &mut actions,
                                         &mut context_menu_open,
                                     );
@@ -700,6 +711,7 @@ fn render_vertical_tab_row(
     pending_tab_grab: &mut Option<(TabId, (f32, f32))>,
     is_dragged: bool,
     insert_edge: Option<InsertEdge>,
+    insert_color: Option<Color>,
     actions: &mut Vec<TitlebarAction>,
     context_menu_open: &mut bool,
 ) -> (Rect, Rect, Option<Rect>, Option<Rect>) {
@@ -983,6 +995,7 @@ fn render_vertical_tab_row(
             let _ = box_resp;
 
             // Horizontal 2px reorder / cross-window drop insertion bar overlay.
+            let bar_color = insert_color.unwrap_or(ChromeColors::TAB_ACCENT);
             match insert_edge {
                 Some(InsertEdge::Top) => {
                     ui.row()
@@ -990,7 +1003,7 @@ fn render_vertical_tab_row(
                         .inset_x(4)
                         .top(0)
                         .h(2)
-                        .bg(ChromeColors::TAB_ACCENT)
+                        .bg(bar_color)
                         .rounded(1)
                         .children(|_| {});
                 }
@@ -1000,7 +1013,7 @@ fn render_vertical_tab_row(
                         .inset_x(4)
                         .bottom(0)
                         .h(2)
-                        .bg(ChromeColors::TAB_ACCENT)
+                        .bg(bar_color)
                         .rounded(1)
                         .children(|_| {});
                 }

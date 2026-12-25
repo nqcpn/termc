@@ -24,6 +24,7 @@ pub(crate) const TAB_ICON_SIZE: f32 = 13.0;
 pub(crate) struct TabPillDragVisual {
     pub is_dragged: bool,
     pub insert_edge: Option<InsertEdge>,
+    pub insert_color: Option<Color>,
 }
 
 /// Design A1 micro status badge (Discord / VS Code style, silent when online): only
@@ -319,6 +320,7 @@ pub(crate) fn render_tab_pill(
         });
 
         // Non-interactive 2px reorder insertion bar overlay (never shifts tab widths).
+        let bar_color = drag_visual.insert_color.unwrap_or(ChromeColors::TAB_ACCENT);
         match drag_visual.insert_edge {
             Some(InsertEdge::Left) => {
                 ui.row()
@@ -326,7 +328,7 @@ pub(crate) fn render_tab_pill(
                     .inset_y(2)
                     .left(0)
                     .w(2)
-                    .bg(ChromeColors::TAB_ACCENT)
+                    .bg(bar_color)
                     .rounded(1)
                     .children(|_| {});
             }
@@ -336,7 +338,7 @@ pub(crate) fn render_tab_pill(
                     .inset_y(2)
                     .right(0)
                     .w(2)
-                    .bg(ChromeColors::TAB_ACCENT)
+                    .bg(bar_color)
                     .rounded(1)
                     .children(|_| {});
             }

@@ -2954,4 +2954,166 @@ mod tests {
         assert_eq!(ca.load(Ordering::SeqCst), 1);
         assert_eq!(cb.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn offscreen_drag_ungrouped_tab_into_group_middle_joins_and_boundary_stays_ungrouped() {
+        use crate::tabs::TabColor;
+        use std::sync::atomic::Ordering;
+
+        for vertical in [false, true] {
+            let mut app = TermcApp::new();
+            app.window.initialized = true;
+            app.window.vertical_tabs = vertical;
+            let shell = ShellProfile {
+                id: "pwsh".to_string(),
+                name: "PowerShell".to_string(),
+                program: "pwsh".to_string(),
+                args: Vec::new(),
+                cwd: None,
+            };
+
+            let (bu0, cu0, _) = TrackingBackend::new();
+            let (bg0, cg0, _) = TrackingBackend::new();
+            let (bg1, cg1, _) = TrackingBackend::new();
+            let (bu1, cu1, _) = TrackingBackend::new();
+            let u0 = app.window.tabs.add_tab(
+                shell.clone(),
+                TerminalState::new("U0".to_string(), GridSize::new(80, 24), bu0),
+            );
+            let g0 = app.window.tabs.add_tab(
+                shell.clone(),
+                TerminalState::new("G0".to_string(), GridSize::new(80, 24), bg0),
+            );
+            let g1 = app.window.tabs.add_tab(
+                shell.clone(),
+                TerminalState::new("G1".to_string(), GridSize::new(80, 24), bg1),
+            );
+            let u1 = app.window.tabs.add_tab(
+                shell,
+                TerminalState::new("U1".to_string(), GridSize::new(80, 24), bu1),
+            );
+            let gid = app
+                .window
+                .tabs
+                .create_group_with_tab(g0, "Prod", Some(TabColor::Green))
+                .unwrap();
+            assert!(app.window.tabs.add_tab_to_group(g1, gid));
+            // Order: [u0, g0(G), g1(G), u1]
+
+            let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+            let mut ctx = Context::new(Theme::dark());
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+
+            let rect_of = |app: &TermcApp, id: TabId| -> Rect {
+                app.window
+                    .tab_strip_rects
+                    .iter()
+                    .find(|(tid, _)| *tid == id)
+                    .map(|(_, r)| *r)
+                    .expect("tab rect")
+            };
+
+            // 1. Drag u0 strictly between g0 and g1 (midpoint between g0 center and g1 center) -> joins G!
+            let ru0 = rect_of(&app, u0);
+            let rg0 = rect_of(&app, g0);
+            let rg1 = rect_of(&app, g1);
+            let start_u0 = (ru0.x + ru0.w * 0.5, ru0.y + ru0.h * 0.5);
+            let mid_group = if vertical {
+                (
+                    rg0.x + rg0.w * 0.5,
+                    (rg0.y + rg0.h * 0.5 + rg1.y + rg1.h * 0.5) * 0.5,
+                )
+            } else {
+                (
+                    (rg0.x + rg0.w * 0.5 + rg1.x + rg1.w * 0.5) * 0.5,
+                    rg0.y + rg0.h * 0.5,
+                )
+            };
+            ctx.input.pointer = Some(start_u0);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.pointer = Some(mid_group);
+            ctx.frame(&mut target, &mut app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            ctx.frame(&mut target, &mut app);
+
+            let ids: Vec<TabId> = app.window.tabs.tabs().iter().map(|t| t.id).collect();
+            assert_eq!(
+                ids,
+                vec![g0, u0, g1, u1],
+                "vertical={vertical}: u0 must join G strictly between g0 and g1"
+            );
+            assert_eq!(app.window.tabs.tab_group_id(u0), Some(gid));
+
+            // 2. Drag u0 out past u1 (to the end) -> leaves G cleanly!
+            let ru0_now = rect_of(&app, u0);
+            let ru1_now = rect_of(&app, u1);
+            let end_pt = if vertical {
+                (ru1_now.x + ru1_now.w * 0.5, ru1_now.y + ru1_now.h * 0.85)
+            } else {
+                (ru1_now.x + ru1_now.w * 0.85, ru1_now.y + ru1_now.h * 0.5)
+            };
+            ctx.input.pointer = Some((ru0_now.x + ru0_now.w * 0.5, ru0_now.y + ru0_now.h * 0.5));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.pointer = Some(end_pt);
+            ctx.frame(&mut target, &mut app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            ctx.frame(&mut target, &mut app);
+
+            let ids: Vec<TabId> = app.window.tabs.tabs().iter().map(|t| t.id).collect();
+            assert_eq!(
+                ids,
+                vec![g0, g1, u1, u0],
+                "vertical={vertical}: dragging u0 out past u1 must leave G"
+            );
+            assert_eq!(app.window.tabs.tab_group_id(u0), None);
+
+            // 3. Drag u0 to the outer boundary before g0 -> stays ungrouped!
+            let ru0_end = rect_of(&app, u0);
+            let rg0_now = rect_of(&app, g0);
+            let before_group = if vertical {
+                (rg0_now.x + rg0_now.w * 0.5, rg0_now.y + 4.0)
+            } else {
+                (rg0_now.x + 4.0, rg0_now.y + rg0_now.h * 0.5)
+            };
+            ctx.input.pointer = Some((ru0_end.x + ru0_end.w * 0.5, ru0_end.y + ru0_end.h * 0.5));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.pointer = Some(before_group);
+            ctx.frame(&mut target, &mut app);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            ctx.frame(&mut target, &mut app);
+
+            let ids: Vec<TabId> = app.window.tabs.tabs().iter().map(|t| t.id).collect();
+            assert_eq!(
+                ids,
+                vec![u0, g0, g1, u1],
+                "vertical={vertical}: dropping u0 before g0 boundary must stay ungrouped"
+            );
+            assert_eq!(app.window.tabs.tab_group_id(u0), None);
+
+            assert!(app.close_requested(Window::MAIN));
+            assert_eq!(cu0.load(Ordering::SeqCst), 1);
+            assert_eq!(cg0.load(Ordering::SeqCst), 1);
+            assert_eq!(cg1.load(Ordering::SeqCst), 1);
+            assert_eq!(cu1.load(Ordering::SeqCst), 1);
+        }
+    }
 }

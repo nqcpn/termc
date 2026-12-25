@@ -242,6 +242,13 @@ pub fn render_titlebar(
         None
     };
 
+    let (preview_join_group, insert_color) = drag::preview_group_feedback(
+        &visible_tabs,
+        groups,
+        drag_ctx.incoming_drop_slot,
+        reorder_preview,
+    );
+
     let receiving_drop = !vertical_tabs && drag_ctx.incoming_drop_slot.is_some();
     let titlebar_bg = if receiving_drop {
         ChromeColors::TITLEBAR_BG.mix(ChromeColors::TAB_ACCENT, 0.14)
@@ -433,7 +440,8 @@ pub fn render_titlebar(
                                                 })
                                                 .collect();
                                         let group_color = Color::hex(group.color.hex());
-                                        let is_drop_hovered = drag_hovered_group == Some(gid);
+                                        let is_drop_hovered = drag_hovered_group == Some(gid)
+                                            || preview_join_group == Some(gid);
                                         let show_underline = !visible_members.is_empty();
 
                                         ui.key(("hgroup", gid), |ui| {
@@ -486,6 +494,7 @@ pub fn render_titlebar(
                                                                     tab_pill::TabPillDragVisual {
                                                                         is_dragged,
                                                                         insert_edge,
+                                                                        insert_color,
                                                                     };
                                                                 ui.key(tab.id, |ui| {
                                                                     let rect =
@@ -555,6 +564,7 @@ pub fn render_titlebar(
                                         let visual = tab_pill::TabPillDragVisual {
                                             is_dragged,
                                             insert_edge,
+                                            insert_color,
                                         };
                                         ui.key(tab.id, |ui| {
                                             let rect = tab_pill::render_tab_pill(
