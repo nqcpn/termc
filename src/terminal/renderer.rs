@@ -60,6 +60,13 @@ impl CellMetrics {
         (col, row, right_half)
     }
 
+    /// Map a local pointer coordinate `(x, y)` inside the terminal area to 1-based
+    /// `(col, row)` coordinates clamped to `1..=cols` and `1..=rows` for VT mouse reporting.
+    pub fn hit_test_1based(&self, x: f32, y: f32, cols: usize, rows: usize) -> (usize, usize) {
+        let (col, row, _) = self.hit_test(x, y, cols, rows);
+        (col + 1, row + 1)
+    }
+
     /// Compute the local rectangle of cell `(col, row)` inside the terminal area (for IME caret).
     pub fn cell_rect_local(&self, col: usize, row: usize) -> Rect {
         Rect::new(
@@ -693,6 +700,11 @@ mod tests {
         assert_eq!(cm.hit_test(-5.0, -5.0, 80, 24), (0, 0, false));
         assert_eq!(cm.hit_test(10_000.0, 10_000.0, 80, 24).0, 79);
         assert_eq!(cm.hit_test(10_000.0, 10_000.0, 80, 24).1, 23);
+
+        // 1-based VT mouse coordinates match hit_test + 1 and clamp to 1..=cols / 1..=rows.
+        assert_eq!(cm.hit_test_1based(r.x + 2.0, r.y + 5.0, 80, 24), (6, 4));
+        assert_eq!(cm.hit_test_1based(-5.0, -5.0, 80, 24), (1, 1));
+        assert_eq!(cm.hit_test_1based(10_000.0, 10_000.0, 80, 24), (80, 24));
     }
 
     #[test]

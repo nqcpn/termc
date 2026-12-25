@@ -357,4 +357,173 @@ mod tests {
 
         app.window.tabs.close_all();
     }
+
+    #[test]
+    fn offscreen_mouse_reporting_shift_bypass_and_alt_scroll() {
+        use crate::session::{PtySize, SessionBackend, SessionEvent};
+        use parking_lot::Mutex;
+
+        struct RecordingBackend {
+            written: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl SessionBackend for RecordingBackend {
+            fn write(&self, data: &[u8]) -> std::io::Result<()> {
+                self.written.lock().push(data.to_vec());
+                Ok(())
+            }
+            fn resize(&self, _size: PtySize) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn try_recv(&self) -> Option<SessionEvent> {
+                None
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn close(&self) {}
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let term = TerminalState::new(
+            "mouse-test",
+            GridSize::new(80, 24),
+            Box::new(RecordingBackend {
+                written: Arc::clone(&written),
+            }),
+        );
+        app.window
+            .tabs
+            .add_tab(app.services.default_shell.clone(), term);
+
+        let mut target = Offscreen::new(1000.0, 600.0, 1.0).expect("offscreen target");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+
+        // Populate a line of text and enable SGR + drag reporting (1002 + 1006).
+        app.window
+            .tabs
+            .active_pane_mut()
+            .unwrap()
+            .terminal
+            .feed_bytes(b"hello world from termc\r\n\x1b[?1002h\x1b[?1006h");
+        ctx.frame(&mut target, &mut app);
+        written.lock().clear();
+
+        // 1. Left press -> drag across cells -> release forwards SGR events and suppresses local selection.
+        ctx.input.pointer = Some((60.0, 100.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.pressed = false;
+        ctx.input.pointer = Some((140.0, 100.0));
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
+
+        let sent: Vec<String> = written
+            .lock()
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        assert_eq!(sent.len(), 3, "expected Press, Drag, Release; got {sent:?}");
+        assert!(sent[0].starts_with("\x1b[<0;") && sent[0].ends_with('M'));
+        assert!(sent[1].starts_with("\x1b[<32;") && sent[1].ends_with('M'));
+        assert!(sent[2].starts_with("\x1b[<0;") && sent[2].ends_with('m'));
+        assert!(
+            app.window
+                .tabs
+                .active_pane()
+                .unwrap()
+                .terminal
+                .selected_text()
+                .is_none(),
+            "mouse reporting must suppress local text selection"
+        );
+
+        // 2. Right click forwards Right Press + Release instead of local paste/copy.
+        written.lock().clear();
+        ctx.input.pointer = Some((100.0, 100.0));
+        ctx.input.secondary = true;
+        ctx.frame(&mut target, &mut app);
+        let right_sent: Vec<String> = written
+            .lock()
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        assert_eq!(right_sent.len(), 2, "got {right_sent:?}");
+        assert!(right_sent[0].starts_with("\x1b[<2;") && right_sent[0].ends_with('M'));
+        assert!(right_sent[1].starts_with("\x1b[<2;") && right_sent[1].ends_with('m'));
+
+        // 3. Wheel up forwards SGR wheel 64.
+        written.lock().clear();
+        ctx.input.pointer = Some((100.0, 100.0));
+        ctx.input.scroll = -30.0;
+        ctx.frame(&mut target, &mut app);
+        let wheel_sent: Vec<String> = written
+            .lock()
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        assert!(!wheel_sent.is_empty());
+        assert!(wheel_sent[0].starts_with("\x1b[<64;") && wheel_sent[0].ends_with('M'));
+
+        // 4. Holding Shift bypasses mouse reporting so local drag selection works.
+        written.lock().clear();
+        ctx.input.shift = true;
+        ctx.input.pointer = Some((15.0, 56.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.pressed = false;
+        ctx.input.pointer = Some((120.0, 56.0));
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.shift = false;
+
+        assert!(
+            written.lock().is_empty(),
+            "Shift+drag must bypass mouse reporting"
+        );
+        assert!(
+            app.window
+                .tabs
+                .active_pane()
+                .unwrap()
+                .terminal
+                .selected_text()
+                .is_some(),
+            "Shift+drag should produce a local text selection"
+        );
+
+        // 5. Turning off mouse reporting and entering alt-screen + app-cursor enables arrow wheel fallback.
+        app.window
+            .tabs
+            .active_pane_mut()
+            .unwrap()
+            .terminal
+            .feed_bytes(b"\x1b[?1002l\x1b[?1006l\x1b[?1049h\x1b[?1h");
+        ctx.frame(&mut target, &mut app);
+        written.lock().clear();
+
+        ctx.input.pointer = Some((100.0, 100.0));
+        ctx.input.scroll = -30.0;
+        ctx.frame(&mut target, &mut app);
+        let alt_up = written.lock().clone();
+        assert!(!alt_up.is_empty());
+        assert!(alt_up.iter().all(|b| b == b"\x1bOA"));
+
+        app.window.tabs.close_all();
+    }
 }

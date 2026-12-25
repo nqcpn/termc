@@ -12,6 +12,93 @@ use parking_lot::Mutex;
 
 use crate::session::{HostKeyPrompt, PtySize, SessionBackend, SessionEvent};
 
+/// Mouse tracking level requested by the terminal application via DEC private modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseTrackingMode {
+    /// No mouse reporting requested.
+    None,
+    /// DECSET 1000 (`TermMode::MOUSE_REPORT_CLICK`): press, release, and wheel.
+    Click,
+    /// DECSET 1002 (`TermMode::MOUSE_DRAG`): click/wheel plus motion while a button is held.
+    Drag,
+    /// DECSET 1003 (`TermMode::MOUSE_MOTION`): click/wheel plus all pointer motion.
+    Motion,
+}
+
+/// Coordinate wire format for VT mouse reports requested by the terminal application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseEncoding {
+    /// Legacy X10 / normal encoding (`CSI M Cb Cx Cy`, coordinates clamped to 223).
+    Legacy,
+    /// DECSET 1005 (`TermMode::UTF8_MOUSE`): UTF-8 encoded `Cb Cx Cy` (clamped to 2015).
+    Utf8,
+    /// DECSET 1006 (`TermMode::SGR_MOUSE`): `CSI < Cb ; Cx ; Cy M/m` (unbounded coordinates).
+    Sgr,
+}
+
+/// Snapshot of mouse-relevant terminal modes derived from [`TermMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseReportingState {
+    pub tracking: MouseTrackingMode,
+    pub encoding: MouseEncoding,
+    pub alt_screen: bool,
+    pub alternate_scroll: bool,
+    pub app_cursor: bool,
+}
+
+impl MouseReportingState {
+    pub fn from_term_mode(mode: TermMode) -> Self {
+        let tracking = if mode.contains(TermMode::MOUSE_MOTION) {
+            MouseTrackingMode::Motion
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            MouseTrackingMode::Drag
+        } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+            MouseTrackingMode::Click
+        } else {
+            MouseTrackingMode::None
+        };
+
+        let encoding = if mode.contains(TermMode::SGR_MOUSE) {
+            MouseEncoding::Sgr
+        } else if mode.contains(TermMode::UTF8_MOUSE) {
+            MouseEncoding::Utf8
+        } else {
+            MouseEncoding::Legacy
+        };
+
+        Self {
+            tracking,
+            encoding,
+            alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            alternate_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+        }
+    }
+
+    /// True when any mouse reporting mode (1000, 1002, or 1003) is enabled.
+    pub fn is_active(self) -> bool {
+        self.tracking != MouseTrackingMode::None
+    }
+
+    /// True when drag motion while a button is held (1002 or 1003) is reported.
+    pub fn tracks_drag(self) -> bool {
+        matches!(
+            self.tracking,
+            MouseTrackingMode::Drag | MouseTrackingMode::Motion
+        )
+    }
+
+    /// True when hover motion with no button held (1003) is reported.
+    pub fn tracks_motion(self) -> bool {
+        self.tracking == MouseTrackingMode::Motion
+    }
+
+    /// True when mouse reporting is off and alternate-screen wheel-to-Up/Down fallback applies.
+    pub fn alternate_scroll_active(self) -> bool {
+        !self.is_active() && self.alt_screen && self.alternate_scroll
+    }
+}
+
 /// Minimal dimensions descriptor implementing `alacritty_terminal::grid::Dimensions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridSize {
@@ -195,6 +282,11 @@ impl TerminalState {
         *self.term.mode()
     }
 
+    /// Snapshot of active mouse reporting, encoding, and alternate-scroll modes.
+    pub fn mouse_reporting(&self) -> MouseReportingState {
+        MouseReportingState::from_term_mode(self.mode())
+    }
+
     pub fn display_offset(&self) -> usize {
         self.term.grid().display_offset()
     }
@@ -334,6 +426,25 @@ impl TerminalState {
         }
     }
 
+    /// Write encoded mouse-reporting bytes to the session without disturbing
+    /// an existing local selection (e.g. Shift+drag selection during mode 1003).
+    pub fn write_mouse_input(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || !self.alive {
+            return;
+        }
+        if let Err(err) = self.session.write(bytes) {
+            self.last_error = Some(err.to_string());
+            self.bump_revision();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn feed_bytes(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.term, bytes);
+        self.process_term_events();
+        self.bump_revision();
+    }
+
     /// Resize both the emulator grid and the underlying PTY if dimensions changed.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let next = GridSize::new(cols, rows);
@@ -356,17 +467,20 @@ impl TerminalState {
         if delta == 0 {
             return;
         }
-        if self.term.mode().contains(TermMode::ALT_SCREEN)
-            && self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
-        {
-            // In alt-screen (less, vim, htop), translate wheel scroll into Up/Down keys.
+        let mouse = self.mouse_reporting();
+        if mouse.alternate_scroll_active() {
+            if !self.alive {
+                return;
+            }
+            // In alt-screen (less, vim, htop) with mouse reporting off, translate
+            // wheel scroll into Up/Down cursor keys.
             let seq: &[u8] = if delta > 0 {
-                if self.term.mode().contains(TermMode::APP_CURSOR) {
+                if mouse.app_cursor {
                     b"\x1bOA"
                 } else {
                     b"\x1b[A"
                 }
-            } else if self.term.mode().contains(TermMode::APP_CURSOR) {
+            } else if mouse.app_cursor {
                 b"\x1bOB"
             } else {
                 b"\x1b[B"
@@ -619,5 +733,129 @@ mod tests {
             saw_sentinel,
             "tail of burst must be parsed after follow-up poll"
         );
+    }
+
+    struct RecordingSession {
+        written: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl RecordingSession {
+        fn new() -> (Self, Arc<Mutex<Vec<Vec<u8>>>>) {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    written: Arc::clone(&written),
+                },
+                written,
+            )
+        }
+    }
+
+    impl SessionBackend for RecordingSession {
+        fn write(&self, data: &[u8]) -> std::io::Result<()> {
+            self.written.lock().push(data.to_vec());
+            Ok(())
+        }
+        fn resize(&self, _size: PtySize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn try_recv(&self) -> Option<SessionEvent> {
+            None
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn mouse_reporting_state_tracks_decset_decrst_modes() {
+        let (session, _written) = RecordingSession::new();
+        let mut state = TerminalState::new("Modes", GridSize::new(80, 24), Box::new(session));
+
+        // Defaults: mouse reporting off, alternate scroll enabled by alacritty default.
+        let initial = state.mouse_reporting();
+        assert!(!initial.is_active());
+        assert_eq!(initial.tracking, MouseTrackingMode::None);
+        assert_eq!(initial.encoding, MouseEncoding::Legacy);
+        assert!(!initial.alt_screen);
+        assert!(initial.alternate_scroll);
+        assert!(!initial.app_cursor);
+        assert!(!initial.alternate_scroll_active());
+
+        // Mode 1000 (click) + 1006 (SGR).
+        state.feed_bytes(b"\x1b[?1000h\x1b[?1006h");
+        let s = state.mouse_reporting();
+        assert!(s.is_active());
+        assert_eq!(s.tracking, MouseTrackingMode::Click);
+        assert_eq!(s.encoding, MouseEncoding::Sgr);
+        assert!(!s.tracks_drag());
+        assert!(!s.tracks_motion());
+
+        // Mode 1002 (drag) replaces 1000; 1005 (UTF-8) replaces 1006.
+        state.feed_bytes(b"\x1b[?1002h\x1b[?1005h");
+        let s = state.mouse_reporting();
+        assert_eq!(s.tracking, MouseTrackingMode::Drag);
+        assert_eq!(s.encoding, MouseEncoding::Utf8);
+        assert!(s.tracks_drag());
+        assert!(!s.tracks_motion());
+
+        // Mode 1003 (motion) replaces 1002; 1005 disabled -> Legacy.
+        state.feed_bytes(b"\x1b[?1003h\x1b[?1005l");
+        let s = state.mouse_reporting();
+        assert_eq!(s.tracking, MouseTrackingMode::Motion);
+        assert_eq!(s.encoding, MouseEncoding::Legacy);
+        assert!(s.tracks_drag());
+        assert!(s.tracks_motion());
+
+        // Disabling 1003 turns mouse reporting off; alt-screen + app cursor toggles.
+        state.feed_bytes(b"\x1b[?1003l\x1b[?1049h\x1b[?1h");
+        let s = state.mouse_reporting();
+        assert!(!s.is_active());
+        assert!(s.alt_screen);
+        assert!(s.alternate_scroll);
+        assert!(s.app_cursor);
+        assert!(s.alternate_scroll_active());
+
+        // Disabling alternate scroll (1007l) turns off alt-screen wheel fallback.
+        state.feed_bytes(b"\x1b[?1007l");
+        let s = state.mouse_reporting();
+        assert!(!s.alternate_scroll);
+        assert!(!s.alternate_scroll_active());
+
+        // Re-enabling 1007h and 1000h suppresses alternate_scroll_active because mouse mode wins.
+        state.feed_bytes(b"\x1b[?1007h\x1b[?1000h");
+        assert!(!state.mouse_reporting().alternate_scroll_active());
+    }
+
+    #[test]
+    fn scroll_lines_alternate_scroll_uses_app_cursor_and_respects_alive() {
+        let (session, written) = RecordingSession::new();
+        let mut state = TerminalState::new("AltScroll", GridSize::new(80, 24), Box::new(session));
+
+        // Enter alt-screen (normal cursor mode).
+        state.feed_bytes(b"\x1b[?1049h");
+        state.scroll_lines(2);
+        state.scroll_lines(-1);
+        assert_eq!(
+            *written.lock(),
+            vec![b"\x1b[A".to_vec(), b"\x1b[A".to_vec(), b"\x1b[B".to_vec()]
+        );
+
+        // Enable APP_CURSOR (DECCKM 1h).
+        written.lock().clear();
+        state.feed_bytes(b"\x1b[?1h");
+        state.scroll_lines(1);
+        state.scroll_lines(-2);
+        assert_eq!(
+            *written.lock(),
+            vec![b"\x1bOA".to_vec(), b"\x1bOB".to_vec(), b"\x1bOB".to_vec()]
+        );
+
+        // Closing the session prevents further writes.
+        written.lock().clear();
+        state.close();
+        state.scroll_lines(3);
+        assert!(written.lock().is_empty());
     }
 }
