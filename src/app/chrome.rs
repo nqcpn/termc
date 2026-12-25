@@ -183,7 +183,7 @@ impl TermcApp {
         if !self.window.vertical_tabs || !self.window.vertical_rail_collapsed {
             self.window.vertical_rail_hover_peek = false;
             self.window.vertical_rail_expanded_menu_open = false;
-            self.window.suppress_hover_peek_until_exit = false;
+            self.window.vertical_rail_peek_suppressed = false;
             return;
         }
         // Keep the hover-peek rail (and therefore the menu host containing the open
@@ -198,24 +198,28 @@ impl TermcApp {
         let bottom_y = (win_h - STATUSBAR_HEIGHT).max(TITLEBAR_HEIGHT);
         let Some((px, py)) = ui.pointer() else {
             self.window.vertical_rail_hover_peek = false;
-            self.window.suppress_hover_peek_until_exit = false;
+            self.window.vertical_rail_peek_suppressed = false;
             return;
         };
         let in_vertical_band = (TITLEBAR_HEIGHT..=bottom_y).contains(&py);
+        let over_collapsed_rail = in_vertical_band && px < VERTICAL_RAIL_COLLAPSED_WIDTH;
+        let over_expanded_band = in_vertical_band && px <= VERTICAL_RAIL_EXPANDED_WIDTH;
 
-        if self.window.suppress_hover_peek_until_exit {
-            if !in_vertical_band || !(0.0..=VERTICAL_RAIL_EXPANDED_WIDTH).contains(&px) {
-                self.window.suppress_hover_peek_until_exit = false;
+        if self.window.vertical_rail_peek_suppressed {
+            // The collapse click happens on the collapse button, which sits inside the
+            // collapsed 48px rail. Only lift the suppression once the pointer has left the
+            // collapsed rail region; moving right of it within the old 220px band counts.
+            if !over_collapsed_rail {
+                self.window.vertical_rail_peek_suppressed = false;
             }
             self.window.vertical_rail_hover_peek = false;
             return;
         }
 
         if self.window.vertical_rail_hover_peek {
-            let stay_open = ui.is_dragging()
-                || (in_vertical_band && (0.0..=VERTICAL_RAIL_EXPANDED_WIDTH).contains(&px));
+            let stay_open = ui.is_dragging() || over_expanded_band;
             self.window.vertical_rail_hover_peek = stay_open;
-        } else if in_vertical_band && (0.0..=VERTICAL_RAIL_COLLAPSED_WIDTH).contains(&px) {
+        } else if over_collapsed_rail {
             self.window.vertical_rail_hover_peek = true;
         }
     }
@@ -313,17 +317,17 @@ impl TermcApp {
                 TitlebarAction::ToggleVerticalTabs => {
                     self.window.vertical_tabs = !self.window.vertical_tabs;
                     self.window.vertical_rail_hover_peek = false;
-                    self.window.suppress_hover_peek_until_exit = false;
+                    self.window.vertical_rail_peek_suppressed = false;
                     self.window.viewport.request_focus();
                 }
                 TitlebarAction::ToggleVerticalRailCollapsed => {
                     self.window.vertical_rail_collapsed = !self.window.vertical_rail_collapsed;
                     if self.window.vertical_rail_collapsed {
                         self.window.vertical_rail_hover_peek = false;
-                        self.window.suppress_hover_peek_until_exit = true;
+                        self.window.vertical_rail_peek_suppressed = true;
                     } else {
                         self.window.vertical_rail_hover_peek = false;
-                        self.window.suppress_hover_peek_until_exit = false;
+                        self.window.vertical_rail_peek_suppressed = false;
                     }
                     self.window.viewport.request_focus();
                 }

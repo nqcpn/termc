@@ -28,6 +28,14 @@ pub const VERTICAL_RAIL_EXPANDED_WIDTH: f32 = 220.0;
 pub const VERTICAL_RAIL_COLLAPSED_WIDTH: f32 = 48.0;
 
 const RAIL_HEADER_HEIGHT: f32 = 36.0;
+/// Session icon geometry inside every vertical tab row (identical in expanded 220px and
+/// collapsed 48px modes so the tab icon never jumps when toggling the rail).
+const TAB_ICON_X: f32 = 7.0;
+const TAB_ICON_SIZE: f32 = 13.0;
+/// Left padding of the rail header row. Kept identical in expanded (220px) and collapsed
+/// (48px) modes so the collapse/expand toggle button and its icon stay at the exact same
+/// (x, y) position when toggling.
+const RAIL_HEADER_PADDING_X: f32 = 8.0;
 const VERTICAL_TAB_ROW_HEIGHT: f32 = 32.0;
 const VERTICAL_GROUP_HEADER_HEIGHT: f32 = 28.0;
 
@@ -40,6 +48,9 @@ const RAIL_LAUNCHER_ICON_W: f32 = 36.0;
 const RAIL_LAUNCHER_ROW_H: f32 = 28.0;
 /// Vertical gap between the "+ New Tab" row and the launcher dropdown row.
 const RAIL_LAUNCHER_ROW_GAP: f32 = 3.0;
+/// Vertical gap between rows in the vertical tab list. Even so row Y positions land on whole
+/// pixels in both 220px and 48px rails (no 1px drift from subpixel snapping).
+const RAIL_LIST_ROW_GAP: f32 = 4.0;
 
 /// Output produced by [`render_vertical_rail`] for a single frame.
 #[allow(dead_code)] // launcher rects are currently only consumed by layout tests
@@ -59,6 +70,13 @@ pub struct VerticalRailOutput {
     pub tab_list_rect: Option<Rect>,
     /// True while any tab/group right-click context menu in the rail is open.
     pub context_menu_open: bool,
+    /// Screen-space rect of the rail header collapse/expand toggle button (identical in
+    /// expanded 220px and collapsed 48px modes).
+    pub toggle_button_rect: Rect,
+    /// Screen-space rect of the group header canvases (expanded header / compact badge).
+    pub group_header_canvas_rects: Vec<(TabGroupId, Rect)>,
+    /// Screen-space icon rects drawn inside each vertical tab row, keyed by tab id.
+    pub tab_icon_rects: Vec<(TabId, Rect)>,
 }
 
 /// Render the Edge-style Vertical Tabs Rail (expanded 220px or compact 48px icon rail).
@@ -84,6 +102,9 @@ pub fn render_vertical_rail(
     let mut launcher_button_rect = None;
     let mut tab_list_rect = None;
     let mut context_menu_open = false;
+    let mut toggle_button_rect = Rect::default();
+    let mut group_header_canvas_rects = Vec::with_capacity(groups.len());
+    let mut tab_icon_rects = Vec::with_capacity(tabs.len());
     let rail_width = if expanded_display {
         VERTICAL_RAIL_EXPANDED_WIDTH
     } else {
@@ -153,7 +174,7 @@ pub fn render_vertical_rail(
         .children_with_response(|ui| {
             ui.column().w_fill().h_fill().children(|ui| {
                 // Top rail header with Collapse/Expand toggle button.
-                render_rail_header(
+                toggle_button_rect = render_rail_header(
                     ui,
                     total_tab_count,
                     collapsed_pinned,
@@ -179,7 +200,7 @@ pub fn render_vertical_rail(
                     .h_fill()
                     .px(RAIL_LIST_PADDING_X)
                     .py(6)
-                    .gap(3)
+                    .gap(RAIL_LIST_ROW_GAP)
                     .scrollbar(Scrollbar::Auto);
                 let (_, scroll_resp) = scroll_area.children_with_response(|ui| {
                     let mut idx = 0usize;
@@ -194,7 +215,7 @@ pub fn render_vertical_rail(
                             if let Some(group) = groups.iter().find(|g| g.id == gid) {
                                 let is_drop_hovered = drag_hovered_group == Some(gid);
                                 ui.key(("vgroup", gid), |ui| {
-                                    let grect = render_vertical_group_header(
+                                    let (grect, gcanvas) = render_vertical_group_header(
                                         ui,
                                         group,
                                         expanded_display,
@@ -203,6 +224,7 @@ pub fn render_vertical_rail(
                                         &mut context_menu_open,
                                     );
                                     group_rects.push((gid, grect));
+                                    group_header_canvas_rects.push((gid, gcanvas));
                                 });
 
                                 let visible_members: Vec<(usize, &TabItemView)> = group_slice
@@ -217,79 +239,59 @@ pub fn render_vertical_rail(
 
                                 if !visible_members.is_empty() {
                                     let group_color = Color::hex(group.color.hex());
+                                    // Both modes lay the grouped member rows out identically
+                                    // (same column, gap 2, no extra gutter). In the expanded
+                                    // 220px rail the signature Edge group guide bar is drawn
+                                    // afterwards as a passive overlay at the rail's left edge,
+                                    // so grouped rows keep the exact same (x, y) as collapsed
+                                    // and as ungrouped rows.
+                                    let (_, members_resp) =
+                                        ui.column().w_fill().gap(2).children_with_response(|ui| {
+                                            for (vi, tab) in &visible_members {
+                                                let is_dragged = active_drag
+                                                    .as_ref()
+                                                    .is_some_and(|d| d.tab_id == tab.id);
+                                                let insert_edge = compute_vertical_insert_edge(
+                                                    *vi,
+                                                    visible_count,
+                                                    drag_ctx.incoming_drop_slot,
+                                                    reorder_preview,
+                                                );
+                                                ui.key(("vtab", tab.id), |ui| {
+                                                    let (rect, icon) = render_vertical_tab_row(
+                                                        ui,
+                                                        tab,
+                                                        total_tab_count,
+                                                        can_drag_tabs,
+                                                        expanded_display,
+                                                        groups,
+                                                        Some(group_color),
+                                                        drag_ctx.other_windows,
+                                                        &mut pending_tab_grab,
+                                                        is_dragged,
+                                                        insert_edge,
+                                                        &mut actions,
+                                                        &mut context_menu_open,
+                                                    );
+                                                    tab_rects.push((tab.id, rect));
+                                                    tab_icon_rects.push((tab.id, icon));
+                                                });
+                                            }
+                                        });
                                     if expanded_display {
-                                        // Signature Edge indented member container with crisp
-                                        // continuous vertical group-colored left guide bar.
-                                        ui.row().w_fill().pl(8).gap(6).children(|ui| {
-                                            ui.column().w(3).h_fill().py(2).children(|ui| {
+                                        let mrect = members_resp.rect();
+                                        let guide_y = mrect.y + 2.0;
+                                        let guide_h = (mrect.h - 4.0).max(1.0);
+                                        ui.stack().absolute().left(1.0).top(guide_y).children(
+                                            |ui| {
                                                 ui.row()
-                                                    .fill()
+                                                    .w(3)
+                                                    .h(guide_h)
                                                     .rounded(2)
                                                     .bg(group_color)
                                                     .children(|_| {});
-                                            });
-                                            ui.column().w_fill().gap(2).children(|ui| {
-                                                for (vi, tab) in &visible_members {
-                                                    let is_dragged = active_drag
-                                                        .as_ref()
-                                                        .is_some_and(|d| d.tab_id == tab.id);
-                                                    let insert_edge = compute_vertical_insert_edge(
-                                                        *vi,
-                                                        visible_count,
-                                                        drag_ctx.incoming_drop_slot,
-                                                        reorder_preview,
-                                                    );
-                                                    ui.key(("vtab", tab.id), |ui| {
-                                                        let rect = render_vertical_tab_row(
-                                                            ui,
-                                                            tab,
-                                                            total_tab_count,
-                                                            can_drag_tabs,
-                                                            expanded_display,
-                                                            groups,
-                                                            Some(group_color),
-                                                            drag_ctx.other_windows,
-                                                            &mut pending_tab_grab,
-                                                            is_dragged,
-                                                            insert_edge,
-                                                            &mut actions,
-                                                            &mut context_menu_open,
-                                                        );
-                                                        tab_rects.push((tab.id, rect));
-                                                    });
-                                                }
-                                            });
-                                        });
-                                    } else {
-                                        for (vi, tab) in &visible_members {
-                                            let is_dragged = active_drag
-                                                .as_ref()
-                                                .is_some_and(|d| d.tab_id == tab.id);
-                                            let insert_edge = compute_vertical_insert_edge(
-                                                *vi,
-                                                visible_count,
-                                                drag_ctx.incoming_drop_slot,
-                                                reorder_preview,
-                                            );
-                                            ui.key(("vtab", tab.id), |ui| {
-                                                let rect = render_vertical_tab_row(
-                                                    ui,
-                                                    tab,
-                                                    total_tab_count,
-                                                    can_drag_tabs,
-                                                    expanded_display,
-                                                    groups,
-                                                    Some(group_color),
-                                                    drag_ctx.other_windows,
-                                                    &mut pending_tab_grab,
-                                                    is_dragged,
-                                                    insert_edge,
-                                                    &mut actions,
-                                                    &mut context_menu_open,
-                                                );
-                                                tab_rects.push((tab.id, rect));
-                                            });
-                                        }
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -308,7 +310,7 @@ pub fn render_vertical_rail(
                                     reorder_preview,
                                 );
                                 ui.key(("vtab", tab.id), |ui| {
-                                    let rect = render_vertical_tab_row(
+                                    let (rect, icon) = render_vertical_tab_row(
                                         ui,
                                         tab,
                                         total_tab_count,
@@ -324,6 +326,7 @@ pub fn render_vertical_rail(
                                         &mut context_menu_open,
                                     );
                                     tab_rects.push((tab.id, rect));
+                                    tab_icon_rects.push((tab.id, icon));
                                 });
                             }
                         }
@@ -372,6 +375,9 @@ pub fn render_vertical_rail(
         launcher_row_rect,
         tab_list_rect,
         context_menu_open,
+        toggle_button_rect,
+        group_header_canvas_rects,
+        tab_icon_rects,
     }
 }
 
@@ -389,6 +395,7 @@ fn compute_vertical_insert_edge(
         })
 }
 
+/// Renders the rail header and returns the collapse/expand toggle button's rect.
 fn render_rail_header(
     ui: &mut Ui<'_>,
     tab_count: usize,
@@ -396,11 +403,12 @@ fn render_rail_header(
     expanded_display: bool,
     receiving_drop: bool,
     actions: &mut Vec<TitlebarAction>,
-) {
+) -> Rect {
+    let mut toggle_rect = Rect::default();
     ui.row()
         .w_fill()
         .h(RAIL_HEADER_HEIGHT)
-        .px(if expanded_display { 8 } else { 10 })
+        .px(RAIL_HEADER_PADDING_X)
         .gap(6)
         .items_center()
         .children(|ui| {
@@ -440,6 +448,7 @@ fn render_rail_header(
                     color,
                 );
             });
+            toggle_rect = btn.rect();
             ui.tooltip(&btn, tip);
             if btn.clicked() {
                 actions.push(TitlebarAction::ToggleVerticalRailCollapsed);
@@ -474,6 +483,7 @@ fn render_rail_header(
                 }
             }
         });
+    toggle_rect
 }
 
 fn render_vertical_group_header(
@@ -483,7 +493,7 @@ fn render_vertical_group_header(
     is_drop_hovered: bool,
     actions: &mut Vec<TitlebarAction>,
     context_menu_open: &mut bool,
-) -> Rect {
+) -> (Rect, Rect) {
     let group_color = Color::hex(group.color.hex());
     let trimmed = group.name.trim().to_string();
     let collapsed = group.collapsed;
@@ -564,34 +574,30 @@ fn render_vertical_group_header(
                 p.text(label_font, (label_x, (h - 14.0) * 0.5), &label, label_color);
             })
     } else {
-        // Compact 48px rail group badge.
-        ui.canvas(36, 24).aria_label(&aria).paint(|p| {
-            let (w, h) = p.size();
-            let hovered = p.response().hovered();
-            let fill = if is_drop_hovered {
-                group_color.mix(Color::hex(0xffffff), 0.22)
-            } else if hovered {
-                group_color.mix(Color::hex(0xffffff), 0.1)
-            } else {
-                group_color.alpha(0.9)
-            };
-            p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, fill);
-            let fg = group_pill_text_color(group.color);
-            let font = Font::ui(10.5);
-            let count_str = tab_count.to_string();
-            let cw = p.measure(font, &count_str);
-            p.rounded(
-                Rect::new(6.0, (h - 6.0) * 0.5, 6.0, 6.0),
-                3.0,
-                fg.alpha(0.9),
-            );
-            p.text(
-                font,
-                ((w - cw - 6.0).max(15.0), (h - 12.5) * 0.5),
-                &count_str,
-                fg,
-            );
-        })
+        // Compact 48px rail group badge: same 28px height as the expanded group header so the
+        // group row never changes height/position when toggling the rail. Width stays inside
+        // the 48px rail (36px icon column, same as compact tab rows).
+        ui.canvas(36, VERTICAL_GROUP_HEADER_HEIGHT as u32)
+            .aria_label(&aria)
+            .paint(|p| {
+                let (w, h) = p.size();
+                let hovered = p.response().hovered();
+                let fill = if is_drop_hovered {
+                    group_color.mix(Color::hex(0xffffff), 0.22)
+                } else if hovered {
+                    group_color.mix(Color::hex(0xffffff), 0.1)
+                } else {
+                    group_color.alpha(0.9)
+                };
+                p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, fill);
+                let font = Font::ui(10.5);
+                // Colored dot at the exact same screen (x, y) as the expanded group header's dot:
+                // expanded header canvas starts at the same x and draws the dot at local x=21,
+                // y=(h-8)/2; the compact badge canvas starts at the same x, so use the same local
+                // coordinates here.
+                p.rounded(Rect::new(21.0, (h - 8.0) * 0.5, 8.0, 8.0), 4.0, group_color);
+                let _ = font;
+            })
     };
 
     if !ui.is_dragging() {
@@ -620,7 +626,7 @@ fn render_vertical_group_header(
 
     *context_menu_open |= render_group_context_menu(ui, &resp, group, actions);
 
-    resp.rect()
+    (resp.rect(), resp.rect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -638,7 +644,7 @@ fn render_vertical_tab_row(
     insert_edge: Option<InsertEdge>,
     actions: &mut Vec<TitlebarAction>,
     context_menu_open: &mut bool,
-) -> Rect {
+) -> (Rect, Rect) {
     let tag_color = tab.color.map(|c| Color::hex(c.hex()));
     let tint = tag_color.or(group_accent);
     let bg = match (tab.active, tint) {
@@ -678,6 +684,9 @@ fn render_vertical_tab_row(
     let mut middle_clicked = false;
     let mut close_clicked = false;
     let mut body_resp_out = None;
+    // Screen-space rect of the session icon inside the row body (identical in expanded and
+    // collapsed modes so the icon never jumps when toggling the rail).
+    let mut icon_rect_out = Rect::default();
 
     let row_w: Sizing = if expanded_display {
         Sizing::FILL
@@ -718,15 +727,9 @@ fn render_vertical_tab_row(
                 } else {
                     None
                 };
-                if let Some(bar_color) = left_bar {
-                    ui.row()
-                        .w(3)
-                        .h(18)
-                        .ml(1)
-                        .rounded(2)
-                        .bg(bar_color)
-                        .children(|_| {});
-                }
+                // The accent stripe is drawn as a passive overlay so it never shifts the tab
+                // body/icon (keeps the exact same icon x in both expanded and collapsed modes).
+                let bar_overlay = left_bar.map(|bar_color| (bar_color, tab.id));
 
                 if expanded_display {
                     let body_resp = ui
@@ -734,8 +737,8 @@ fn render_vertical_tab_row(
                         .aria_label(&tab.title)
                         .paint(|p| {
                             let (w, h) = p.size();
-                            let icon_x = 7.0;
-                            let icon_size = 13.0;
+                            let icon_x = TAB_ICON_X;
+                            let icon_size = TAB_ICON_SIZE;
                             let icon_color = if tab.active {
                                 ChromeColors::TEXT_PRIMARY
                             } else {
@@ -767,6 +770,14 @@ fn render_vertical_tab_row(
                                 truncate_for_width(&tab.title, avail, |s| p.measure(font, s));
                             p.text(font, (text_x, (h - 15.0) * 0.5), &label, text_color);
                         });
+
+                    let body_rect = body_resp.rect();
+                    icon_rect_out = Rect::new(
+                        body_rect.x + TAB_ICON_X,
+                        body_rect.y + (body_rect.h - TAB_ICON_SIZE) * 0.5,
+                        TAB_ICON_SIZE,
+                        TAB_ICON_SIZE,
+                    );
 
                     if !ui.is_dragging() {
                         ui.tooltip(&body_resp, format_args!("{} — {}", tab.title, tab.detail));
@@ -824,25 +835,36 @@ fn render_vertical_tab_row(
                         .aria_label(&tab.title)
                         .paint(|p| {
                             let (w, h) = p.size();
-                            let icon_size = 14.0;
                             let icon_color = if tab.active {
                                 ChromeColors::TEXT_PRIMARY
                             } else {
                                 ChromeColors::TEXT_MUTED
                             };
+                            // Same icon geometry as the expanded 220px row: the icon stays at the
+                            // exact same (x, y) when the rail is expanded or collapsed.
                             p.icon(
                                 session_icon,
                                 Rect::new(
-                                    (w - icon_size) * 0.5,
-                                    (h - icon_size) * 0.5,
-                                    icon_size,
-                                    icon_size,
+                                    TAB_ICON_X,
+                                    (h - TAB_ICON_SIZE) * 0.5,
+                                    TAB_ICON_SIZE,
+                                    TAB_ICON_SIZE,
                                 ),
                                 icon_color,
                             );
-                            // Bottom-right status dot.
-                            p.rounded(Rect::new(w - 8.5, h - 8.5, 5.5, 5.5), 2.75, dot_color);
+                            // Status dot directly right of the icon (expanded row's dot x + 2).
+                            let dot_x = TAB_ICON_X + TAB_ICON_SIZE + 7.0;
+                            p.rounded(Rect::new(dot_x, (h - 6.0) * 0.5, 6.0, 6.0), 3.0, dot_color);
+                            let _ = w;
                         });
+
+                    let body_rect = body_resp.rect();
+                    icon_rect_out = Rect::new(
+                        body_rect.x + TAB_ICON_X,
+                        body_rect.y + (body_rect.h - TAB_ICON_SIZE) * 0.5,
+                        TAB_ICON_SIZE,
+                        TAB_ICON_SIZE,
+                    );
 
                     if !ui.is_dragging() {
                         ui.tooltip(&body_resp, format_args!("{} — {}", tab.title, tab.detail));
@@ -863,6 +885,17 @@ fn render_vertical_tab_row(
                         middle_clicked = true;
                     }
                     body_resp_out = Some(body_resp);
+                }
+
+                if let Some((bar_color, _)) = bar_overlay {
+                    ui.stack().absolute().left(1.0).children(|ui| {
+                        ui.row()
+                            .w(3)
+                            .h(18)
+                            .rounded(2)
+                            .bg(bar_color)
+                            .children(|_| {});
+                    });
                 }
             });
             let _ = box_resp;
@@ -911,7 +944,7 @@ fn render_vertical_tab_row(
         actions.push(TitlebarAction::SelectTab(tab.id));
     }
 
-    row_resp.rect()
+    (row_resp.rect(), icon_rect_out)
 }
 
 fn attach_vertical_drag_source(
@@ -1122,6 +1155,9 @@ mod tests {
         launcher_rect: Option<Rect>,
         launcher_row_rect: Option<Rect>,
         tab_list_rect: Option<Rect>,
+        toggle_button_rect: Rect,
+        group_header_canvas_rects: Vec<(TabGroupId, Rect)>,
+        tab_icon_rects: Vec<(TabId, Rect)>,
         actions: Vec<TitlebarAction>,
     }
 
@@ -1157,6 +1193,9 @@ mod tests {
                 cap.launcher_rect = out.launcher_button_rect;
                 cap.launcher_row_rect = out.launcher_row_rect;
                 cap.tab_list_rect = out.tab_list_rect;
+                cap.toggle_button_rect = out.toggle_button_rect;
+                cap.group_header_canvas_rects = out.group_header_canvas_rects;
+                cap.tab_icon_rects = out.tab_icon_rects;
                 cap.actions.extend(out.actions);
             });
         }
@@ -1402,6 +1441,231 @@ mod tests {
                 "expanded={expanded}: launcher dropdown should open from the launcher row and be clickable"
             );
         }
+    }
+
+    #[test]
+    fn vertical_rail_toggle_button_and_tab_icons_align_pixel_for_pixel_between_modes() {
+        // Expanded (220px) vs collapsed (48px) rail must place the collapse/expand toggle
+        // button, every tab row, every tab icon, and the group header/badge canvas at the
+        // exact same (x, y) coordinates, so toggling the rail never shifts them.
+        let gid = TabGroupId(7);
+        let make_tabs = || {
+            let mut tabs = sample_tabs();
+            tabs[1].group_id = Some(gid);
+            tabs[2].group_id = Some(gid);
+            tabs
+        };
+        let make_groups = || {
+            vec![TabGroupView {
+                id: gid,
+                name: "Prod".to_string(),
+                color: TabColor::Green,
+                collapsed: false,
+                tab_count: 2,
+                contains_active: true,
+            }]
+        };
+
+        let expanded_cap = Rc::new(RefCell::new(Captured::default()));
+        let mut app_e = RailHarness {
+            tabs: make_tabs(),
+            groups: make_groups(),
+            expanded: true,
+            collapsed_pinned: false,
+            shell: shell(),
+            captured: expanded_cap.clone(),
+        };
+        let mut target_e = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
+        let mut ctx_e = Context::new(Theme::dark());
+        ctx_e.frame(&mut target_e, &mut app_e);
+        ctx_e.frame(&mut target_e, &mut app_e);
+
+        let collapsed_cap = Rc::new(RefCell::new(Captured::default()));
+        let mut app_c = RailHarness {
+            tabs: make_tabs(),
+            groups: make_groups(),
+            expanded: false,
+            collapsed_pinned: true,
+            shell: shell(),
+            captured: collapsed_cap.clone(),
+        };
+        let mut target_c = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
+        let mut ctx_c = Context::new(Theme::dark());
+        ctx_c.frame(&mut target_c, &mut app_c);
+        ctx_c.frame(&mut target_c, &mut app_c);
+
+        let e = expanded_cap.borrow();
+        let c = collapsed_cap.borrow();
+
+        // (1) Collapse/expand toggle button: exact same (x, y, w, h) in both modes.
+        let e_toggle = e.toggle_button_rect;
+        let c_toggle = c.toggle_button_rect;
+        assert!(
+            (e_toggle.x - c_toggle.x).abs() < 0.01,
+            "toggle x mismatch: {} vs {}",
+            e_toggle.x,
+            c_toggle.x
+        );
+        assert!(
+            (e_toggle.y - c_toggle.y).abs() < 0.01,
+            "toggle y mismatch: {} vs {}",
+            e_toggle.y,
+            c_toggle.y
+        );
+        assert!((e_toggle.w - c_toggle.w).abs() < 0.01, "toggle w mismatch");
+        assert!((e_toggle.h - c_toggle.h).abs() < 0.01, "toggle h mismatch");
+        // The toggle icon is centered inside the button in both modes -> same icon position.
+        let e_toggle_icon = (
+            e_toggle.x + (e_toggle.w - 14.0) * 0.5,
+            e_toggle.y + (e_toggle.h - 14.0) * 0.5,
+        );
+        let c_toggle_icon = (
+            c_toggle.x + (c_toggle.w - 14.0) * 0.5,
+            c_toggle.y + (c_toggle.h - 14.0) * 0.5,
+        );
+        assert!((e_toggle_icon.0 - c_toggle_icon.0).abs() < 0.01);
+        assert!((e_toggle_icon.1 - c_toggle_icon.1).abs() < 0.01);
+        // Collapsed toggle fits inside the 48px rail.
+        assert!(c_toggle.x >= c.rail_rect.x);
+        assert!(c_toggle.x + c_toggle.w <= c.rail_rect.x + c.rail_rect.w - 1.0);
+
+        // (2) Tab rows: same Y and H, same X, and the collapsed row never overflows the rail.
+        assert_eq!(e.tab_rects.len(), c.tab_rects.len());
+        for ((e_id, e_rect), (c_id, c_rect)) in e.tab_rects.iter().zip(c.tab_rects.iter()) {
+            assert_eq!(e_id, c_id);
+            assert!(
+                (e_rect.y - c_rect.y).abs() < 0.01,
+                "tab {e_id:?} y mismatch: {} vs {}",
+                e_rect.y,
+                c_rect.y
+            );
+            assert!((e_rect.h - c_rect.h).abs() < 0.01);
+            assert!(
+                (e_rect.x - c_rect.x).abs() < 0.01,
+                "tab {e_id:?} x mismatch: {} vs {}",
+                e_rect.x,
+                c_rect.x
+            );
+            assert!(c_rect.x + c_rect.w <= c.rail_rect.x + c.rail_rect.w - 1.0 + 0.01);
+        }
+
+        // (3) Tab icons: exact same (x, y, w, h) per tab.
+        assert_eq!(e.tab_icon_rects.len(), c.tab_icon_rects.len());
+        for ((e_id, e_icon), (c_id, c_icon)) in e.tab_icon_rects.iter().zip(c.tab_icon_rects.iter())
+        {
+            assert_eq!(e_id, c_id);
+            assert!(
+                (e_icon.x - c_icon.x).abs() < 0.01,
+                "tab icon {e_id:?} x mismatch: {} vs {}",
+                e_icon.x,
+                c_icon.x
+            );
+            assert!(
+                (e_icon.y - c_icon.y).abs() < 0.01,
+                "tab icon {e_id:?} y mismatch: {} vs {}",
+                e_icon.y,
+                c_icon.y
+            );
+            assert!((e_icon.w - c_icon.w).abs() < 0.01);
+            assert!((e_icon.h - c_icon.h).abs() < 0.01);
+            // Icon fits inside the 48px collapsed rail.
+            assert!(c_icon.x >= c.rail_rect.x);
+            assert!(c_icon.x + c_icon.w <= c.rail_rect.x + c.rail_rect.w - 1.0);
+        }
+
+        // (4) Group header canvas: same (x, y) in both modes, fits in the 48px rail.
+        assert_eq!(
+            e.group_header_canvas_rects.len(),
+            c.group_header_canvas_rects.len()
+        );
+        for ((e_id, e_rect), (c_id, c_rect)) in e
+            .group_header_canvas_rects
+            .iter()
+            .zip(c.group_header_canvas_rects.iter())
+        {
+            assert_eq!(e_id, c_id);
+            assert!(
+                (e_rect.x - c_rect.x).abs() < 0.01,
+                "group header x mismatch: {} vs {}",
+                e_rect.x,
+                c_rect.x
+            );
+            assert!(
+                (e_rect.y - c_rect.y).abs() < 0.01,
+                "group header y mismatch: {} vs {}",
+                e_rect.y,
+                c_rect.y
+            );
+            assert!((e_rect.h - c_rect.h).abs() < 0.01);
+            assert!(c_rect.x + c_rect.w <= c.rail_rect.x + c.rail_rect.w - 1.0 + 0.01);
+        }
+
+        // (5) "+" and "▾" launcher rows: same (x, y) too (no jump on toggle).
+        let e_plus = e.new_tab_rect.unwrap();
+        let c_plus = c.new_tab_rect.unwrap();
+        let e_picker = e.launcher_rect.unwrap();
+        let c_picker = c.launcher_rect.unwrap();
+        assert!((e_plus.x - c_plus.x).abs() < 0.01 && (e_plus.y - c_plus.y).abs() < 0.01);
+        assert!((e_picker.x - c_picker.x).abs() < 0.01 && (e_picker.y - c_picker.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn vertical_rail_compact_and_expanded_y_coordinates_match_for_grouped_and_ungrouped() {
+        // Print/verify exact coordinates purely for documentation: collapsed must equal expanded
+        // for toggle button, tab rows/icons, group headers, and + / chevron rows.
+        let gid = TabGroupId(7);
+        let make_tabs = || {
+            let mut tabs = sample_tabs();
+            tabs[1].group_id = Some(gid);
+            tabs[2].group_id = Some(gid);
+            tabs
+        };
+        let make_groups = || {
+            vec![TabGroupView {
+                id: gid,
+                name: "Prod".to_string(),
+                color: TabColor::Green,
+                collapsed: false,
+                tab_count: 2,
+                contains_active: true,
+            }]
+        };
+        let mut coords = Vec::new();
+        for expanded in [true, false] {
+            let cap = Rc::new(RefCell::new(Captured::default()));
+            let mut app = RailHarness {
+                tabs: make_tabs(),
+                groups: make_groups(),
+                expanded,
+                collapsed_pinned: !expanded,
+                shell: shell(),
+                captured: cap.clone(),
+            };
+            let mut target = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
+            let mut ctx = Context::new(Theme::dark());
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            let c = cap.borrow();
+            coords.push((
+                c.toggle_button_rect,
+                c.tab_rects.first().map(|(_, r)| *r).unwrap(),
+                c.tab_icon_rects.first().map(|(_, r)| *r).unwrap(),
+                c.group_header_canvas_rects
+                    .first()
+                    .map(|(_, r)| *r)
+                    .unwrap(),
+                c.new_tab_rect.unwrap(),
+                c.launcher_rect.unwrap(),
+            ));
+        }
+        let e = coords[0];
+        let c = coords[1];
+        assert!((e.0.x - c.0.x).abs() < 0.01 && (e.0.y - c.0.y).abs() < 0.01);
+        assert!((e.1.x - c.1.x).abs() < 0.01 && (e.1.y - c.1.y).abs() < 0.01);
+        assert!((e.2.x - c.2.x).abs() < 0.01 && (e.2.y - c.2.y).abs() < 0.01);
+        assert!((e.3.x - c.3.x).abs() < 0.01 && (e.3.y - c.3.y).abs() < 0.01);
+        assert!((e.4.x - c.4.x).abs() < 0.01 && (e.4.y - c.4.y).abs() < 0.01);
+        assert!((e.5.x - c.5.x).abs() < 0.01 && (e.5.y - c.5.y).abs() < 0.01);
     }
 
     #[test]

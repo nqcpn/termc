@@ -136,8 +136,9 @@ struct WindowState {
     /// overlay) rail is open; keeps hover-peek expanded so the menu host stays mounted while
     /// the pointer is on the menu items outside the rail band.
     vertical_rail_expanded_menu_open: bool,
-    /// Suppresses immediate hover-peek right after clicking Collapse until pointer exits.
-    suppress_hover_peek_until_exit: bool,
+    /// Suppresses immediate hover-peek right after clicking Collapse until the pointer leaves
+    /// the collapsed 48px rail (kept so the collapse click does not instantly re-expand peek).
+    vertical_rail_peek_suppressed: bool,
     viewport: ViewportState,
     overlays: OverlayState,
     /// Last laid-out visible tab pill/row rectangles in window logical coordinates
@@ -169,7 +170,7 @@ impl WindowState {
             vertical_rail_collapsed: false,
             vertical_rail_hover_peek: false,
             vertical_rail_expanded_menu_open: false,
-            suppress_hover_peek_until_exit: false,
+            vertical_rail_peek_suppressed: false,
             viewport: ViewportState::new(),
             overlays: OverlayState::default(),
             tab_strip_rects: Vec::new(),
@@ -422,7 +423,7 @@ impl App for TermcApp {
                 } else {
                     self.window.vertical_rail_rect = None;
                     self.window.vertical_rail_hover_peek = false;
-                    self.window.suppress_hover_peek_until_exit = false;
+                    self.window.vertical_rail_peek_suppressed = false;
                     ui.row().fill().children(|ui| {
                         self.render_terminal_viewport(ui, consumed_shortcut);
                         self.render_active_sftp_sidebar(ui);
@@ -1456,6 +1457,115 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert!(!app.window.vertical_tabs);
         assert!(app.window.vertical_rail_rect.is_none());
+
+        app.window.tabs.close_all();
+        assert_eq!(c1.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(c2.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offscreen_collapse_then_immediate_hover_on_collapsed_rail_peeks_without_delay() {
+        // Regression: after clicking Collapse, moving the pointer anywhere inside the old
+        // 220px band (e.g. x~190) must count as leaving the 48px collapsed rail so that
+        // immediately hovering the 48px rail again re-expands hover-peek on the very next
+        // frame, with no multi-second (or any) delay.
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, c1, _) = TrackingBackend::new();
+        let (b2, c2, _) = TrackingBackend::new();
+        let _t1 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Local 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        let _t2 = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Local 2".to_string(), GridSize::new(80, 24), b2),
+        );
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+
+        // Switch to vertical tabs and settle the expanded rail.
+        ctx.input.push_shortcut(Shortcut::command(',').shift());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_tabs);
+        assert!(!app.window.vertical_rail_collapsed);
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5
+        );
+
+        // Click the Collapse button at the top-left of the rail (x=22, y=TITLEBAR_HEIGHT+18):
+        // the rail must collapse to 48px and must not flicker back open on the same/next frame
+        // while the pointer is still over the collapse button.
+        ctx.input.pointer = Some((22.0, TITLEBAR_HEIGHT + 18.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_collapsed);
+        assert!(!app.window.vertical_rail_hover_peek);
+        assert!(app.window.vertical_rail_peek_suppressed);
+        let collapsed_w = app.window.vertical_rail_rect.unwrap().w;
+        assert!(
+            (collapsed_w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5,
+            "collapsed rail should be ~48px, got {collapsed_w}"
+        );
+
+        // Stay over the collapsed rail without leaving it -> still no peek (no flicker).
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_hover_peek);
+        assert!(app.window.vertical_rail_peek_suppressed);
+
+        // Move right of the 48px rail but inside the old 220px expanded band (e.g. x~190):
+        // this must lift the post-collapse suppression.
+        ctx.input.pointer = Some((190.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_hover_peek);
+        assert!(
+            !app.window.vertical_rail_peek_suppressed,
+            "moving out of the 48px collapsed rail must re-arm hover-peek"
+        );
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5
+        );
+
+        // Move left onto the 48px collapsed rail -> hover-peek expands on that very frame.
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.window.vertical_rail_hover_peek,
+            "hovering the 48px collapsed rail after collapse must expand hover-peek immediately"
+        );
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5,
+            "hover-peek overlay should be ~220px"
+        );
+
+        // Moving back out onto the terminal collapses peek again immediately.
+        ctx.input.pointer = Some((190.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+        ctx.input.pointer = Some((500.0, 200.0));
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_hover_peek);
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5
+        );
 
         app.window.tabs.close_all();
         assert_eq!(c1.load(std::sync::atomic::Ordering::SeqCst), 1);
