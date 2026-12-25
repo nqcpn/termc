@@ -134,9 +134,10 @@ struct WindowState {
     vertical_rail_collapsed: bool,
     /// Transient hover-peek expansion while `vertical_rail_collapsed` is true.
     vertical_rail_hover_peek: bool,
-    /// True while a tab/group right-click context menu opened from the EXPANDED (hover-peek
-    /// overlay) rail is open; keeps hover-peek expanded so the menu host stays mounted while
-    /// the pointer is on the menu items outside the rail band.
+    /// True while any menu hosted by the EXPANDED (hover-peek overlay) rail — tab/group
+    /// right-click context menus, the launcher dropdown, or any nested submenu — is open;
+    /// keeps hover-peek expanded so the menu host stays mounted while the pointer is on
+    /// menu/submenu items outside the 220px rail band.
     vertical_rail_expanded_menu_open: bool,
     /// Suppresses immediate hover-peek right after clicking Collapse until the pointer leaves
     /// the collapsed 48px rail (kept so the collapse click does not instantly re-expand peek).
@@ -150,6 +151,8 @@ struct WindowState {
     group_header_rects: Vec<(TabGroupId, Rect)>,
     /// Last laid-out vertical rail bounding rect when in vertical tabs mode.
     vertical_rail_rect: Option<Rect>,
+    #[cfg(test)]
+    vertical_rail_launcher_button_rect: Option<Rect>,
     /// Exact pointer coordinates captured on mouse-down over a tab so
     /// single-tab window drags preserve the grab offset cleanly.
     pending_tab_grab: Option<(TabId, (f32, f32))>,
@@ -182,6 +185,8 @@ impl WindowState {
             tab_strip_rects: Vec::new(),
             group_header_rects: Vec::new(),
             vertical_rail_rect: None,
+            #[cfg(test)]
+            vertical_rail_launcher_button_rect: None,
             pending_tab_grab: None,
             geometry: WindowGeometry::default(),
             notifications: NotificationCenter::new(),
@@ -1783,6 +1788,338 @@ mod tests {
                 .is_some_and(|s| s.group_id == gid),
             "clicking Rename Group… should open the edit group dialog"
         );
+        app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_collapsed_peek_launcher_ssh_group_submenu_stays_open_outside_rail() {
+        use crate::profile::{ProfileStore, SshAuthMethod, SshProfile};
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "termc-peek-launcher-submenu-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&temp_path);
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+        app.window.vertical_rail_collapsed = true;
+        app.services.profile_store = ProfileStore::load(temp_path.clone());
+        for (i, group) in ["Prod", "Prod", "Prod", "Staging", "Staging", "Staging"]
+            .iter()
+            .enumerate()
+        {
+            app.services.profile_store.upsert(SshProfile {
+                id: format!("ssh-{i}"),
+                name: format!("node-{i}"),
+                group: Some((*group).to_string()),
+                host: format!("10.0.0.{}", i + 1),
+                port: 22,
+                username: "deploy".to_string(),
+                auth: SshAuthMethod::Password,
+                keepalive_secs: 30,
+            });
+        }
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, _, _) = TrackingBackend::new();
+        app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Tab 1".to_string(), GridSize::new(80, 24), b1),
+        );
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+        ctx.frame(&mut target, &mut app);
+
+        // 1. Hover into the collapsed 48px rail -> hover-peek expands to 220px.
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+        let launcher_rect = app
+            .window
+            .vertical_rail_launcher_button_rect
+            .expect("launcher button rect");
+
+        // 2. Click the launcher dropdown button -> level-1 dropdown opens.
+        let picker_center = (
+            launcher_rect.x + launcher_rect.w * 0.5,
+            launcher_rect.y + launcher_rect.h * 0.5,
+        );
+        ctx.input.pointer = Some(picker_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+
+        assert!(
+            app.window.vertical_rail_expanded_menu_open,
+            "launcher dropdown open must set vertical_rail_expanded_menu_open"
+        );
+        assert!(app.window.vertical_rail_hover_peek);
+        let snap_level1 = target.snapshot().pixels.clone();
+
+        // Helper: find pixel center of the level-2 submenu opened strictly to the right of the
+        // level-1 dropdown (which extends up to ~280px because of "Manage SSH Profiles…").
+        let find_submenu_pixel_outside_rail =
+            |before: &[u32], after: &[u32], width: u32, height: u32| -> Option<(f32, f32)> {
+                let mut sum_x = 0.0f64;
+                let mut sum_y = 0.0f64;
+                let mut count = 0usize;
+                for y in (launcher_rect.bottom().round() as u32)..height.saturating_sub(20) {
+                    for x in 320..(width.min(600)) {
+                        let idx = (y * width + x) as usize;
+                        if before[idx] != after[idx] {
+                            sum_x += x as f64;
+                            sum_y += y as f64;
+                            count += 1;
+                        }
+                    }
+                }
+                (count >= 100)
+                    .then(|| ((sum_x / count as f64) as f32, (sum_y / count as f64) as f32))
+            };
+
+        // 3. Hover down the level-1 dropdown until an SSH group level-2 submenu opens outside x=220.
+        let mut submenu_pt = None;
+        let mut y = launcher_rect.bottom() + 24.0;
+        while y < 500.0 {
+            ctx.input.pointer = Some((launcher_rect.x + 60.0, y));
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            let snap_now = target.snapshot();
+            if let Some(pt) = find_submenu_pixel_outside_rail(
+                &snap_level1,
+                &snap_now.pixels,
+                snap_now.width,
+                snap_now.height,
+            ) {
+                submenu_pt = Some(pt);
+                break;
+            }
+            y += 14.0;
+        }
+        let submenu_pt = submenu_pt.expect("expected SSH group level-2 submenu to open past x=220");
+        assert!(
+            submenu_pt.0 > crate::ui::titlebar::VERTICAL_RAIL_EXPANDED_WIDTH,
+            "submenu point {submenu_pt:?} must lie outside the 220px rail"
+        );
+        let snap_with_submenu = target.snapshot().pixels.clone();
+
+        // 4. Move the pointer onto the level-2 SSH group submenu outside x=220.
+        ctx.input.pointer = Some(submenu_pt);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        assert!(
+            app.window.vertical_rail_hover_peek,
+            "hover-peek rail must stay expanded when pointer moves onto SSH group submenu at {submenu_pt:?}"
+        );
+        assert!(
+            app.window.vertical_rail_expanded_menu_open,
+            "menu open flag must remain true while pointer is on SSH group submenu"
+        );
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w
+                - crate::ui::titlebar::VERTICAL_RAIL_EXPANDED_WIDTH)
+                .abs()
+                < 1.0,
+            "rail width must remain expanded (220px)"
+        );
+        // Verify pixels inside the level-2 submenu at x > 220 are still rendered (not collapsed).
+        let snap_hover_submenu = target.snapshot();
+        let still_differs_from_level1 = find_submenu_pixel_outside_rail(
+            &snap_level1,
+            &snap_hover_submenu.pixels,
+            snap_hover_submenu.width,
+            snap_hover_submenu.height,
+        )
+        .is_some();
+        assert!(
+            still_differs_from_level1,
+            "level-2 SSH group submenu must remain rendered outside x=220"
+        );
+        let _ = snap_with_submenu;
+
+        // 5. Press Escape once: closes only the level-2 submenu; level-1 & peek stay open.
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_expanded_menu_open);
+        assert!(app.window.vertical_rail_hover_peek);
+
+        // Press Escape a second time: closes level-1 dropdown and collapses peek back to 48px.
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_expanded_menu_open);
+        assert!(
+            !app.window.vertical_rail_hover_peek,
+            "hover-peek must collapse once all menus close and pointer is outside x=220"
+        );
+        assert!(
+            (app.window.vertical_rail_rect.unwrap().w
+                - crate::ui::titlebar::VERTICAL_RAIL_COLLAPSED_WIDTH)
+                .abs()
+                < 1.0
+        );
+
+        // 6. Re-open peek + launcher dropdown + submenu, then click outside -> closes & collapses.
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+
+        ctx.input.pointer = Some(picker_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_expanded_menu_open);
+
+        ctx.input.pointer = Some((800.0, 500.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_expanded_menu_open);
+        assert!(!app.window.vertical_rail_hover_peek);
+
+        let _ = std::fs::remove_file(&temp_path);
+        app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_collapsed_peek_tab_context_submenu_stays_open_outside_rail() {
+        use crate::tabs::TabColor;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+        app.window.vertical_rail_collapsed = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b1, _, _) = TrackingBackend::new();
+        let (b2, _, _) = TrackingBackend::new();
+        let t1 = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Tab 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        let t2 = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Tab 2".to_string(), GridSize::new(80, 24), b2),
+        );
+        let _gid = app
+            .window
+            .tabs
+            .create_group_with_tab(t2, "Group", Some(TabColor::Blue))
+            .unwrap();
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx =
+            Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+        ctx.frame(&mut target, &mut app);
+
+        // Hover into collapsed rail -> peek expands, then right-click Tab 1.
+        ctx.input.pointer = Some((20.0, 150.0));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+
+        let tab_rect = app
+            .window
+            .tab_strip_rects
+            .iter()
+            .find(|(id, _)| *id == t1)
+            .map(|(_, r)| *r)
+            .expect("tab 1 rect");
+        let right_click_pt = (tab_rect.x + 40.0, tab_rect.y + tab_rect.h * 0.5);
+        ctx.input.pointer = Some(right_click_pt);
+        ctx.input.secondary = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.secondary = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_expanded_menu_open);
+        let snap_level1 = target.snapshot().pixels.clone();
+
+        // Hover "Color" submenu item (second item in tab context menu) to open level-2 submenu
+        // to the right of x=220, then move pointer onto the submenu outside x=220.
+        let mut submenu_pt = None;
+        for &dy in &[36.0, 44.0, 52.0] {
+            ctx.input.pointer = Some((right_click_pt.0 + 40.0, right_click_pt.1 + dy));
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+            let snap_now = target.snapshot();
+            let mut sum_x = 0.0f64;
+            let mut sum_y = 0.0f64;
+            let mut count = 0usize;
+            for y in 0..snap_now.height {
+                for x in 285..snap_now.width.min(550) {
+                    let idx = (y * snap_now.width + x) as usize;
+                    if snap_level1[idx] != snap_now.pixels[idx] {
+                        sum_x += x as f64;
+                        sum_y += y as f64;
+                        count += 1;
+                    }
+                }
+            }
+            if count >= 100 {
+                submenu_pt = Some(((sum_x / count as f64) as f32, (sum_y / count as f64) as f32));
+                break;
+            }
+        }
+        let submenu_pt = submenu_pt.expect("expected tab context submenu to open past x=220");
+        assert!(submenu_pt.0 > crate::ui::titlebar::VERTICAL_RAIL_EXPANDED_WIDTH);
+
+        ctx.input.pointer = Some(submenu_pt);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.vertical_rail_hover_peek);
+        assert!(app.window.vertical_rail_expanded_menu_open);
+
+        // Clicking an item inside the level-2 submenu (or clicking outside) closes and collapses.
+        ctx.input.pointer = Some((800.0, 500.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.vertical_rail_expanded_menu_open);
+        assert!(!app.window.vertical_rail_hover_peek);
+
         app.window.tabs.close_all();
     }
 

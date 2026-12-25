@@ -368,7 +368,7 @@ pub(crate) fn render_tab_pill(
 /// Attach the right-click context menu (Rename, Color swatches, Edge-style Tab
 /// Group actions, window actions, Close) to `anchor`.
 ///
-/// Returns `true` while the menu is open for this frame.
+/// Returns `true` while the menu or any nested submenu is open for this frame.
 pub(crate) fn render_tab_context_menu(
     ui: &mut Ui<'_>,
     anchor: &cpui::Response,
@@ -379,30 +379,35 @@ pub(crate) fn render_tab_context_menu(
     actions: &mut Vec<TitlebarAction>,
 ) -> bool {
     let menu_open = ui.context_menu(anchor).children(|ui| {
+        let mut submenu_open = false;
         if ui.menu_item("Rename…").icon(IconName::Edit).clicked() {
             actions.push(TitlebarAction::RequestRenameTab(tab.id));
         }
-        ui.submenu("Color").icon(IconName::Palette).children(|ui| {
-            if ui
-                .menu_item("Default")
-                .icon(IconName::Ban)
-                .checked(tab.color.is_none())
-                .clicked()
-            {
-                actions.push(TitlebarAction::SetTabColor(tab.id, None));
-            }
-            ui.menu_separator();
-            for &color in TabColor::ALL {
+        submenu_open |= ui
+            .submenu("Color")
+            .icon(IconName::Palette)
+            .children(|ui| {
                 if ui
-                    .menu_item(color.label())
-                    .icon(tab_color_swatch(color))
-                    .checked(tab.color == Some(color))
+                    .menu_item("Default")
+                    .icon(IconName::Ban)
+                    .checked(tab.color.is_none())
                     .clicked()
                 {
-                    actions.push(TitlebarAction::SetTabColor(tab.id, Some(color)));
+                    actions.push(TitlebarAction::SetTabColor(tab.id, None));
                 }
-            }
-        });
+                ui.menu_separator();
+                for &color in TabColor::ALL {
+                    if ui
+                        .menu_item(color.label())
+                        .icon(tab_color_swatch(color))
+                        .checked(tab.color == Some(color))
+                        .clicked()
+                    {
+                        actions.push(TitlebarAction::SetTabColor(tab.id, Some(color)));
+                    }
+                }
+            })
+            .is_some();
         ui.menu_separator();
         match tab.group_id {
             None => {
@@ -414,7 +419,8 @@ pub(crate) fn render_tab_context_menu(
                     actions.push(TitlebarAction::CreateGroupWithTab(tab.id));
                 }
                 if !groups.is_empty() {
-                    ui.submenu("Add Tab to Group")
+                    submenu_open |= ui
+                        .submenu("Add Tab to Group")
                         .icon(IconName::Layers)
                         .children(|ui| {
                             for group in groups {
@@ -427,7 +433,8 @@ pub(crate) fn render_tab_context_menu(
                                     actions.push(TitlebarAction::AddTabToGroup(tab.id, group.id));
                                 }
                             }
-                        });
+                        })
+                        .is_some();
                 }
             }
             Some(current_gid) => {
@@ -448,7 +455,8 @@ pub(crate) fn render_tab_context_menu(
                 let other_groups: Vec<&TabGroupView> =
                     groups.iter().filter(|g| g.id != current_gid).collect();
                 if !other_groups.is_empty() {
-                    ui.submenu("Move to Group")
+                    submenu_open |= ui
+                        .submenu("Move to Group")
                         .icon(IconName::Folder)
                         .children(|ui| {
                             for group in other_groups {
@@ -461,7 +469,8 @@ pub(crate) fn render_tab_context_menu(
                                     actions.push(TitlebarAction::AddTabToGroup(tab.id, group.id));
                                 }
                             }
-                        });
+                        })
+                        .is_some();
                 }
             }
         }
@@ -475,7 +484,8 @@ pub(crate) fn render_tab_context_menu(
             actions.push(TitlebarAction::DetachTab(tab.id));
         }
         if !other_windows.is_empty() {
-            ui.submenu("Merge into Window")
+            submenu_open |= ui
+                .submenu("Merge into Window")
                 .icon(IconName::WindowRestore)
                 .children(|ui| {
                     for target in other_windows {
@@ -483,7 +493,8 @@ pub(crate) fn render_tab_context_menu(
                             actions.push(TitlebarAction::MergeTabIntoWindow(tab.id, target.window));
                         }
                     }
-                });
+                })
+                .is_some();
         }
         ui.menu_separator();
         if ui
@@ -504,8 +515,9 @@ pub(crate) fn render_tab_context_menu(
         if ui.menu_item("Close All").danger().clicked() {
             actions.push(TitlebarAction::CloseAllTabs);
         }
+        submenu_open
     });
-    menu_open.is_some()
+    menu_open.is_some() || menu_open.unwrap_or(false)
 }
 
 /// Return a cached 16×16 anti-aliased circular swatch [`Bitmap`] for `color`.

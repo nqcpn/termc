@@ -104,13 +104,16 @@ fn render_ssh_profile_menu_items(
 }
 
 /// Render the New Tab launcher dropdown containing local shells and grouped SSH profiles.
+///
+/// Returns `true` while any nested SSH submenu inside the dropdown is open.
 pub(crate) fn render_launcher_dropdown(
     ui: &mut Ui<'_>,
     available_shells: &[ShellProfile],
     default_shell: &ShellProfile,
     ssh_profiles: &[SshProfile],
     actions: &mut Vec<TitlebarAction>,
-) {
+) -> bool {
+    let mut submenu_open = false;
     ui.menu_label("Local Shells");
     for shell in available_shells {
         let is_default = shell.id == default_shell.id;
@@ -133,21 +136,25 @@ pub(crate) fn render_launcher_dropdown(
         }
         SshMenuLayout::SingleSubmenu(items) => {
             ui.menu_separator();
-            ui.submenu(format!("SSH Profiles ({})", items.len()))
+            submenu_open |= ui
+                .submenu(format!("SSH Profiles ({})", items.len()))
                 .icon(IconName::Lock)
                 .children(|ui| {
                     render_ssh_profile_menu_items(ui, &items, actions);
-                });
+                })
+                .is_some();
         }
         SshMenuLayout::GroupedSubmenus(buckets) => {
             ui.menu_separator();
             ui.menu_label("SSH Profiles");
             for (group_name, members) in &buckets {
-                ui.submenu(format!("{group_name} ({})", members.len()))
+                submenu_open |= ui
+                    .submenu(format!("{group_name} ({})", members.len()))
                     .icon(IconName::Folder)
                     .children(|ui| {
                         render_ssh_profile_menu_items(ui, members, actions);
-                    });
+                    })
+                    .is_some();
             }
         }
     }
@@ -161,6 +168,8 @@ pub(crate) fn render_launcher_dropdown(
     {
         actions.push(TitlebarAction::OpenProfilesManager);
     }
+
+    submenu_open
 }
 
 #[cfg(test)]

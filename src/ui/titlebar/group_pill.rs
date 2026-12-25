@@ -165,7 +165,7 @@ pub(crate) fn render_horizontal_group_pill(
 /// Attach the Edge-style right-click context menu for a tab group (Rename,
 /// 8-color swatch picker, New Tab in Group, Ungroup, Close Group) to `anchor`.
 ///
-/// Returns `true` while the menu is open for this frame.
+/// Returns `true` while the menu or any nested submenu is open for this frame.
 pub(crate) fn render_group_context_menu(
     ui: &mut Ui<'_>,
     anchor: &cpui::Response,
@@ -175,21 +175,26 @@ pub(crate) fn render_group_context_menu(
     let group_id = group.id;
     let current_color = group.color;
     let menu_open = ui.context_menu(anchor).children(|ui| {
+        let mut submenu_open = false;
         if ui.menu_item("Rename Group…").icon(IconName::Edit).clicked() {
             actions.push(TitlebarAction::RequestEditGroup(group_id));
         }
-        ui.submenu("Color").icon(IconName::Palette).children(|ui| {
-            for &color in TabColor::ALL {
-                if ui
-                    .menu_item(color.label())
-                    .icon(tab_color_swatch(color))
-                    .checked(current_color == color)
-                    .clicked()
-                {
-                    actions.push(TitlebarAction::SetGroupColor(group_id, color));
+        submenu_open |= ui
+            .submenu("Color")
+            .icon(IconName::Palette)
+            .children(|ui| {
+                for &color in TabColor::ALL {
+                    if ui
+                        .menu_item(color.label())
+                        .icon(tab_color_swatch(color))
+                        .checked(current_color == color)
+                        .clicked()
+                    {
+                        actions.push(TitlebarAction::SetGroupColor(group_id, color));
+                    }
                 }
-            }
-        });
+            })
+            .is_some();
         ui.menu_separator();
         if ui
             .menu_item("New Tab in Group")
@@ -210,8 +215,9 @@ pub(crate) fn render_group_context_menu(
         {
             actions.push(TitlebarAction::CloseGroup(group_id));
         }
+        submenu_open
     });
-    menu_open.is_some()
+    menu_open.is_some() || menu_open.unwrap_or(false)
 }
 
 /// Subtle accent color derived from a group's palette color for container borders/tints.

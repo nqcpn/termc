@@ -86,7 +86,8 @@ pub struct VerticalRailOutput {
     pub launcher_row_rect: Option<Rect>,
     /// Screen-space rect of the rail's scrollable tab list viewport.
     pub tab_list_rect: Option<Rect>,
-    /// True while any tab/group right-click context menu in the rail is open.
+    /// True while any menu hosted by the rail (launcher dropdown, tab/group right-click
+    /// context menus, or any nested submenu) is open.
     pub context_menu_open: bool,
     /// Screen-space rect of the rail header collapse/expand toggle button (identical in
     /// expanded 220px and collapsed 48px modes).
@@ -378,6 +379,7 @@ pub fn render_vertical_rail(
                         default_shell,
                         ssh_profiles,
                         &mut actions,
+                        &mut context_menu_open,
                     );
                     launcher_row_rect = Some(launcher.row_rect);
                     new_tab_button_rect = Some(launcher.new_tab_rect);
@@ -1093,6 +1095,7 @@ fn render_rail_launcher_rows(
     default_shell: &ShellProfile,
     ssh_profiles: &[SshProfile],
     actions: &mut Vec<TitlebarAction>,
+    context_menu_open: &mut bool,
 ) -> RailLauncherRects {
     let mut new_tab_rect = Rect::default();
     let mut picker_rect = Rect::default();
@@ -1184,18 +1187,22 @@ fn render_rail_launcher_rows(
             ui.tooltip(&picker, "New Tab with Shell or SSH…");
             // Always open downward from the trigger's start so the menu never covers the
             // chevron row itself in either rail mode.
-            ui.dropdown_menu(&picker)
+            let mut submenu_open = false;
+            let dropdown_open = ui
+                .dropdown_menu(&picker)
                 .side(cpui::Side::Bottom)
                 .align(Align::Start)
                 .children(|ui| {
-                    launcher_menu::render_launcher_dropdown(
+                    submenu_open = launcher_menu::render_launcher_dropdown(
                         ui,
                         available_shells,
                         default_shell,
                         ssh_profiles,
                         actions,
                     );
-                });
+                })
+                .is_some();
+            *context_menu_open |= dropdown_open || submenu_open;
         });
 
     RailLauncherRects {

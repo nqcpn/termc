@@ -600,7 +600,7 @@ pub fn render_titlebar(
                             titlebar_icon_button(ui, IconName::ChevronDown, 22, 26, "Select Shell");
                         ui.tooltip(&picker_resp, "New Tab with Shell…");
                         ui.dropdown_menu(&picker_resp).children(|ui| {
-                            launcher_menu::render_launcher_dropdown(
+                            let _ = launcher_menu::render_launcher_dropdown(
                                 ui,
                                 available_shells,
                                 default_shell,
