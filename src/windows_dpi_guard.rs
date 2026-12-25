@@ -25,16 +25,17 @@
 
 #![cfg(windows)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongW, GetWindowPlacement,
-    IsIconic, SW_SHOWMINIMIZED, SWP_NOMOVE, SWP_NOSIZE, SetWindowPlacement, WINDOWPLACEMENT,
-    WINDOWPOS, WM_DPICHANGED, WM_NCDESTROY, WM_WINDOWPOSCHANGING, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    GetClientRect, GetWindowPlacement, IsIconic, SW_SHOWMINIMIZED, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowPlacement, WINDOWPLACEMENT, WINDOWPOS, WM_DPICHANGED, WM_NCDESTROY,
+    WM_WINDOWPOSCHANGING,
 };
 
 /// Unique subclass ID for the Termc DPI guard (`"tdpi"`).
@@ -45,47 +46,42 @@ const MIN_LOGICAL_WIDTH: i32 = 520;
 const MIN_LOGICAL_HEIGHT: i32 = 320;
 
 thread_local! {
-    /// Whether we have already attached the guard to the main window.
-    static INSTALLED: Cell<bool> = const { Cell::new(false) };
+    /// Set of native HWNDs on the current UI thread that have the DPI guard attached.
+    static ATTACHED_HWNDS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
     /// Non-`None` while inside a `WM_DPICHANGED` on a minimized / zero-client
     /// window, so our `WM_WINDOWPOSCHANGING` handler suppresses `winit`'s
     /// bogus 0x0 `SetWindowPos`.
     static GUARDING_HWND: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// Ensures the DPI guard subclass is attached to Termc's main window on the
-/// current UI thread. Safe and cheap to call on every `App::ui` frame.
-pub(crate) fn ensure_installed() {
-    if INSTALLED.get() {
-        return;
-    }
-    let mut found: HWND = std::ptr::null_mut();
-    // SAFETY: `EnumThreadWindows` invokes `find_main_window` synchronously on
-    // this thread with `&mut found` as `lparam`.
-    unsafe {
-        EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(find_main_window),
-            (&raw mut found) as LPARAM,
-        );
-    }
-    if !found.is_null() && attach(found) {
-        INSTALLED.set(true);
+/// Ensures the DPI guard subclass is attached to the Win32 window backing `ui`.
+/// Safe and O(1) to call on every `App::ui` frame across any number of windows.
+pub(crate) fn ensure_installed_for_ui(ui: &cpui::Ui<'_>) {
+    if let Ok(handle) = ui.window_handle()
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        let hwnd = win32.hwnd.get() as HWND;
+        ensure_attached(hwnd);
     }
 }
 
-unsafe extern "system" fn find_main_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: reads styles of a live top-level window belonging to this thread.
-    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-    // Termc's main window is resizable (`WS_THICKFRAME`) and is not a tool
-    // window (skipping winit's invisible helper window and IME/MSCTF windows).
-    if style & WS_THICKFRAME != 0 && ex_style & WS_EX_TOOLWINDOW == 0 {
-        // SAFETY: `lparam` points to `found: HWND` in `ensure_installed`.
-        unsafe { *(lparam as *mut HWND) = hwnd };
-        return 0; // stop enumerating
+/// Attaches the DPI guard subclass to `hwnd` if it is not already attached.
+pub(crate) fn ensure_attached(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
     }
-    1
+    let key = hwnd as usize;
+    if ATTACHED_HWNDS.with(|set| set.borrow().contains(&key)) {
+        return true;
+    }
+    if attach(hwnd) {
+        ATTACHED_HWNDS.with(|set| {
+            set.borrow_mut().insert(key);
+        });
+        true
+    } else {
+        false
+    }
 }
 
 /// Attaches the DPI guard subclass to `hwnd`.
@@ -215,6 +211,9 @@ unsafe extern "system" fn subclass(
             next()
         }
         WM_NCDESTROY => {
+            ATTACHED_HWNDS.with(|set| {
+                set.borrow_mut().remove(&(hwnd as usize));
+            });
             // SAFETY: removes this subclass from `hwnd` as it is destroyed.
             unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) };
             next()
@@ -227,7 +226,7 @@ unsafe extern "system" fn subclass(
 mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, SW_RESTORE, SW_SHOWMINNOACTIVE, SWP_NOACTIVATE,
-        SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow, WS_POPUP,
+        SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow, WS_POPUP, WS_THICKFRAME,
     };
     use windows_sys::w;
 
@@ -435,5 +434,38 @@ mod tests {
         let (min_w, min_h) = min_physical_size(192);
         assert!(w >= min_w && h >= min_h, "got degenerate size {w}x{h}");
         unsafe { DestroyWindow(guarded) };
+    }
+
+    #[test]
+    fn ensure_attached_tracks_multiple_windows_and_cleans_up_on_destroy() {
+        let win_a = create_test_window();
+        let win_b = create_test_window();
+        let key_a = win_a as usize;
+        let key_b = win_b as usize;
+
+        assert!(ensure_attached(win_a));
+        assert!(ensure_attached(win_b));
+        // Idempotent second call for already-tracked windows.
+        assert!(ensure_attached(win_a));
+        assert!(ensure_attached(win_b));
+        ATTACHED_HWNDS.with(|set| {
+            let borrowed = set.borrow();
+            assert!(borrowed.contains(&key_a));
+            assert!(borrowed.contains(&key_b));
+        });
+
+        // Destroying win_a removes only win_a; win_b remains guarded.
+        unsafe { DestroyWindow(win_a) };
+        ATTACHED_HWNDS.with(|set| {
+            let borrowed = set.borrow();
+            assert!(!borrowed.contains(&key_a));
+            assert!(borrowed.contains(&key_b));
+        });
+
+        // Destroying win_b removes win_b as well.
+        unsafe { DestroyWindow(win_b) };
+        ATTACHED_HWNDS.with(|set| {
+            assert!(!set.borrow().contains(&key_b));
+        });
     }
 }

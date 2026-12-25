@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cpui::{Ui, Waker};
+use cpui::{Response, Ui, Waker};
 
 use russh::client::Handle;
 
@@ -11,7 +11,10 @@ use crate::session::ssh::SshClientHandler;
 use crate::sftp::{SftpClient, shell_quote_single};
 use crate::ui::sftp::{PaneSftpState, SftpSidebarAction, render_sftp_sidebar};
 use crate::ui::statusbar::{StatusbarAction, StatusbarView, render_statusbar};
-use crate::ui::titlebar::{TabItemView, TitlebarAction, render_titlebar};
+use crate::ui::titlebar::{
+    TabDragPayload, TabDropOutcome, TabItemView, TitlebarAction, evaluate_tab_drop,
+    render_tab_drag_preview, render_titlebar, should_detach_tab,
+};
 
 use super::TermcApp;
 
@@ -57,15 +60,17 @@ impl TermcApp {
             })
             .collect();
 
-        let actions = render_titlebar(
+        let out = render_titlebar(
             ui,
             &tab_views,
+            &self.window.tab_strip_rects,
             &self.services.available_shells,
             &self.services.default_shell,
             self.services.profile_store.profiles(),
         );
+        self.window.tab_strip_rects = out.tab_rects;
 
-        for action in actions {
+        for action in out.actions {
             match action {
                 TitlebarAction::SelectTab(id) => {
                     if self.window.tabs.select_tab(id) {
@@ -88,6 +93,9 @@ impl TermcApp {
                 }
                 TitlebarAction::CloseAllTabs => {
                     self.handle_close_all_tabs(ui);
+                }
+                TitlebarAction::DetachTab(id) => {
+                    self.detach_tab_to_new_window(id, None, ui);
                 }
                 TitlebarAction::RequestRenameTab(id) => {
                     if let Some(tab) = self.window.tabs.tabs().iter().find(|t| t.id == id) {
@@ -257,6 +265,50 @@ impl TermcApp {
                     }
                 }
             }
+        }
+    }
+
+    /// Render the floating drag preview while a tab drag is active, and commit
+    /// either an in-bar reorder or a new-window tear-off when released.
+    pub(super) fn finish_tab_drag(&mut self, ui: &mut Ui<'_>, root_resp: &Response) {
+        let dropped_outside = ui.take_dropped_outside::<TabDragPayload>();
+        let was_outside = dropped_outside.is_some();
+        let dropped =
+            dropped_outside.or_else(|| ui.drop_target::<TabDragPayload>(root_resp).drop());
+
+        if let Some(payload) = dropped {
+            let outcome = evaluate_tab_drop(
+                payload.tab_id,
+                ui.pointer(),
+                ui.window_size(),
+                was_outside,
+                &self.window.tab_strip_rects,
+            );
+            match outcome {
+                TabDropOutcome::Reorder { from, to, .. } => {
+                    if self.window.tabs.move_tab(from, to) {
+                        self.window.viewport.request_focus();
+                    }
+                }
+                TabDropOutcome::Detach {
+                    tab_id,
+                    drop_pointer,
+                } => {
+                    self.detach_tab_to_new_window(tab_id, drop_pointer, ui);
+                }
+                TabDropOutcome::NoOp => {}
+            }
+            return;
+        }
+
+        if let Some(payload) = ui.drag_payload::<TabDragPayload>().cloned() {
+            let will_detach = should_detach_tab(
+                ui.pointer(),
+                ui.window_size(),
+                ui.drag_outside_window(),
+                self.window.tabs.len(),
+            );
+            render_tab_drag_preview(ui, &payload, will_detach);
         }
     }
 }

@@ -1,10 +1,15 @@
 //! Tabby-style frameless titlebar with integrated multi-tab bar, shell picker dropdown,
 //! and Windows caption buttons.
 
+pub mod drag;
 pub mod launcher_menu;
 pub mod rename_dialog;
 pub mod tab_pill;
 
+pub use drag::{
+    TabDragPayload, TabDropOutcome, compute_detached_window_position, evaluate_tab_drop,
+    should_detach_tab,
+};
 pub use rename_dialog::{
     RENAME_TAB_DIALOG_KEY, RenameTabDecision, RenameTabState, render_rename_tab_dialog,
 };
@@ -18,7 +23,7 @@ use crate::ui::ChromeColors;
 
 pub const TITLEBAR_HEIGHT: f32 = 38.0;
 
-const BRAND_WIDTH: f32 = 36.0;
+pub(crate) const BRAND_WIDTH: f32 = 36.0;
 const LAUNCHER_WIDTH: f32 = 88.0;
 const MIN_DRAG_SPACE_WIDTH: f32 = 64.0;
 const CAPTION_BUTTON_WIDTH: f32 = 44.0;
@@ -45,6 +50,7 @@ pub enum TitlebarAction {
     CloseTab(TabId),
     CloseOtherTabs(TabId),
     CloseAllTabs,
+    DetachTab(TabId),
     RequestRenameTab(TabId),
     SetTabColor(TabId, Option<TabColor>),
     NewDefaultTab,
@@ -56,6 +62,12 @@ pub enum TitlebarAction {
     RequestClose,
     /// Pointer press landed on a non-popup region of the titlebar; preserve terminal focus.
     KeepTerminalFocus,
+}
+
+/// Output produced by [`render_titlebar`] for a single frame.
+pub struct TitlebarOutput {
+    pub actions: Vec<TitlebarAction>,
+    pub tab_rects: Vec<(TabId, Rect)>,
 }
 
 /// Compute `(tab_width, tab_strip_width)` so tabs shrink gracefully as more are
@@ -74,19 +86,42 @@ fn compute_tab_layout(window_width: f32, tab_count: usize) -> (f32, f32) {
     (tab_w, strip_w)
 }
 
-/// Render the Tabby-style integrated titlebar and return any triggered actions.
+/// Render the Tabby-style integrated titlebar and return triggered actions plus
+/// the laid-out tab pill rectangles for drag reordering and tear-off.
 pub fn render_titlebar(
     ui: &mut Ui<'_>,
     tabs: &[TabItemView],
+    prev_tab_rects: &[(TabId, Rect)],
     available_shells: &[ShellProfile],
     default_shell: &ShellProfile,
     ssh_profiles: &[SshProfile],
-) -> Vec<TitlebarAction> {
+) -> TitlebarOutput {
     let mut actions = Vec::new();
+    let mut tab_rects = Vec::with_capacity(tabs.len());
     let mut popup_trigger_hovered = false;
     let is_maximized = ui.window_maximized();
-    let window_w = ui.window_size().0;
+    let window_size = ui.window_size();
+    let window_w = window_size.0;
     let (tab_w, strip_w) = compute_tab_layout(window_w, tabs.len());
+
+    let active_drag = ui.drag_payload::<TabDragPayload>().cloned();
+    let drag_will_detach = active_drag.is_some()
+        && should_detach_tab(
+            ui.pointer(),
+            window_size,
+            ui.drag_outside_window(),
+            tabs.len(),
+        );
+    let reorder_preview = if let Some(ref payload) = active_drag
+        && !drag_will_detach
+        && let Some((px, _)) = ui.pointer()
+        && let Some(from) = tabs.iter().position(|t| t.id == payload.tab_id)
+    {
+        let slot = drag::compute_insert_slot(px, prev_tab_rects);
+        Some((from, slot))
+    } else {
+        None
+    };
 
     ui.row()
         .w_fill()
@@ -118,9 +153,26 @@ pub fn render_titlebar(
                     .items_center()
                     .scrollbar(Scrollbar::Never)
                     .children(|ui| {
-                        for tab in tabs {
+                        for (idx, tab) in tabs.iter().enumerate() {
+                            let is_dragged =
+                                active_drag.as_ref().is_some_and(|d| d.tab_id == tab.id);
+                            let insert_edge = reorder_preview.and_then(|(from, slot)| {
+                                drag::pill_insert_edge(idx, from, slot, tab_count)
+                            });
+                            let visual = tab_pill::TabPillDragVisual {
+                                is_dragged,
+                                insert_edge,
+                            };
                             ui.key(tab.id, |ui| {
-                                tab_pill::render_tab_pill(ui, tab, tab_w, tab_count, &mut actions);
+                                let rect = tab_pill::render_tab_pill(
+                                    ui,
+                                    tab,
+                                    tab_w,
+                                    tab_count,
+                                    visual,
+                                    &mut actions,
+                                );
+                                tab_rects.push((tab.id, rect));
                             });
                         }
                     });
@@ -164,8 +216,33 @@ pub fn render_titlebar(
                     popup_trigger_hovered = picker_resp.hovered() || ssh_btn.hovered();
                 });
 
-            // Center: Flexible draggable empty space (guaranteed >= MIN_DRAG_SPACE_WIDTH).
-            ui.spacer();
+            // Center: Flexible draggable empty space (guaranteed >= MIN_DRAG_SPACE_WIDTH),
+            // also showing a clear detach badge when a tab is dragged beyond the detach threshold.
+            ui.row()
+                .w_fill()
+                .h_fill()
+                .items_center()
+                .justify_center()
+                .children(|ui| {
+                    if drag_will_detach {
+                        ui.row()
+                            .px(8)
+                            .py(3)
+                            .gap(5)
+                            .items_center()
+                            .rounded(5)
+                            .bg(ChromeColors::TAB_ACCENT.alpha(0.18))
+                            .border(1, ChromeColors::TAB_ACCENT.alpha(0.55))
+                            .children(|ui| {
+                                ui.icon(IconName::ExternalLink)
+                                    .size(12)
+                                    .text_color(ChromeColors::TAB_ACCENT);
+                                ui.text("Release to open in new window")
+                                    .text_sm()
+                                    .text_color(ChromeColors::TEXT_PRIMARY);
+                            });
+                    }
+                });
 
             // Right: Windows-style caption buttons (Minimize / Maximize / Close), never pushed off.
             ui.row()
@@ -217,7 +294,38 @@ pub fn render_titlebar(
         actions.push(TitlebarAction::KeepTerminalFocus);
     }
 
-    actions
+    TitlebarOutput { actions, tab_rects }
+}
+
+/// Render the floating drag preview beside the pointer while a tab is being
+/// dragged inside the window, clearly differentiating reorder vs detach mode.
+pub fn render_tab_drag_preview(ui: &mut Ui<'_>, payload: &TabDragPayload, will_detach: bool) {
+    let title = payload.title.clone();
+    let tag_color = payload.color.map(|c| Color::hex(c.hex()));
+    ui.drag_preview(move |ui| {
+        ui.row().px(8).py(4).gap(6).items_center().children(|ui| {
+            if will_detach {
+                ui.icon(IconName::ExternalLink)
+                    .size(13)
+                    .text_color(ChromeColors::TAB_ACCENT);
+            } else {
+                let dot_color = tag_color.unwrap_or(ChromeColors::TAB_ACCENT);
+                ui.canvas(8, 8).paint(move |p| {
+                    p.rounded(Rect::new(0.5, 0.5, 7.0, 7.0), 3.5, dot_color);
+                });
+            }
+            ui.column().gap(1).children(|ui| {
+                ui.text(&title)
+                    .text_sm()
+                    .text_color(ChromeColors::TEXT_PRIMARY);
+                if will_detach {
+                    ui.text("Drop to open in new window")
+                        .text_sm()
+                        .text_color(ChromeColors::TAB_ACCENT);
+                }
+            });
+        });
+    });
 }
 
 fn titlebar_icon_button(
@@ -322,6 +430,7 @@ mod tests {
 
         struct TitlebarHarness {
             tabs: Vec<TabItemView>,
+            tab_rects: Vec<(TabId, Rect)>,
             shell: ShellProfile,
             actions: Vec<TitlebarAction>,
         }
@@ -329,14 +438,16 @@ mod tests {
         impl App for TitlebarHarness {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.column().fill().children(|ui| {
-                    let actions = render_titlebar(
+                    let out = render_titlebar(
                         ui,
                         &self.tabs,
+                        &self.tab_rects,
                         std::slice::from_ref(&self.shell),
                         &self.shell,
                         &[],
                     );
-                    self.actions.extend(actions);
+                    self.tab_rects = out.tab_rects;
+                    self.actions.extend(out.actions);
                 });
             }
         }
@@ -369,6 +480,7 @@ mod tests {
                     connecting: false,
                 },
             ],
+            tab_rects: Vec::new(),
             shell,
             actions: Vec::new(),
         };
@@ -407,6 +519,133 @@ mod tests {
                 .any(|a| matches!(a, TitlebarAction::RequestRenameTab(TabId(1)))),
             "right-clicking tab 1 and clicking Rename… should emit RequestRenameTab(TabId(1)), got {:?}",
             app.actions
+        );
+    }
+
+    #[test]
+    fn tab_context_menu_move_to_new_window_emits_detach_only_when_multiple_tabs() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        struct TitlebarHarness {
+            tabs: Vec<TabItemView>,
+            tab_rects: Vec<(TabId, Rect)>,
+            shell: ShellProfile,
+            actions: Vec<TitlebarAction>,
+        }
+
+        impl App for TitlebarHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    let out = render_titlebar(
+                        ui,
+                        &self.tabs,
+                        &self.tab_rects,
+                        std::slice::from_ref(&self.shell),
+                        &self.shell,
+                        &[],
+                    );
+                    self.tab_rects = out.tab_rects;
+                    self.actions.extend(out.actions);
+                });
+            }
+        }
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        let run_move_to_new_window = |tabs: Vec<TabItemView>| -> Vec<TitlebarAction> {
+            let mut app = TitlebarHarness {
+                tabs,
+                tab_rects: Vec::new(),
+                shell: shell.clone(),
+                actions: Vec::new(),
+            };
+            let mut target = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
+            let mut ctx =
+                Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
+
+            // Frame 1: initial layout.
+            ctx.frame(&mut target, &mut app);
+            // Frame 2: right-click inside tab 1.
+            ctx.input.pointer = Some((100.0, 19.0));
+            ctx.input.secondary = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.secondary = false;
+            ctx.frame(&mut target, &mut app);
+
+            // Click the 3rd menu item ("Move to New Window": Rename, Color, separator, Move to New Window).
+            // Scan y offsets inside the menu below the separator to click the Move to New Window item.
+            for &y in &[96.0, 104.0, 112.0] {
+                ctx.input.pointer = Some((150.0, y));
+                ctx.input.pressed = true;
+                ctx.input.down = true;
+                ctx.frame(&mut target, &mut app);
+                ctx.input.pressed = false;
+                ctx.input.released = true;
+                ctx.input.down = false;
+                ctx.frame(&mut target, &mut app);
+                ctx.input.released = false;
+                if app
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, TitlebarAction::DetachTab(_)))
+                {
+                    break;
+                }
+            }
+            app.actions
+        };
+
+        // Two tabs: "Move to New Window" is enabled and emits DetachTab(TabId(1)).
+        let multi_actions = run_move_to_new_window(vec![
+            TabItemView {
+                id: TabId(1),
+                title: "PowerShell".to_string(),
+                detail: "PowerShell".to_string(),
+                color: None,
+                active: true,
+                alive: true,
+                connecting: false,
+            },
+            TabItemView {
+                id: TabId(2),
+                title: "Bash".to_string(),
+                detail: "Bash".to_string(),
+                color: None,
+                active: false,
+                alive: true,
+                connecting: false,
+            },
+        ]);
+        assert!(
+            multi_actions
+                .iter()
+                .any(|a| matches!(a, TitlebarAction::DetachTab(TabId(1)))),
+            "expected DetachTab(TabId(1)), got {:?}",
+            multi_actions
+        );
+
+        // Single tab: "Move to New Window" is disabled and emits no DetachTab.
+        let single_actions = run_move_to_new_window(vec![TabItemView {
+            id: TabId(1),
+            title: "PowerShell".to_string(),
+            detail: "PowerShell".to_string(),
+            color: None,
+            active: true,
+            alive: true,
+            connecting: false,
+        }]);
+        assert!(
+            !single_actions
+                .iter()
+                .any(|a| matches!(a, TitlebarAction::DetachTab(_))),
+            "single tab must not emit DetachTab, got {:?}",
+            single_actions
         );
     }
 }

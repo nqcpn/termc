@@ -107,6 +107,20 @@ impl PaneNode {
             }
         }
     }
+
+    fn remap_pane_ids(&mut self, id_map: &HashMap<PaneId, PaneId>) {
+        match self {
+            PaneNode::Leaf(id) => {
+                if let Some(&new_id) = id_map.get(id) {
+                    *id = new_id;
+                }
+            }
+            PaneNode::Split { first, second, .. } => {
+                first.remap_pane_ids(id_map);
+                second.remap_pane_ids(id_map);
+            }
+        }
+    }
 }
 
 /// A single terminal pane: its layout identity, launch target, and live
@@ -182,6 +196,13 @@ pub struct Tab {
     pub custom_title: Option<String>,
     /// Optional Tabby-style color tag assigned via the tab context menu.
     pub color: Option<TabColor>,
+}
+
+/// A live tab and all of its owned panes detached from one [`TabManager`] so it
+/// can be adopted by another window's [`TabManager`] without closing sessions.
+pub struct DetachedTab {
+    pub tab: Tab,
+    pub panes: Vec<Pane>,
 }
 
 /// Owns every tab and pane in the window and tracks the active selection.
@@ -528,6 +549,85 @@ impl TabManager {
         };
         tab.color = color;
         true
+    }
+
+    /// Move the tab at `from` to index `to`, keeping the currently active tab
+    /// selected. Returns `false` if either index is out of range or `from == to`.
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        let len = self.tabs.len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let active_id = self.active_tab().map(|t| t.id);
+        if from < to {
+            self.tabs[from..=to].rotate_left(1);
+        } else {
+            self.tabs[to..=from].rotate_right(1);
+        }
+        if let Some(active_id) = active_id
+            && let Some(new_active) = self.tabs.iter().position(|t| t.id == active_id)
+        {
+            self.active_index = new_active;
+        }
+        true
+    }
+
+    /// Detach the tab with `id` and all of its live panes without closing any
+    /// underlying terminal sessions, so it can be moved into another window.
+    ///
+    /// Returns `None` if `id` does not exist or if this manager has at most one
+    /// tab (preventing the source window from becoming empty).
+    pub fn detach_tab(&mut self, id: TabId) -> Option<DetachedTab> {
+        if self.tabs.len() <= 1 {
+            return None;
+        }
+        let index = self.tabs.iter().position(|tab| tab.id == id)?;
+        let tab = self.tabs.remove(index);
+        let mut panes = Vec::new();
+        for pane_id in tab.root.pane_ids() {
+            if let Some(pane) = self.panes.remove(&pane_id) {
+                panes.push(pane);
+            }
+        }
+        if index < self.active_index {
+            self.active_index -= 1;
+        } else {
+            self.active_index = self.active_index.min(self.tabs.len() - 1);
+        }
+        Some(DetachedTab { tab, panes })
+    }
+
+    /// Adopt a [`DetachedTab`] transferred from another [`TabManager`],
+    /// assigning fresh local [`TabId`] and [`PaneId`]s while preserving live
+    /// terminal state, layout tree, custom title, and color tag.
+    ///
+    /// Returns `(new_tab_id, pane_id_remapping)` where each `(old, new)` pair
+    /// lets callers migrate per-pane sidecar state such as SFTP sessions.
+    pub fn attach_tab(&mut self, mut detached: DetachedTab) -> (TabId, Vec<(PaneId, PaneId)>) {
+        let new_tab_id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+
+        let mut id_map = HashMap::with_capacity(detached.panes.len());
+        let mut remapping = Vec::with_capacity(detached.panes.len());
+        for mut pane in detached.panes {
+            let old_id = pane.id;
+            let new_id = PaneId(self.next_pane_id);
+            self.next_pane_id += 1;
+            pane.id = new_id;
+            id_map.insert(old_id, new_id);
+            remapping.push((old_id, new_id));
+            self.panes.insert(new_id, pane);
+        }
+
+        detached.tab.id = new_tab_id;
+        detached.tab.root.remap_pane_ids(&id_map);
+        if let Some(&new_active) = id_map.get(&detached.tab.active_pane) {
+            detached.tab.active_pane = new_active;
+        }
+
+        self.tabs.push(detached.tab);
+        self.active_index = self.tabs.len() - 1;
+        (new_tab_id, remapping)
     }
 
     /// Close every pane's terminal and clear all tabs.
@@ -1212,6 +1312,134 @@ mod tests {
         // Unknown tab returns false.
         assert!(!mgr.set_tab_title(TabId(999), Some("X".to_string())));
         assert!(!mgr.set_tab_color(TabId(999), Some(TabColor::Red)));
+    }
+
+    #[test]
+    fn move_tab_reorders_and_preserves_active_tab() {
+        let mut mgr = TabManager::new();
+        let (t1, _) = add_plain_tab(&mut mgr, "a");
+        let (t2, _) = add_plain_tab(&mut mgr, "b");
+        let (t3, _) = add_plain_tab(&mut mgr, "c");
+        assert!(mgr.select_tab(t2));
+        assert_eq!(mgr.active_index(), 1);
+
+        // Move first tab to the end: [t1, t2, t3] -> [t2, t3, t1], active stays t2 (index 0).
+        assert!(mgr.move_tab(0, 2));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![t2, t3, t1]);
+        assert_eq!(mgr.active_tab().unwrap().id, t2);
+        assert_eq!(mgr.active_index(), 0);
+
+        // Move last tab to index 0: [t2, t3, t1] -> [t1, t2, t3], active stays t2 (index 1).
+        assert!(mgr.move_tab(2, 0));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![t1, t2, t3]);
+        assert_eq!(mgr.active_tab().unwrap().id, t2);
+        assert_eq!(mgr.active_index(), 1);
+
+        // No-op and out-of-bounds calls return false without mutating order.
+        assert!(!mgr.move_tab(1, 1));
+        assert!(!mgr.move_tab(0, 3));
+        assert!(!mgr.move_tab(3, 0));
+    }
+
+    #[test]
+    fn detach_and_attach_transfer_live_tab_metadata_and_sessions() {
+        let mut src = TabManager::new();
+        let (t1, c1) = add_plain_tab(&mut src, "a");
+        // Single tab cannot be detached.
+        assert!(src.detach_tab(t1).is_none());
+        assert_eq!(src.len(), 1);
+
+        let (t2, c2) = add_plain_tab(&mut src, "b");
+        let (t3, c3) = add_plain_tab(&mut src, "c");
+        assert!(src.set_tab_title(t2, Some("Prod API".to_string())));
+        assert!(src.set_tab_color(t2, Some(TabColor::Orange)));
+        // Active is t3 (index 2). Detaching earlier tab t2 keeps t3 active at index 1.
+        let orig_p2 = src.tabs()[1].active_pane;
+        let detached = src.detach_tab(t2).expect("detach middle tab");
+        assert_eq!(src.len(), 2);
+        assert_eq!(src.active_index(), 1);
+        assert_eq!(src.active_tab().unwrap().id, t3);
+        assert!(src.pane(orig_p2).is_none());
+        // Live session must NOT have been closed.
+        assert_eq!(c1.close_calls(), 0);
+        assert_eq!(c2.close_calls(), 0);
+        assert_eq!(c3.close_calls(), 0);
+
+        // Attach into a destination TabManager that already has a tab so ID remapping is exercised.
+        let mut dst = TabManager::new();
+        let (existing, _) = add_plain_tab(&mut dst, "existing");
+        let (new_id, remap) = dst.attach_tab(detached);
+        assert_ne!(new_id, existing);
+        assert_eq!(dst.len(), 2);
+        assert_eq!(dst.active_index(), 1);
+        assert_eq!(dst.active_tab().unwrap().id, new_id);
+        assert_eq!(remap.len(), 1);
+        assert_eq!(remap[0].0, orig_p2);
+        let new_p2 = remap[0].1;
+        assert_eq!(dst.active_pane().unwrap().id, new_p2);
+        assert_eq!(dst.tab_title(dst.active_tab().unwrap()), "Prod API");
+        assert_eq!(dst.active_tab().unwrap().color, Some(TabColor::Orange));
+
+        // Detached session continues receiving live output in the destination manager.
+        c2.push_event(SessionEvent::Output(b"hello-from-new-window\r\n".to_vec()));
+        assert!(dst.poll_all_sessions());
+        assert!(dst.active_pane().unwrap().terminal.is_alive());
+
+        // Closing source manager does not close the detached tab's session.
+        src.close_all();
+        assert_eq!(c1.close_calls(), 1);
+        assert_eq!(c3.close_calls(), 1);
+        assert_eq!(c2.close_calls(), 0);
+
+        // Closing destination manager closes the detached tab's session.
+        dst.close_all();
+        assert_eq!(c2.close_calls(), 1);
+    }
+
+    #[test]
+    fn detach_and_attach_preserves_multi_pane_split_tree_and_remaps_all_ids() {
+        let mut src = TabManager::new();
+        let (t1, _c1) = add_plain_tab(&mut src, "a");
+        let (_t2, _c2) = add_plain_tab(&mut src, "b");
+        let p1 = src.tabs()[0].active_pane;
+
+        let extra_id = PaneId(77);
+        let (extra_term, extra_ctrl) = mock_terminal("split-right");
+        src.register_pane_for_test(Pane {
+            id: extra_id,
+            target: SessionTarget::Local(shell("split")),
+            terminal: extra_term,
+        });
+        {
+            let tab = src.tab_mut_for_test(t1);
+            tab.root = PaneNode::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                first: Box::new(PaneNode::Leaf(p1)),
+                second: Box::new(PaneNode::Leaf(extra_id)),
+            };
+            tab.active_pane = extra_id;
+        }
+
+        let detached = src.detach_tab(t1).expect("detach split tab");
+        assert!(src.pane(p1).is_none());
+        assert!(src.pane(extra_id).is_none());
+        assert_eq!(extra_ctrl.close_calls(), 0);
+
+        let mut dst = TabManager::new();
+        let (_new_tab, remap) = dst.attach_tab(detached);
+        assert_eq!(remap.len(), 2);
+        let new_ids: Vec<PaneId> = remap.iter().map(|&(_, new)| new).collect();
+        let tab = dst.active_tab().unwrap();
+        assert_eq!(tab.root.pane_ids(), new_ids);
+        assert_eq!(tab.active_pane, remap[1].1);
+        for pid in new_ids {
+            assert!(dst.pane(pid).is_some());
+        }
+        dst.close_all();
+        assert_eq!(extra_ctrl.close_calls(), 1);
     }
 
     /// Test-only helpers for constructing multi-pane tabs, which the public

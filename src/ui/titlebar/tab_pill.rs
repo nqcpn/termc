@@ -8,17 +8,29 @@ use std::sync::OnceLock;
 use cpui::{Bitmap, Color, IconName, Rect, Shortcut, Sizing, Ui};
 
 use crate::tabs::TabColor;
+use crate::ui::titlebar::drag::{InsertEdge, TabDragPayload};
 use crate::ui::titlebar::{TabItemView, TitlebarAction};
 use crate::ui::{ChromeColors, truncate_for_width};
 
-/// Render a single tab pill with status dot, truncated title, close button, and context menu.
+/// Visual drag state applied to an individual tab pill during an active drag.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TabPillDragVisual {
+    pub is_dragged: bool,
+    pub insert_edge: Option<InsertEdge>,
+}
+
+/// Render a single tab pill with status dot, truncated title, close button,
+/// drag source (when `tab_count > 1`), insertion indicator, and context menu.
+///
+/// Returns the pill's outer bounding [`Rect`] in window logical coordinates.
 pub(crate) fn render_tab_pill(
     ui: &mut Ui<'_>,
     tab: &TabItemView,
     width: impl Into<Sizing>,
     tab_count: usize,
+    drag_visual: TabPillDragVisual,
     actions: &mut Vec<TitlebarAction>,
-) {
+) -> Rect {
     let tag_color = tab.color.map(|c| Color::hex(c.hex()));
     let bg = match (tab.active, tag_color) {
         (true, Some(tag)) => ChromeColors::TAB_ACTIVE_BG.mix(tag, 0.16),
@@ -54,21 +66,27 @@ pub(crate) fn render_tab_pill(
     let mut middle_clicked = false;
     let mut body_resp_out = None;
 
-    ui.column()
-        .w(width)
-        .h(30)
-        .bg(bg)
-        .border(1, border_color)
-        .rounded(6)
-        .overflow_hidden()
-        .hover(|s| {
-            if tab.active {
-                s
-            } else {
-                s.bg(inactive_hover_bg)
-            }
-        })
-        .children(|ui| {
+    let (_, pill_resp) = ui.stack().w(width).h(30).children_with_response(|ui| {
+        let pill = ui
+            .column()
+            .fill()
+            .bg(bg)
+            .border(1, border_color)
+            .rounded(6)
+            .overflow_hidden()
+            .hover(|s| {
+                if tab.active {
+                    s
+                } else {
+                    s.bg(inactive_hover_bg)
+                }
+            });
+        let pill = if drag_visual.is_dragged {
+            pill.opacity(0.42).border_dashed()
+        } else {
+            pill
+        };
+        pill.children(|ui| {
             // Crisp full-width 2px top accent bar (shows assigned TabColor even when inactive).
             let accent_bg = match (tab.active, tag_color) {
                 (true, Some(tag)) => tag,
@@ -85,7 +103,7 @@ pub(crate) fn render_tab_pill(
                 .pr(6)
                 .gap(4)
                 .children(|ui| {
-                    // Status dot + clickable/right-clickable title region covering the tab body.
+                    // Status dot + clickable/draggable/right-clickable title region.
                     let body_resp = ui
                         .canvas(Sizing::FILL, 26)
                         .aria_label(&tab.title)
@@ -106,7 +124,19 @@ pub(crate) fn render_tab_pill(
                             p.text(font, (text_x, text_y), &label, text_color);
                         });
 
-                    ui.tooltip(&body_resp, format_args!("{} — {}", tab.title, tab.detail));
+                    if !ui.is_dragging() {
+                        ui.tooltip(&body_resp, format_args!("{} — {}", tab.title, tab.detail));
+                    }
+                    if tab_count > 1 {
+                        let drag_id = tab.id;
+                        let drag_title = tab.title.clone();
+                        let drag_color = tab.color;
+                        ui.drag_source(&body_resp, move || TabDragPayload {
+                            tab_id: drag_id,
+                            title: drag_title,
+                            color: drag_color,
+                        });
+                    }
                     if body_resp.clicked() {
                         tab_clicked = true;
                     }
@@ -140,6 +170,23 @@ pub(crate) fn render_tab_pill(
                 });
         });
 
+        // Non-interactive 2px reorder insertion bar overlay (never shifts tab widths).
+        if let Some(edge) = drag_visual.insert_edge {
+            let bar = ui
+                .row()
+                .absolute()
+                .inset_y(2)
+                .w(2)
+                .bg(ChromeColors::TAB_ACCENT)
+                .rounded(1);
+            let bar = match edge {
+                InsertEdge::Left => bar.left(0),
+                InsertEdge::Right => bar.right(0),
+            };
+            bar.children(|_| {});
+        }
+    });
+
     // Right-click context menu attached directly to the interactive tab body canvas
     // (Container::children_with_response does not bubble secondary_clicked from child widgets).
     if let Some(body_resp) = body_resp_out {
@@ -151,6 +198,8 @@ pub(crate) fn render_tab_pill(
     } else if tab_clicked {
         actions.push(TitlebarAction::SelectTab(tab.id));
     }
+
+    pill_resp.rect()
 }
 
 /// Attach the right-click context menu (Rename, Color swatches, Close actions) to `anchor`.
@@ -186,6 +235,15 @@ pub(crate) fn render_tab_context_menu(
                 }
             }
         });
+        ui.menu_separator();
+        if ui
+            .menu_item("Move to New Window")
+            .icon(IconName::ExternalLink)
+            .disabled(tab_count <= 1)
+            .clicked()
+        {
+            actions.push(TitlebarAction::DetachTab(tab.id));
+        }
         ui.menu_separator();
         if ui
             .menu_item("Close")
