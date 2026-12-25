@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use crate::profile::SshProfile;
 use crate::session::ShellProfile;
-use crate::terminal::state::TerminalState;
+use crate::terminal::state::{TerminalNotice, TerminalState};
 
 /// What kind of session backs a [`Pane`], used for display labels and reconnection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +31,6 @@ pub enum SessionTarget {
 }
 
 impl SessionTarget {
-    // Public target label helper retained for future tab/pane UI and tests.
-    #[allow(dead_code)]
     pub fn display_name(&self) -> String {
         match self {
             Self::Local(shell) => shell.name.clone(),
@@ -128,6 +126,16 @@ impl PaneNode {
             }
         }
     }
+}
+
+/// One-shot pane notice enriched with tab/target source metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneNotice {
+    #[allow(dead_code)]
+    pub pane_id: PaneId,
+    pub source: String,
+    pub is_ssh: bool,
+    pub notice: TerminalNotice,
 }
 
 /// A single terminal pane: its layout identity, launch target, and live
@@ -511,6 +519,40 @@ impl TabManager {
             }
         }
         changed
+    }
+
+    /// Drain queued lifecycle/error notices from all panes in tab order.
+    pub fn drain_pane_notices(&mut self) -> Vec<PaneNotice> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            let custom_title = tab
+                .custom_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            for pane_id in tab.root.pane_ids() {
+                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    let notices = pane.terminal.drain_notices();
+                    if notices.is_empty() {
+                        continue;
+                    }
+                    let source = custom_title
+                        .clone()
+                        .unwrap_or_else(|| pane.target.display_name());
+                    let is_ssh = pane.target.is_ssh();
+                    for notice in notices {
+                        out.push(PaneNotice {
+                            pane_id,
+                            source: source.clone(),
+                            is_ssh,
+                            notice,
+                        });
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Whether any pane stopped polling early at the per-frame byte budget and

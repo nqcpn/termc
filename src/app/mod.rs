@@ -25,6 +25,7 @@ use crate::session::ssh::HostKeyStore;
 use crate::session::{ShellProfile, default_local_shell, detect_local_shells};
 use crate::tabs::{PaneId, TabGroupId, TabId, TabManager};
 use crate::terminal::palette::TerminalPalette;
+use crate::ui::notifications::NotificationCenter;
 use crate::ui::sftp::PaneSftpState;
 use crate::ui::titlebar::{
     CrossWindowDropTarget, TITLEBAR_HEIGHT, TabStripDropZone, VERTICAL_RAIL_COLLAPSED_WIDTH,
@@ -152,6 +153,10 @@ struct WindowState {
     /// single-tab window drags preserve the grab offset cleanly.
     pending_tab_grab: Option<(TabId, (f32, f32))>,
     geometry: WindowGeometry,
+    notifications: NotificationCenter,
+    notification_bell_rect: Rect,
+    notification_error_status_rect: Option<Rect>,
+    notification_panel_rect: Option<Rect>,
 }
 
 impl WindowState {
@@ -178,6 +183,10 @@ impl WindowState {
             vertical_rail_rect: None,
             pending_tab_grab: None,
             geometry: WindowGeometry::default(),
+            notifications: NotificationCenter::new(),
+            notification_bell_rect: Rect::default(),
+            notification_error_status_rect: None,
+            notification_panel_rect: None,
         }
     }
 
@@ -2068,5 +2077,244 @@ mod tests {
         assert!(app.close_requested(win2));
         assert_eq!(ca.load(Ordering::SeqCst), 1);
         assert_eq!(cb.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ssh_error_routes_to_notification_center_bell_esc_and_click_outside() {
+        use crate::profile::{SshAuthMethod, SshProfile};
+        use crate::session::{PtySize, SessionBackend, SessionEvent};
+        use crate::terminal::state::{GridSize, TerminalState};
+        use crate::ui::notifications::NotificationLevel;
+        use parking_lot::Mutex;
+        use std::collections::VecDeque;
+
+        struct RecordingEventBackend {
+            events: Arc<Mutex<VecDeque<SessionEvent>>>,
+            written: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl SessionBackend for RecordingEventBackend {
+            fn write(&self, data: &[u8]) -> std::io::Result<()> {
+                self.written.lock().push(data.to_vec());
+                Ok(())
+            }
+            fn resize(&self, _size: PtySize) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn try_recv(&self) -> Option<SessionEvent> {
+                self.events.lock().pop_front()
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn close(&self) {}
+        }
+
+        let ssh_events = Arc::new(Mutex::new(VecDeque::new()));
+        let ssh_written = Arc::new(Mutex::new(Vec::new()));
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+
+        let profile = SshProfile {
+            id: "prod-db".to_string(),
+            name: "prod-db".to_string(),
+            group: None,
+            host: "10.0.0.5".to_string(),
+            port: 22,
+            username: "root".to_string(),
+            auth: SshAuthMethod::Password,
+            keepalive_secs: 30,
+        };
+        let ssh_term = TerminalState::new(
+            "prod-db".to_string(),
+            GridSize::new(80, 24),
+            Box::new(RecordingEventBackend {
+                events: Arc::clone(&ssh_events),
+                written: Arc::clone(&ssh_written),
+            }),
+        );
+        app.window.tabs.add_ssh_tab(profile, ssh_term);
+
+        let verbose_err = "SSH connect to 10.0.0.5:22 failed: Connection refused (os error 10061)";
+        ssh_events
+            .lock()
+            .push_back(SessionEvent::Error(verbose_err.to_string()));
+        ssh_events.lock().push_back(SessionEvent::Exited(None));
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        // Exactly one Error notification; no duplicate "SSH Disconnected" warning.
+        assert_eq!(app.window.notifications.len(), 1);
+        let item = &app.window.notifications.items()[0];
+        assert_eq!(item.level, NotificationLevel::Error);
+        assert_eq!(item.title, "SSH Connection Failed");
+        assert_eq!(item.message, verbose_err);
+        assert_eq!(item.source.as_deref(), Some("prod-db"));
+        assert_eq!(app.window.notifications.unread_count(), 1);
+        assert_eq!(app.window.notifications.visible_toasts().len(), 1);
+
+        let bell = app.window.notification_bell_rect;
+        assert!(bell.right() >= 1080.0, "bell must be far right: {bell:?}");
+        let err_rect = app
+            .window
+            .notification_error_status_rect
+            .expect("bottom-left Error badge rect");
+        assert!(
+            err_rect.x < 100.0,
+            "Error badge must be far left: {err_rect:?}"
+        );
+
+        // Add a live local tab so Esc leakage into the PTY is actively checked.
+        let local_events = Arc::new(Mutex::new(VecDeque::new()));
+        let local_written = Arc::new(Mutex::new(Vec::new()));
+        let local_term = TerminalState::new(
+            "local".to_string(),
+            GridSize::new(80, 24),
+            Box::new(RecordingEventBackend {
+                events: Arc::clone(&local_events),
+                written: Arc::clone(&local_written),
+            }),
+        );
+        app.window
+            .tabs
+            .add_tab(app.services.default_shell.clone(), local_term);
+        ctx.frame(&mut target, &mut app);
+        local_written.lock().clear();
+
+        // Click the Bell button to open the Notification Center panel.
+        let bell_center = (bell.x + bell.w * 0.5, bell.y + bell.h * 0.5);
+        ctx.input.pointer = Some(bell_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+
+        assert!(app.window.notifications.is_panel_open());
+        assert_eq!(app.window.notifications.unread_count(), 0);
+        assert!(app.window.notifications.visible_toasts().is_empty());
+        assert!(app.window.notification_panel_rect.is_some());
+
+        // Press Escape while panel is open: closes panel without leaking `\x1b` to the PTY.
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.notifications.is_panel_open());
+        assert!(
+            local_written.lock().is_empty(),
+            "Escape closing notifications must not leak bytes to PTY, got {:?}",
+            local_written.lock()
+        );
+
+        // Re-open via Bell button, then click outside on terminal viewport to close.
+        ctx.input.pointer = Some(bell_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.notifications.is_panel_open());
+
+        ctx.input.pointer = Some((300.0, 200.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            !app.window.notifications.is_panel_open(),
+            "panel stayed open; panel_rect={:?} bell_rect={:?} err_rect={:?}",
+            app.window.notification_panel_rect,
+            app.window.notification_bell_rect,
+            app.window.notification_error_status_rect
+        );
+
+        app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn sftp_notices_route_into_notification_center() {
+        use crate::profile::{SshAuthMethod, SshProfile};
+        use crate::session::{PtySize, SessionBackend, SessionEvent};
+        use crate::sftp::TransferDirection;
+        use crate::terminal::state::{GridSize, TerminalState};
+        use crate::ui::notifications::NotificationLevel;
+        use crate::ui::sftp::SftpNotice;
+
+        struct NoopBackend;
+        impl SessionBackend for NoopBackend {
+            fn write(&self, _data: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn resize(&self, _size: PtySize) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn try_recv(&self) -> Option<SessionEvent> {
+                None
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn close(&self) {}
+        }
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let profile = SshProfile {
+            id: "files-srv".to_string(),
+            name: "files-srv".to_string(),
+            group: None,
+            host: "10.0.0.9".to_string(),
+            port: 22,
+            username: "deploy".to_string(),
+            auth: SshAuthMethod::Password,
+            keepalive_secs: 30,
+        };
+        let term = TerminalState::new(
+            "files-srv".to_string(),
+            GridSize::new(80, 24),
+            Box::new(NoopBackend),
+        );
+        app.window.tabs.add_ssh_tab(profile, term);
+        let pane_id = app.window.tabs.active_pane().unwrap().id;
+        let sftp_state = app.window.sftp_states.entry(pane_id).or_default();
+        sftp_state.pending_notices.push(SftpNotice::Error(
+            "Permission denied listing /root".to_string(),
+        ));
+        sftp_state.pending_notices.push(SftpNotice::TransferFailed {
+            direction: TransferDirection::Upload,
+            file_name: "app.bin".to_string(),
+            reason: "Disk quota exceeded".to_string(),
+        });
+
+        app.poll_sessions_and_sync_blink();
+
+        assert_eq!(app.window.notifications.len(), 2);
+        let items = app.window.notifications.items();
+        assert_eq!(items[0].level, NotificationLevel::Error);
+        assert_eq!(items[0].title, "SFTP Upload Failed");
+        assert_eq!(items[0].message, "app.bin: Disk quota exceeded");
+        assert_eq!(items[0].source.as_deref(), Some("files-srv"));
+
+        assert_eq!(items[1].level, NotificationLevel::Error);
+        assert_eq!(items[1].title, "SFTP Error");
+        assert_eq!(items[1].message, "Permission denied listing /root");
+        assert_eq!(items[1].source.as_deref(), Some("files-srv"));
+
+        app.window.tabs.close_all();
     }
 }

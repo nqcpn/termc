@@ -534,7 +534,11 @@ impl TermcApp {
     }
 
     pub(super) fn render_bottom_statusbar(&mut self, ui: &mut Ui<'_>) {
-        let action = if let Some(pane) = self.window.tabs.active_pane() {
+        let unread_notifications = self.window.notifications.unread_count();
+        let highest_unread_level = self.window.notifications.highest_unread_level();
+        let notifications_open = self.window.notifications.is_panel_open();
+
+        let out = if let Some(pane) = self.window.tabs.active_pane() {
             let sz = pane.terminal.size();
             let target_label = pane.target.detail_label();
             let view = StatusbarView {
@@ -548,10 +552,11 @@ impl TermcApp {
                 font_size: self.window.font_size,
                 alive: pane.terminal.is_alive(),
                 connected: pane.terminal.is_connected(),
-                status_message: pane.terminal.status_message(),
-                exit_code: pane.terminal.exit_code(),
+                has_error: pane.terminal.last_error().is_some(),
                 scroll_offset: pane.terminal.display_offset(),
-                last_error: pane.terminal.last_error(),
+                unread_notifications,
+                highest_unread_level,
+                notifications_open,
             };
             render_statusbar(ui, &view)
         } else {
@@ -566,15 +571,19 @@ impl TermcApp {
                 font_size: self.window.font_size,
                 alive: false,
                 connected: false,
-                status_message: None,
-                exit_code: None,
+                has_error: self.window.spawn_error.is_some(),
                 scroll_offset: 0,
-                last_error: self.window.spawn_error.as_deref(),
+                unread_notifications,
+                highest_unread_level,
+                notifications_open,
             };
             render_statusbar(ui, &view)
         };
 
-        if let Some(act) = action {
+        self.window.notification_bell_rect = out.bell_rect;
+        self.window.notification_error_status_rect = out.error_status_rect;
+
+        if let Some(act) = out.action {
             match act {
                 StatusbarAction::Reconnect => {
                     self.reconnect_active_tab(ui);
@@ -590,6 +599,18 @@ impl TermcApp {
                     if !self.window.sftp_open {
                         self.window.viewport.request_focus();
                     }
+                }
+                StatusbarAction::ToggleNotifications => {
+                    let opened = self.window.notifications.toggle_panel();
+                    if !opened {
+                        self.window.notification_panel_rect = None;
+                        if !self.has_blocking_modal(ui) {
+                            self.window.viewport.request_focus();
+                        }
+                    }
+                }
+                StatusbarAction::OpenNotifications => {
+                    self.window.notifications.open_panel();
                 }
             }
         }

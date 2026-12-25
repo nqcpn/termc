@@ -8,8 +8,25 @@ mod transfers;
 
 use cpui::{FileDialog, IconName, Rect, Ui};
 
-use crate::sftp::{SftpClient, SftpEntry, SftpEvent, SftpSortKey, TransferItem};
+use crate::sftp::{
+    SftpClient, SftpEntry, SftpEvent, SftpSortKey, TransferDirection, TransferItem, TransferStatus,
+};
 use crate::ui::ChromeColors;
+
+/// One-shot SFTP notice drained by the app into the Notification Center.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SftpNotice {
+    Error(String),
+    TransferFailed {
+        direction: TransferDirection,
+        file_name: String,
+        reason: String,
+    },
+    TransferCompleted {
+        direction: TransferDirection,
+        file_name: String,
+    },
+}
 
 pub const SFTP_SIDEBAR_WIDTH: f32 = 360.0;
 const UPLOAD_FILE_DIALOG_KEY: &str = "sftp-upload-file";
@@ -32,6 +49,7 @@ pub struct PaneSftpState {
     pub mkdir_name: Option<String>,
     pub rename_target: Option<(String, String)>,
     pub delete_target: Option<SftpEntry>,
+    pub pending_notices: Vec<SftpNotice>,
 }
 
 impl Default for PaneSftpState {
@@ -52,6 +70,7 @@ impl Default for PaneSftpState {
             mkdir_name: None,
             rename_target: None,
             delete_target: None,
+            pending_notices: Vec::new(),
         }
     }
 }
@@ -84,6 +103,30 @@ impl PaneSftpState {
                     self.error = None;
                 }
                 SftpEvent::TransferUpdated(item) => {
+                    let prev_status = self
+                        .transfers
+                        .iter()
+                        .find(|t| t.id == item.id)
+                        .map(|t| t.status.clone());
+                    let transitioned = prev_status.as_ref() != Some(&item.status);
+                    if transitioned {
+                        match &item.status {
+                            TransferStatus::Failed(reason) => {
+                                self.pending_notices.push(SftpNotice::TransferFailed {
+                                    direction: item.direction,
+                                    file_name: item.file_name.clone(),
+                                    reason: reason.clone(),
+                                });
+                            }
+                            TransferStatus::Completed => {
+                                self.pending_notices.push(SftpNotice::TransferCompleted {
+                                    direction: item.direction,
+                                    file_name: item.file_name.clone(),
+                                });
+                            }
+                            TransferStatus::Running | TransferStatus::Cancelled => {}
+                        }
+                    }
                     if let Some(existing) = self.transfers.iter_mut().find(|t| t.id == item.id) {
                         *existing = item;
                     } else {
@@ -92,11 +135,16 @@ impl PaneSftpState {
                 }
                 SftpEvent::Error(err) => {
                     self.loading = false;
+                    self.pending_notices.push(SftpNotice::Error(err.clone()));
                     self.error = Some(err);
                 }
             }
         }
         changed
+    }
+
+    pub fn drain_notices(&mut self) -> Vec<SftpNotice> {
+        std::mem::take(&mut self.pending_notices)
     }
 
     pub fn has_open_modal(&self) -> bool {

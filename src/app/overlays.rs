@@ -10,6 +10,7 @@ use crate::ui::profiles::{
     ProfilePanelAction, ProfilePanelState, SECRET_PROMPT_DIALOG_KEY, SecretPromptDecision,
     SecretPromptState, render_host_key_dialog, render_profiles_sheet, render_secret_prompt_dialog,
 };
+use crate::ui::statusbar::STATUSBAR_HEIGHT;
 use crate::ui::titlebar::{
     EDIT_GROUP_DIALOG_KEY, EditGroupDecision, EditGroupState, RENAME_TAB_DIALOG_KEY,
     RenameTabDecision, RenameTabState, render_edit_group_dialog, render_rename_tab_dialog,
@@ -123,10 +124,34 @@ impl TermcApp {
                 if report.parsed > 0 {
                     self.window.overlays.profile_panel.clear_filters();
                 }
+                if let Some(err) = save_err.as_deref() {
+                    self.window.notifications.warning(
+                        "SSH Config Import",
+                        format!(
+                            "Imported {} profile(s), but save failed: {err}",
+                            report.imported
+                        ),
+                        Some("SSH Profiles".to_string()),
+                    );
+                } else if report.imported > 0 {
+                    self.window.notifications.info(
+                        "SSH Config Imported",
+                        format!(
+                            "Imported {} new profile(s) from ~/.ssh/config ({} skipped).",
+                            report.imported, report.skipped
+                        ),
+                        Some("SSH Profiles".to_string()),
+                    );
+                }
                 self.window.overlays.profile_panel.notice =
                     Some(format_ssh_import_notice(report, save_err.as_deref()));
             }
             Err(err) => {
+                self.window.notifications.error(
+                    "SSH Config Import Failed",
+                    err.clone(),
+                    Some("SSH Profiles".to_string()),
+                );
                 self.window.overlays.profile_panel.notice = Some(ProfileNotice::error(format!(
                     "Failed to import ~/.ssh/config: {err}"
                 )));
@@ -135,11 +160,41 @@ impl TermcApp {
     }
 
     pub(super) fn render_overlays(&mut self, ui: &mut Ui<'_>) {
+        self.render_notifications_overlay(ui);
         self.render_profiles_overlay(ui);
         self.render_host_key_overlay(ui);
         self.render_secret_prompt_overlay(ui);
         self.render_rename_tab_overlay(ui);
         self.render_edit_group_overlay(ui);
+    }
+
+    fn render_notifications_overlay(&mut self, ui: &mut Ui<'_>) {
+        if self.window.notifications.is_panel_open()
+            && ui.input().pressed
+            && let Some(panel_rect) = self.window.notification_panel_rect
+            && panel_rect.w > 0.0
+            && panel_rect.h > 0.0
+            && let Some((px, py)) = ui.pointer()
+            && !panel_rect.contains(px, py)
+            && !self.window.notification_bell_rect.contains(px, py)
+            && !self
+                .window
+                .notification_error_status_rect
+                .is_some_and(|r| r.contains(px, py))
+        {
+            self.window.notifications.close_panel();
+            self.window.notification_panel_rect = None;
+        }
+
+        let out = crate::ui::notifications::render_notifications_overlay(
+            ui,
+            &mut self.window.notifications,
+            STATUSBAR_HEIGHT,
+        );
+        self.window.notification_panel_rect = out.panel_rect;
+        if out.closed_panel && !self.has_blocking_modal(ui) {
+            self.window.viewport.request_focus();
+        }
     }
 
     fn render_profiles_overlay(&mut self, ui: &mut Ui<'_>) {
@@ -166,6 +221,7 @@ impl TermcApp {
                     self.begin_ssh_connect(profile, false, ui);
                 }
                 ProfilePanelAction::Save { profile, secret } => {
+                    let profile_name = profile.name.clone();
                     let id = self.services.profile_store.upsert(profile);
                     let mut notices = Vec::new();
                     if let Err(err) = self.services.profile_store.save() {
@@ -175,6 +231,13 @@ impl TermcApp {
                         && let Err(err) = self.services.credentials.set_secret(&id, &secret_val)
                     {
                         notices.push(format!("Credential Manager error: {err}"));
+                    }
+                    if !notices.is_empty() {
+                        self.window.notifications.warning(
+                            "Profile Save Warning",
+                            notices.join(" · "),
+                            Some(profile_name),
+                        );
                     }
                     self.window.overlays.profile_panel.notice = if notices.is_empty() {
                         Some(ProfileNotice::success("Profile saved."))
@@ -186,6 +249,11 @@ impl TermcApp {
                     self.services.profile_store.remove(&id);
                     let _ = self.services.credentials.delete_secret(&id);
                     if let Err(err) = self.services.profile_store.save() {
+                        self.window.notifications.error(
+                            "Profile Delete Failed",
+                            err.clone(),
+                            Some("SSH Profiles".to_string()),
+                        );
                         self.window.overlays.profile_panel.notice =
                             Some(ProfileNotice::error(format!("Failed to save: {err}")));
                     } else {
@@ -250,6 +318,11 @@ impl TermcApp {
                             .set_secret(&state.profile.id, &state.secret)
                     {
                         log::warn!("Failed to save secret to Credential Manager: {err}");
+                        self.window.notifications.warning(
+                            "Credential Save Failed",
+                            err,
+                            Some(state.profile.name.clone()),
+                        );
                     }
                     let waker = ui.waker();
                     self.launch_ssh_session(

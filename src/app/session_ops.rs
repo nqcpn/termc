@@ -10,8 +10,11 @@ use cpui::{Rect, Ui, Waker, Window};
 use crate::profile::{HostKeyCheck, SshAuthMethod, SshProfile, check_known_host, trust_known_host};
 use crate::session::ssh::{HostKeyDecision, HostKeyStore, SshAuth, SshConnectParams, SshSession};
 use crate::session::{LocalPtySession, ShellProfile};
+use crate::sftp::TransferDirection;
 use crate::tabs::{PaneId, SessionTarget, TabGroupId, TabId};
-use crate::terminal::state::TerminalState;
+use crate::terminal::state::{TerminalNotice, TerminalState};
+use crate::ui::notifications::classify_session_error;
+use crate::ui::sftp::SftpNotice;
 use crate::ui::titlebar::compute_detached_window_position;
 
 use super::{TermcApp, WindowState};
@@ -91,18 +94,98 @@ impl WindowState {
         if active_rev_after != active_rev_before {
             self.viewport.reset_cursor_blink();
         }
-        for sftp in self.sftp_states.values_mut() {
-            sftp.poll_events();
+        for pn in self.tabs.drain_pane_notices() {
+            match pn.notice {
+                TerminalNotice::Error(err) => {
+                    let title = classify_session_error(pn.is_ssh, &err);
+                    self.notifications.error(title, err, Some(pn.source));
+                }
+                TerminalNotice::Exited {
+                    exit_code,
+                    was_connected,
+                    had_error,
+                } if !had_error => {
+                    if pn.is_ssh && was_connected && exit_code.is_none() {
+                        self.notifications.warning(
+                            "SSH Disconnected",
+                            "Remote SSH session closed unexpectedly. Press Enter or click Reconnect to retry.",
+                            Some(pn.source),
+                        );
+                    } else if let Some(code) = exit_code
+                        && code != 0
+                    {
+                        let title = if pn.is_ssh {
+                            "SSH Session Exited"
+                        } else {
+                            "Session Exited"
+                        };
+                        self.notifications.warning(
+                            title,
+                            format!("Session exited with status code {code}."),
+                            Some(pn.source),
+                        );
+                    }
+                }
+                TerminalNotice::Exited { .. } => {}
+            }
+        }
+        let sftp_pane_ids: Vec<PaneId> = self.sftp_states.keys().copied().collect();
+        for pane_id in sftp_pane_ids {
+            let source = self.tabs.pane(pane_id).map(|p| p.target.display_name());
+            if let Some(sftp) = self.sftp_states.get_mut(&pane_id) {
+                sftp.poll_events();
+                for notice in sftp.drain_notices() {
+                    match notice {
+                        SftpNotice::Error(err) => {
+                            self.notifications.error("SFTP Error", err, source.clone());
+                        }
+                        SftpNotice::TransferFailed {
+                            direction,
+                            file_name,
+                            reason,
+                        } => {
+                            let verb = match direction {
+                                TransferDirection::Upload => "Upload",
+                                TransferDirection::Download => "Download",
+                            };
+                            self.notifications.error(
+                                format!("SFTP {verb} Failed"),
+                                format!("{file_name}: {reason}"),
+                                source.clone(),
+                            );
+                        }
+                        SftpNotice::TransferCompleted {
+                            direction,
+                            file_name,
+                        } => {
+                            let verb = match direction {
+                                TransferDirection::Upload => "Uploaded",
+                                TransferDirection::Download => "Downloaded",
+                            };
+                            self.notifications.info(
+                                format!("SFTP {verb}"),
+                                file_name,
+                                source.clone(),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 impl TermcApp {
-    fn load_stored_secret(&self, profile_id: &str) -> Option<String> {
+    fn load_stored_secret(&mut self, profile_id: &str, profile_name: &str) -> Option<String> {
         match self.services.credentials.get_secret(profile_id) {
             Ok(secret) => secret,
             Err(err) => {
                 log::warn!("Credential lookup failed for '{profile_id}': {err}");
+                self.window.notifications.warning(
+                    "Credential Lookup Failed",
+                    err,
+                    Some(profile_name.to_string()),
+                );
                 None
             }
         }
@@ -129,6 +212,11 @@ impl TermcApp {
             }
             Err(err) => {
                 log::error!("Failed to spawn local shell {}: {err}", shell.name);
+                self.window.notifications.error(
+                    "Shell Launch Failed",
+                    err.clone(),
+                    Some(shell.name.clone()),
+                );
                 self.window.spawn_error = Some(err);
                 None
             }
@@ -143,7 +231,7 @@ impl TermcApp {
         reconnect_active_tab: bool,
         ui: &mut Ui<'_>,
     ) {
-        let stored_secret = self.load_stored_secret(&profile.id);
+        let stored_secret = self.load_stored_secret(&profile.id, &profile.name);
 
         match &profile.auth {
             SshAuthMethod::Password => {
@@ -242,6 +330,11 @@ impl TermcApp {
                     }
                     Err(err) => {
                         log::error!("Failed to reconnect local shell {}: {err}", shell.name);
+                        self.window.notifications.error(
+                            "Shell Launch Failed",
+                            err.clone(),
+                            Some(shell.name.clone()),
+                        );
                         self.window.spawn_error = Some(err);
                     }
                 }
