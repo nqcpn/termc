@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cpui::{Ui, Waker};
+use cpui::{Rect, Response, Ui, Waker};
 
 use russh::client::Handle;
 
@@ -11,9 +11,14 @@ use crate::session::ssh::SshClientHandler;
 use crate::sftp::{SftpClient, shell_quote_single};
 use crate::ui::sftp::{PaneSftpState, SftpSidebarAction, render_sftp_sidebar};
 use crate::ui::statusbar::{StatusbarAction, StatusbarView, render_statusbar};
-use crate::ui::titlebar::{TabItemView, TitlebarAction, render_titlebar};
+use crate::ui::titlebar::{
+    CrossWindowDropTarget, DragFeedbackMode, TabDragPayload, TabDropOutcome, TabItemView,
+    TitlebarAction, TitlebarDragContext, WindowDropCandidate, WindowTargetView,
+    compute_moved_window_position, evaluate_tab_drop, hit_test_cross_window_target,
+    render_tab_drag_preview, render_titlebar, should_detach_tab,
+};
 
-use super::TermcApp;
+use super::{CrossWindowHover, TermcApp};
 
 fn connect_sftp_client(
     sftp_state: &mut PaneSftpState,
@@ -57,15 +62,34 @@ impl TermcApp {
             })
             .collect();
 
-        let actions = render_titlebar(
+        let other_windows = self.other_window_targets();
+        let incoming_drop_slot = self
+            .cross_window_hover
+            .filter(|h| h.target.target_window == self.active_window)
+            .map(|h| h.target.insert_slot);
+        let outgoing_merge_target = self
+            .cross_window_hover
+            .is_some_and(|h| h.source_window == self.active_window);
+        let drag_ctx = TitlebarDragContext {
+            prev_tab_rects: &self.window.tab_strip_rects,
+            other_windows: &other_windows,
+            pending_tab_grab: self.window.pending_tab_grab,
+            incoming_drop_slot,
+            outgoing_merge_target,
+        };
+
+        let out = render_titlebar(
             ui,
             &tab_views,
+            &drag_ctx,
             &self.services.available_shells,
             &self.services.default_shell,
             self.services.profile_store.profiles(),
         );
+        self.window.tab_strip_rects = out.tab_rects;
+        self.window.pending_tab_grab = out.pending_tab_grab;
 
-        for action in actions {
+        for action in out.actions {
             match action {
                 TitlebarAction::SelectTab(id) => {
                     if self.window.tabs.select_tab(id) {
@@ -88,6 +112,16 @@ impl TermcApp {
                 }
                 TitlebarAction::CloseAllTabs => {
                     self.handle_close_all_tabs(ui);
+                }
+                TitlebarAction::DetachTab(id) => {
+                    self.detach_tab_to_new_window(id, None, ui);
+                }
+                TitlebarAction::MergeTabIntoWindow(id, target_window) => {
+                    let append_slot = self
+                        .inactive_windows
+                        .get(&target_window)
+                        .map_or(0, |w| w.tabs.len());
+                    self.merge_tab_into_window(id, target_window, append_slot, ui);
                 }
                 TitlebarAction::RequestRenameTab(id) => {
                     if let Some(tab) = self.window.tabs.tabs().iter().find(|t| t.id == id) {
@@ -257,6 +291,203 @@ impl TermcApp {
                     }
                 }
             }
+        }
+    }
+
+    /// Build a deterministically ordered list of other open Termc windows for
+    /// the tab context menu's "Merge into Window" submenu.
+    fn other_window_targets(&self) -> Vec<WindowTargetView> {
+        let mut entries: Vec<(u64, WindowTargetView)> = self
+            .inactive_windows
+            .iter()
+            .filter(|(_, state)| !state.closing_after_transfer && !state.tabs.is_empty())
+            .map(|(&window, state)| {
+                let active_title = state
+                    .tabs
+                    .active_tab()
+                    .map(|t| state.tabs.tab_title(t))
+                    .unwrap_or_else(|| "Terminal".to_string());
+                let count = state.tabs.len();
+                let label = if count == 1 {
+                    format!("Window {} — {}", state.window_number, active_title)
+                } else {
+                    format!(
+                        "Window {} — {} ({} tabs)",
+                        state.window_number, active_title, count
+                    )
+                };
+                (state.window_number, WindowTargetView { window, label })
+            })
+            .collect();
+        entries.sort_by_key(|(num, _)| *num);
+        entries.into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// Resolve whether the current drag cursor is hovering over another open
+    /// Termc window's titlebar tab strip, using native Win32 Z-order hit-testing
+    /// when real HWNDs are attached and pure-Rust logical Z-order hit-testing
+    /// offscreen / on non-Windows hosts.
+    fn resolve_cross_window_target(&self, ui: &Ui<'_>) -> Option<CrossWindowDropTarget> {
+        if self.inactive_windows.is_empty() {
+            return None;
+        }
+
+        #[cfg(windows)]
+        if self.window.geometry.native_hwnd != 0 {
+            let mut entries = Vec::with_capacity(1 + self.inactive_windows.len());
+            entries.push(crate::windows_hit_test::NativeWindowEntry {
+                window: self.active_window,
+                hwnd: self.window.geometry.native_hwnd,
+                fallback_scale: self.window.geometry.scale,
+                tab_rects: &self.window.tab_strip_rects,
+            });
+            for (&win, state) in &self.inactive_windows {
+                if !state.closing_after_transfer && state.geometry.native_hwnd != 0 {
+                    entries.push(crate::windows_hit_test::NativeWindowEntry {
+                        window: win,
+                        hwnd: state.geometry.native_hwnd,
+                        fallback_scale: state.geometry.scale,
+                        tab_rects: &state.tab_strip_rects,
+                    });
+                }
+            }
+            return crate::windows_hit_test::hit_test_native_cross_window_target(
+                self.active_window,
+                &entries,
+            );
+        }
+
+        let (px, py) = ui.pointer()?;
+        let source_bounds = self.window.geometry.bounds;
+        let cursor_screen = (source_bounds.x + px, source_bounds.y + py);
+        let mut candidates = Vec::with_capacity(1 + self.inactive_windows.len());
+        candidates.push(WindowDropCandidate {
+            window: self.active_window,
+            bounds: source_bounds,
+            scale: 1.0,
+            tab_rects: self.window.tab_strip_rects.clone(),
+            z_order: self.window.geometry.z_order,
+        });
+        for (&win, state) in &self.inactive_windows {
+            if !state.closing_after_transfer {
+                candidates.push(WindowDropCandidate {
+                    window: win,
+                    bounds: state.geometry.bounds,
+                    scale: 1.0,
+                    tab_rects: state.tab_strip_rects.clone(),
+                    z_order: state.geometry.z_order,
+                });
+            }
+        }
+        hit_test_cross_window_target(self.active_window, cursor_screen, &candidates)
+    }
+
+    /// Track live cross-window drag hover, render the floating drag preview,
+    /// and commit reorder / cross-window merge / new-window detach / single-tab
+    /// window move when released.
+    pub(super) fn finish_tab_drag(&mut self, ui: &mut Ui<'_>, root_resp: &Response) {
+        let dropped_outside = ui.take_dropped_outside::<TabDragPayload>();
+        let was_outside = dropped_outside.is_some();
+        let dropped =
+            dropped_outside.or_else(|| ui.drop_target::<TabDragPayload>(root_resp).drop());
+
+        if let Some(payload) = dropped {
+            let target = self.resolve_cross_window_target(ui);
+            let cleared_hover = self
+                .cross_window_hover
+                .is_some_and(|h| h.source_window == self.active_window);
+            if cleared_hover {
+                self.cross_window_hover = None;
+                ui.waker().wake();
+            }
+
+            let outcome = evaluate_tab_drop(
+                &payload,
+                ui.pointer(),
+                ui.window_size(),
+                was_outside,
+                &self.window.tab_strip_rects,
+                target,
+            );
+            match outcome {
+                TabDropOutcome::MergeIntoWindow {
+                    tab_id,
+                    target_window,
+                    insert_slot,
+                } => {
+                    self.merge_tab_into_window(tab_id, target_window, insert_slot, ui);
+                }
+                TabDropOutcome::Reorder { from, to, .. } => {
+                    if self.window.tabs.move_tab(from, to) {
+                        self.window.viewport.request_focus();
+                    }
+                }
+                TabDropOutcome::Detach {
+                    tab_id,
+                    drop_pointer,
+                } => {
+                    self.detach_tab_to_new_window(tab_id, drop_pointer, ui);
+                }
+                TabDropOutcome::MoveWindow {
+                    drop_pointer,
+                    grab_offset,
+                } => {
+                    let monitor_areas: Vec<Rect> =
+                        ui.monitors().iter().map(|m| m.work_area).collect();
+                    if let Some((nx, ny)) = compute_moved_window_position(
+                        ui.window_position(),
+                        ui.window_size(),
+                        drop_pointer,
+                        grab_offset,
+                        &monitor_areas,
+                    ) {
+                        if ui.window_maximized() {
+                            ui.set_window_maximized(false);
+                        }
+                        ui.set_window_position(nx, ny);
+                        self.window.geometry.bounds.x = nx;
+                        self.window.geometry.bounds.y = ny;
+                    }
+                    self.window.viewport.request_focus();
+                }
+                TabDropOutcome::NoOp => {}
+            }
+            return;
+        }
+
+        if let Some(payload) = ui.drag_payload::<TabDragPayload>().cloned() {
+            let target = self.resolve_cross_window_target(ui);
+            let next_hover = target.map(|t| CrossWindowHover {
+                source_window: self.active_window,
+                target: t,
+            });
+            if self.cross_window_hover != next_hover {
+                self.cross_window_hover = next_hover;
+                ui.waker().wake();
+            }
+
+            let mode = if target.is_some() {
+                DragFeedbackMode::MergeIntoWindow
+            } else if self.window.tabs.len() <= 1 {
+                DragFeedbackMode::MoveWindow
+            } else if should_detach_tab(
+                ui.pointer(),
+                ui.window_size(),
+                ui.drag_outside_window(),
+                self.window.tabs.len(),
+            ) {
+                DragFeedbackMode::DetachNewWindow
+            } else {
+                DragFeedbackMode::Reorder
+            };
+            render_tab_drag_preview(ui, &payload, mode);
+        } else if self
+            .cross_window_hover
+            .is_some_and(|h| h.source_window == self.active_window)
+        {
+            // Drag was cancelled (e.g. Escape or focus loss): clear target highlight.
+            self.cross_window_hover = None;
+            ui.waker().wake();
         }
     }
 }

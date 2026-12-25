@@ -5,15 +5,16 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cpui::{Ui, Waker};
+use cpui::{Rect, Ui, Waker, Window};
 
 use crate::profile::{HostKeyCheck, SshAuthMethod, SshProfile, check_known_host, trust_known_host};
 use crate::session::ssh::{HostKeyDecision, HostKeyStore, SshAuth, SshConnectParams, SshSession};
 use crate::session::{LocalPtySession, ShellProfile};
 use crate::tabs::{PaneId, SessionTarget, TabId};
 use crate::terminal::state::TerminalState;
+use crate::ui::titlebar::compute_detached_window_position;
 
-use super::TermcApp;
+use super::{TermcApp, WindowState};
 
 /// Adapter bridging `profile::known_hosts` to `session::ssh::HostKeyStore`.
 pub(super) struct FileHostKeyStore {
@@ -72,6 +73,27 @@ fn build_ssh_connect_params(profile: &SshProfile, secret: Option<String>) -> Ssh
         username: profile.username.clone(),
         auth,
         keepalive_secs: profile.keepalive_secs,
+    }
+}
+
+impl WindowState {
+    pub(super) fn close_all_sessions(&mut self) {
+        for (_, mut sftp) in self.sftp_states.drain() {
+            sftp.close();
+        }
+        self.tabs.close_all();
+    }
+
+    pub(super) fn poll_sessions_and_sync_blink(&mut self) {
+        let active_rev_before = self.tabs.active_pane().map(|p| p.terminal.revision());
+        self.tabs.poll_all_sessions();
+        let active_rev_after = self.tabs.active_pane().map(|p| p.terminal.revision());
+        if active_rev_after != active_rev_before {
+            self.viewport.reset_cursor_blink();
+        }
+        for sftp in self.sftp_states.values_mut() {
+            sftp.poll_events();
+        }
     }
 }
 
@@ -288,29 +310,189 @@ impl TermcApp {
     }
 
     pub(super) fn close_all_sessions(&mut self) {
-        for (_, mut sftp) in self.window.sftp_states.drain() {
-            sftp.close();
+        self.window.close_all_sessions();
+    }
+
+    pub(super) fn close_all_windows(&mut self) {
+        self.window.close_all_sessions();
+        for (_, mut state) in self.inactive_windows.drain() {
+            state.close_all_sessions();
         }
-        self.window.tabs.close_all();
+    }
+
+    /// Close only `window`'s tabs/sessions without affecting other open windows.
+    pub(super) fn close_window_state(&mut self, window: Window) {
+        if self
+            .cross_window_hover
+            .is_some_and(|h| h.source_window == window || h.target.target_window == window)
+        {
+            self.cross_window_hover = None;
+        }
+        if self.pending_focus_window == Some(window) {
+            self.pending_focus_window = None;
+        }
+        if window == self.active_window {
+            self.window.close_all_sessions();
+            if let Some(&next_win) = self.inactive_windows.keys().next()
+                && let Some(next_state) = self.inactive_windows.remove(&next_win)
+            {
+                self.active_window = next_win;
+                self.window = next_state;
+            }
+        } else if let Some(mut state) = self.inactive_windows.remove(&window) {
+            state.close_all_sessions();
+        }
+    }
+
+    /// Move a live tab (preserving PTY/SSH session, terminal buffer, SFTP state,
+    /// custom title, and color tag) from the active window into `target_window`
+    /// at `insert_index`, activating it and bringing `target_window` to front.
+    ///
+    /// If the active source window now has zero tabs, requests closing it cleanly
+    /// without terminating the transferred session.
+    pub(super) fn merge_tab_into_window(
+        &mut self,
+        tab_id: TabId,
+        target_window: Window,
+        insert_index: usize,
+        ui: &mut Ui<'_>,
+    ) -> bool {
+        if target_window == self.active_window
+            || !self.inactive_windows.contains_key(&target_window)
+        {
+            return false;
+        }
+        let was_active = self
+            .window
+            .tabs
+            .active_tab()
+            .is_some_and(|t| t.id == tab_id);
+        let source_sftp_open = self.window.sftp_open;
+        let Some(detached) = self.window.tabs.detach_tab_allow_empty(tab_id) else {
+            return false;
+        };
+
+        let Some(target_state) = self.inactive_windows.get_mut(&target_window) else {
+            return false;
+        };
+        let (_new_tab_id, pane_remap) = target_state.tabs.attach_tab_at(detached, insert_index);
+        for (old_pid, new_pid) in pane_remap {
+            if let Some(sftp) = self.window.sftp_states.remove(&old_pid) {
+                target_state.sftp_states.insert(new_pid, sftp);
+            }
+        }
+        let merged_is_ssh = target_state
+            .tabs
+            .active_pane()
+            .is_some_and(|p| p.target.is_ssh());
+        if was_active && source_sftp_open && merged_is_ssh {
+            target_state.sftp_open = true;
+        }
+        target_state.viewport.on_tab_switched();
+
+        self.pending_focus_window = Some(target_window);
+        ui.waker().wake();
+
+        if self.window.tabs.is_empty() {
+            self.window.closing_after_transfer = true;
+            self.window.viewport.clear_selection_drag();
+            ui.request_close();
+        } else {
+            self.window.viewport.on_tab_switched();
+        }
+        true
+    }
+
+    /// Detach `tab_id` from the currently active window into a brand-new
+    /// independent OS window, preserving live terminal/PTY/SSH sessions, SFTP
+    /// state, custom title, color tag, palette, and font size.
+    ///
+    /// Returns `None` if `tab_id` does not exist or is the window's only tab.
+    pub(super) fn detach_tab_to_new_window(
+        &mut self,
+        tab_id: TabId,
+        drop_pointer: Option<(f32, f32)>,
+        ui: &mut Ui<'_>,
+    ) -> Option<Window> {
+        if self.window.tabs.len() <= 1 {
+            return None;
+        }
+        let was_active = self
+            .window
+            .tabs
+            .active_tab()
+            .is_some_and(|t| t.id == tab_id);
+        let detached = self.window.tabs.detach_tab(tab_id)?;
+
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+
+        let mut new_state = WindowState::new(id);
+        new_state.initialized = true;
+        new_state.palette = self.window.palette.clone();
+        new_state.font_size = self.window.font_size;
+
+        let (_new_tab_id, pane_remap) = new_state.tabs.attach_tab(detached);
+        for (old_pid, new_pid) in pane_remap {
+            if let Some(sftp) = self.window.sftp_states.remove(&old_pid) {
+                new_state.sftp_states.insert(new_pid, sftp);
+            }
+        }
+
+        let new_active_is_ssh = new_state
+            .tabs
+            .active_pane()
+            .is_some_and(|p| p.target.is_ssh());
+        if was_active && self.window.sftp_open && new_active_is_ssh {
+            new_state.sftp_open = true;
+        }
+
+        if let Some(pane) = new_state.tabs.active_pane() {
+            new_state.viewport.last_grid_size = pane.terminal.size();
+        } else {
+            new_state.viewport.last_grid_size = self.window.viewport.last_grid_size;
+        }
+        new_state.viewport.on_session_started();
+
+        self.window.viewport.on_tab_switched();
+
+        let win_title = match new_state
+            .tabs
+            .active_tab()
+            .map(|t| new_state.tabs.tab_title(t))
+        {
+            Some(title) if !title.is_empty() => format!("{title} — Termc"),
+            _ => "Termc".to_string(),
+        };
+        let (cur_w, cur_h) = ui.window_size();
+        let win_size = (
+            cur_w.max(crate::MIN_WINDOW_WIDTH),
+            cur_h.max(crate::MIN_WINDOW_HEIGHT),
+        );
+        let monitor_areas: Vec<Rect> = ui.monitors().iter().map(|m| m.work_area).collect();
+        let position = compute_detached_window_position(
+            ui.window_position(),
+            win_size,
+            drop_pointer,
+            &monitor_areas,
+        );
+        let options = crate::build_window_options(
+            win_title,
+            win_size,
+            position,
+            self.services.app_icon.clone(),
+        );
+
+        let new_window = Window::named(("termc-window", id));
+        if let Some((px, py)) = position {
+            new_state.geometry.bounds = Rect::new(px, py, win_size.0, win_size.1);
+        }
+        self.inactive_windows.insert(new_window, new_state);
+        ui.open_window(new_window, options);
+        Some(new_window)
     }
 
     pub(super) fn poll_sessions_and_sync_blink(&mut self) {
-        let active_rev_before = self
-            .window
-            .tabs
-            .active_pane()
-            .map(|p| p.terminal.revision());
-        self.window.tabs.poll_all_sessions();
-        let active_rev_after = self
-            .window
-            .tabs
-            .active_pane()
-            .map(|p| p.terminal.revision());
-        if active_rev_after != active_rev_before {
-            self.reset_cursor_blink();
-        }
-        for sftp in self.window.sftp_states.values_mut() {
-            sftp.poll_events();
-        }
+        self.window.poll_sessions_and_sync_blink();
     }
 }
