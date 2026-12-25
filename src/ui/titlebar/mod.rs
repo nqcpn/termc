@@ -34,7 +34,7 @@ use crate::ui::ChromeColors;
 
 pub const TITLEBAR_HEIGHT: f32 = 38.0;
 
-pub(crate) const BRAND_WIDTH: f32 = 36.0;
+pub(crate) const BRAND_WIDTH: f32 = VERTICAL_RAIL_COLLAPSED_WIDTH;
 const LAUNCHER_WIDTH: f32 = 88.0;
 const MIN_DRAG_SPACE_WIDTH: f32 = 64.0;
 const CAPTION_BUTTON_WIDTH: f32 = 44.0;
@@ -168,7 +168,8 @@ fn compute_tab_layout(
     if visible_tab_count == 0 && group_pills_extra_w <= 0.0 {
         return (MAX_TAB_WIDTH, 0.0);
     }
-    let reserved = BRAND_WIDTH + LAUNCHER_WIDTH + MIN_DRAG_SPACE_WIDTH + CAPTION_GROUP_WIDTH;
+    let reserved =
+        BRAND_WIDTH + TAB_GAP + LAUNCHER_WIDTH + MIN_DRAG_SPACE_WIDTH + CAPTION_GROUP_WIDTH;
     let max_strip_w = (window_width - reserved).max(MIN_TAB_WIDTH);
     if visible_tab_count == 0 {
         return (MAX_TAB_WIDTH, group_pills_extra_w.min(max_strip_w));
@@ -277,98 +278,73 @@ pub fn render_titlebar(
         .drag_window()
         .children(|ui| {
             // Top-left Edge-style Vertical / Horizontal Tabs toggle button.
-            // In vertical tabs mode, match the 40px collapsed vertical rail column (39px
-            // inner + 1px hairline) with the 32px button at x=4..36 centered on x=20.0.
-            // In horizontal tabs mode, keep the compact 36px slot with 28x26 button.
-            let toggle_slot_w = if vertical_tabs {
-                VERTICAL_RAIL_COLLAPSED_WIDTH
-            } else {
-                BRAND_WIDTH
-            };
+            // Unified across BOTH horizontal and vertical modes: 40px slot (39px inner + 1px
+            // hairline at x=39..40) with a 32x26 ghost button at x=4..36 centered on x=20.0 so
+            // switching modes produces zero pixel jump and zero style jump.
             let (_, slot_resp) = ui
                 .row()
-                .w(toggle_slot_w)
+                .w(VERTICAL_RAIL_COLLAPSED_WIDTH)
                 .h_fill()
                 .items_center()
                 .children_with_response(|ui| {
-                    let (icon, tip, aria) = if vertical_tabs {
+                    let (tip, aria) = if vertical_tabs {
                         (
-                            IconName::Sidebar,
                             "Switch to Horizontal Tabs (Ctrl+Shift+,)",
                             "Switch to Horizontal Tabs",
                         )
                     } else {
                         (
-                            IconName::Sidebar,
                             "Switch to Vertical Tabs (Ctrl+Shift+,)",
                             "Switch to Vertical Tabs",
                         )
                     };
-                    let mut paint_toggle_btn = |ui: &mut Ui<'_>, btn_w: u32| -> cpui::Response {
-                        let resp = ui.canvas(btn_w, 26).aria_label(aria).paint(|p| {
-                            let (w, h) = p.size();
-                            let hovered = p.response().hovered();
-                            if vertical_tabs {
-                                let bg = if hovered {
-                                    ChromeColors::TAB_ACCENT.alpha(0.26)
-                                } else {
-                                    ChromeColors::TAB_ACCENT.alpha(0.14)
-                                };
-                                p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, bg);
-                            } else if hovered {
-                                p.rounded(
-                                    Rect::new(0.0, 0.0, w, h),
-                                    5.0,
-                                    ChromeColors::WINDOW_BTN_HOVER,
-                                );
+                    ui.row()
+                        .w_fill()
+                        .h_fill()
+                        .pl(vertical_rail::RAIL_HEADER_PADDING_X)
+                        .items_center()
+                        .children(|ui| {
+                            let resp = ui
+                                .canvas(vertical_rail::RAIL_TOGGLE_BTN_W as u32, 26)
+                                .aria_label(aria)
+                                .paint(|p| {
+                                    let (w, h) = p.size();
+                                    let active_surface =
+                                        p.response().hovered() || p.response().pressed();
+                                    if active_surface {
+                                        p.rounded(
+                                            Rect::new(0.0, 0.0, w, h),
+                                            5.0,
+                                            ChromeColors::WINDOW_BTN_HOVER,
+                                        );
+                                    }
+                                    let icon_color = if active_surface {
+                                        ChromeColors::TEXT_PRIMARY
+                                    } else {
+                                        ChromeColors::TEXT_MUTED
+                                    };
+                                    p.icon(
+                                        IconName::Sidebar,
+                                        Rect::new(
+                                            (w - 15.0) * 0.5,
+                                            (h - 15.0) * 0.5,
+                                            15.0,
+                                            15.0,
+                                        ),
+                                        icon_color,
+                                    );
+                                });
+                            ui.tooltip(&resp, tip);
+                            if resp.clicked() {
+                                actions.push(TitlebarAction::ToggleVerticalTabs);
                             }
-                            let icon_color = if vertical_tabs {
-                                ChromeColors::TAB_ACCENT
-                            } else if hovered {
-                                ChromeColors::TEXT_PRIMARY
-                            } else {
-                                ChromeColors::TEXT_MUTED
-                            };
-                            p.icon(
-                                icon,
-                                Rect::new((w - 15.0) * 0.5, (h - 15.0) * 0.5, 15.0, 15.0),
-                                icon_color,
-                            );
+                            vertical_toggle_button_rect = resp.rect();
                         });
-                        ui.tooltip(&resp, tip);
-                        if resp.clicked() {
-                            actions.push(TitlebarAction::ToggleVerticalTabs);
-                        }
-                        resp
-                    };
-
-                    if vertical_tabs {
-                        ui.row()
-                            .w_fill()
-                            .h_fill()
-                            .pl(vertical_rail::RAIL_HEADER_PADDING_X)
-                            .items_center()
-                            .children(|ui| {
-                                let resp =
-                                    paint_toggle_btn(ui, vertical_rail::RAIL_TOGGLE_BTN_W as u32);
-                                vertical_toggle_button_rect = resp.rect();
-                            });
-                        ui.row()
-                            .w(1)
-                            .h(18)
-                            .bg(ChromeColors::BORDER.alpha(0.55))
-                            .children(|_| {});
-                    } else {
-                        ui.row()
-                            .w_fill()
-                            .h_fill()
-                            .justify_center()
-                            .items_center()
-                            .children(|ui| {
-                                let resp = paint_toggle_btn(ui, 28);
-                                vertical_toggle_button_rect = resp.rect();
-                            });
-                    }
+                    ui.row()
+                        .w(1)
+                        .h(18)
+                        .bg(ChromeColors::BORDER.alpha(0.55))
+                        .children(|_| {});
                 });
             vertical_toggle_slot_rect = slot_resp.rect();
 
@@ -462,6 +438,7 @@ pub fn render_titlebar(
                     });
             } else {
                 // Horizontal mode: Edge-style tab groups + tab pills + launcher + drag space.
+                ui.row().w(TAB_GAP).h_fill().children(|_| {});
                 let group_pills_extra_w: f32 = groups
                     .iter()
                     .map(|g| group_pill::estimate_group_pill_width(g) + TAB_GAP)
@@ -1001,7 +978,8 @@ mod tests {
 
     #[test]
     fn tab_layout_shrinks_and_caps_so_controls_stay_visible() {
-        let reserved = BRAND_WIDTH + LAUNCHER_WIDTH + MIN_DRAG_SPACE_WIDTH + CAPTION_GROUP_WIDTH;
+        let reserved =
+            BRAND_WIDTH + TAB_GAP + LAUNCHER_WIDTH + MIN_DRAG_SPACE_WIDTH + CAPTION_GROUP_WIDTH;
 
         let (tab_w, strip_w) = compute_tab_layout(1100.0, 2, 0.0);
         assert_eq!(tab_w, MAX_TAB_WIDTH);
@@ -1075,13 +1053,56 @@ mod tests {
         };
         let mut target = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
         let mut ctx = Context::new(Theme::dark());
+
+        let snapshot_toggle_slot = |snap: &cpui::Snapshot| -> Vec<u32> {
+            let w = VERTICAL_RAIL_COLLAPSED_WIDTH as usize;
+            let h = TITLEBAR_HEIGHT as usize;
+            let mut pixels = Vec::with_capacity(w * h);
+            for y in 0..h {
+                let row = y * snap.width as usize;
+                pixels.extend_from_slice(&snap.pixels[row..row + w]);
+            }
+            pixels
+        };
+
+        let assert_unified_geometry = |slot: Rect, btn: Rect, mode: &str| {
+            assert!(
+                (slot.x - 0.0).abs() < 0.01
+                    && (slot.y - 0.0).abs() < 0.01
+                    && (slot.w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 0.01
+                    && (slot.h - TITLEBAR_HEIGHT).abs() < 0.01,
+                "{mode}: toggle slot {slot:?} must be (0, 0, {VERTICAL_RAIL_COLLAPSED_WIDTH}, {TITLEBAR_HEIGHT})"
+            );
+            assert!(
+                (btn.x - 4.0).abs() < 0.01
+                    && (btn.y - 6.0).abs() < 0.01
+                    && (btn.w - 32.0).abs() < 0.01
+                    && (btn.h - 26.0).abs() < 0.01
+                    && (btn.right() - 36.0).abs() < 0.01
+                    && (btn.x + btn.w * 0.5 - vertical_rail::RAIL_ICON_SPINE_X).abs() < 0.01,
+                "{mode}: toggle button {btn:?} must be (4, 6, 32, 26) centered at x=20"
+            );
+        };
+
+        // 1. Unhovered baseline in horizontal mode.
+        ctx.input.pointer = Some((500.0, 200.0));
         ctx.frame(&mut target, &mut app);
         assert!(!app.vertical_tabs);
-        assert!((app.toggle_slot_rect.w - BRAND_WIDTH).abs() < 0.01);
-        assert!((app.toggle_button_rect.w - 28.0).abs() < 0.01);
+        let horiz_slot_rect = app.toggle_slot_rect;
+        let horiz_btn_rect = app.toggle_button_rect;
+        assert_unified_geometry(horiz_slot_rect, horiz_btn_rect, "horizontal idle");
+        let horiz_idle_pixels = snapshot_toggle_slot(target.snapshot());
 
-        // Click top-left toggle button (centered inside BRAND_WIDTH = 36, height = 38).
-        ctx.input.pointer = Some((18.0, 19.0));
+        // 2. Hovered state in horizontal mode (pointer at x=20, y=19).
+        ctx.input.pointer = Some((20.0, 19.0));
+        ctx.frame(&mut target, &mut app);
+        let horiz_hover_pixels = snapshot_toggle_slot(target.snapshot());
+        assert_ne!(
+            horiz_idle_pixels, horiz_hover_pixels,
+            "hovering top-left toggle must show hover surface"
+        );
+
+        // 3. Click top-left toggle button to switch to vertical mode.
         ctx.input.pressed = true;
         ctx.input.down = true;
         ctx.frame(&mut target, &mut app);
@@ -1092,28 +1113,31 @@ mod tests {
         ctx.input.released = false;
         ctx.frame(&mut target, &mut app);
         assert!(app.vertical_tabs);
-        // In vertical mode, the left slot matches VERTICAL_RAIL_COLLAPSED_WIDTH (40px)
-        // and the toggle button matches the 32px rail column (x=4..36, center x=20px).
-        assert!(
-            (app.toggle_slot_rect.x - 0.0).abs() < 0.01
-                && (app.toggle_slot_rect.w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 0.01,
-            "vertical titlebar toggle slot {:?} must match collapsed rail width {}",
+        assert_eq!(app.toggle_slot_rect, horiz_slot_rect);
+        assert_eq!(app.toggle_button_rect, horiz_btn_rect);
+        assert_unified_geometry(
             app.toggle_slot_rect,
-            VERTICAL_RAIL_COLLAPSED_WIDTH
+            app.toggle_button_rect,
+            "vertical hovered",
         );
-        assert!(
-            (app.toggle_button_rect.x - 4.0).abs() < 0.01
-                && (app.toggle_button_rect.w - 32.0).abs() < 0.01
-                && (app.toggle_button_rect.right() - 36.0).abs() < 0.01
-                && (app.toggle_button_rect.x + app.toggle_button_rect.w * 0.5
-                    - vertical_rail::RAIL_ICON_SPINE_X)
-                    .abs()
-                    < 0.01,
-            "vertical titlebar toggle button {:?} must align to x=4..36, center=20",
-            app.toggle_button_rect
+        let vert_hover_pixels = snapshot_toggle_slot(target.snapshot());
+        assert_eq!(
+            horiz_hover_pixels, vert_hover_pixels,
+            "hovered top-left toggle slot (40x38) must match pixel-for-pixel between horizontal and vertical modes"
         );
 
-        // Click again to switch back to horizontal mode.
+        // 4. Unhovered state in vertical mode must match horizontal idle pixel-for-pixel.
+        ctx.input.pointer = Some((500.0, 200.0));
+        ctx.frame(&mut target, &mut app);
+        let vert_idle_pixels = snapshot_toggle_slot(target.snapshot());
+        assert_eq!(
+            horiz_idle_pixels, vert_idle_pixels,
+            "unhovered top-left toggle slot (40x38, including 1px divider at x=39..40) must match pixel-for-pixel between horizontal and vertical modes"
+        );
+
+        // 5. Click again at (20.0, 19.0) to switch back to horizontal mode.
+        ctx.input.pointer = Some((20.0, 19.0));
+        ctx.frame(&mut target, &mut app);
         ctx.input.pressed = true;
         ctx.input.down = true;
         ctx.frame(&mut target, &mut app);
@@ -1124,8 +1148,8 @@ mod tests {
         ctx.input.released = false;
         ctx.frame(&mut target, &mut app);
         assert!(!app.vertical_tabs);
-        assert!((app.toggle_slot_rect.w - BRAND_WIDTH).abs() < 0.01);
-        assert!((app.toggle_button_rect.w - 28.0).abs() < 0.01);
+        assert_eq!(app.toggle_slot_rect, horiz_slot_rect);
+        assert_eq!(app.toggle_button_rect, horiz_btn_rect);
     }
 
     #[test]

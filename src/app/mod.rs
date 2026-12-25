@@ -1542,6 +1542,16 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert!(!app.window.vertical_tabs);
         assert!(app.window.vertical_rail_rect.is_none());
+        let horiz_tb_slot = app
+            .window
+            .titlebar_toggle_slot_rect
+            .expect("horizontal titlebar toggle slot");
+        let horiz_tb_btn = app
+            .window
+            .titlebar_toggle_button_rect
+            .expect("horizontal titlebar toggle btn");
+        assert!((horiz_tb_slot.w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 0.01);
+        assert!((horiz_tb_btn.x - 4.0).abs() < 0.01 && (horiz_tb_btn.w - 32.0).abs() < 0.01);
 
         // Toggle to vertical tabs via Ctrl+Shift+, shortcut.
         ctx.input.push_shortcut(Shortcut::command(',').shift());
@@ -1567,6 +1577,8 @@ mod tests {
             .window
             .vertical_rail_toggle_button_rect
             .expect("rail toggle btn");
+        assert_eq!(tb_slot, horiz_tb_slot);
+        assert_eq!(tb_btn, horiz_tb_btn);
         assert!((tb_slot.w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 0.01);
         assert!((tb_btn.x - 4.0).abs() < 0.01 && (tb_btn.w - 32.0).abs() < 0.01);
         assert!((tb_btn.x - rail_btn.x).abs() < 0.01 && (tb_btn.w - rail_btn.w).abs() < 0.01);
