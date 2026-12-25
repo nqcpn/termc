@@ -32,6 +32,7 @@ use crate::ui::titlebar::{
     VERTICAL_RAIL_EXPANDED_WIDTH,
 };
 
+use self::chrome::DragHoverRaiseState;
 use self::overlays::OverlayState;
 use self::session_ops::FileHostKeyStore;
 use self::viewport::{DEFAULT_FONT_SIZE, TERMINAL_AREA_TAG, ViewportState};
@@ -231,6 +232,9 @@ pub struct TermcApp {
     z_order_seq: u64,
     /// Live cross-window drag hover state shared across windows.
     cross_window_hover: Option<CrossWindowHover>,
+    /// Deduplication & boundary-hysteresis state for raising whichever Termc window
+    /// is hovered during an active tab drag without stealing focus/capture.
+    drag_hover_raise: DragHoverRaiseState,
     /// Window to bring to foreground in the next [`App::update`] tick (e.g.
     /// after merging a tab into an existing window).
     pending_focus_window: Option<Window>,
@@ -246,6 +250,7 @@ impl TermcApp {
             next_window_id: 2,
             z_order_seq: 0,
             cross_window_hover: None,
+            drag_hover_raise: DragHoverRaiseState::default(),
             pending_focus_window: None,
         }
     }
@@ -335,6 +340,7 @@ impl App for TermcApp {
             .filter(|w| !open_windows.contains(w))
             .collect();
         for win in stale {
+            self.drag_hover_raise.on_window_closed(win);
             if let Some(mut state) = self.inactive_windows.remove(&win) {
                 state.close_all_sessions();
             }
@@ -342,6 +348,7 @@ impl App for TermcApp {
         if !open_windows.contains(&self.active_window)
             && let Some(&next_win) = self.inactive_windows.keys().next()
         {
+            self.drag_hover_raise.on_window_closed(self.active_window);
             self.window.close_all_sessions();
             if let Some(next_state) = self.inactive_windows.remove(&next_win) {
                 self.active_window = next_win;
@@ -452,6 +459,7 @@ impl App for TermcApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
+        self.drag_hover_raise.on_window_closed(window);
         self.close_window_state(window);
         true
     }
@@ -2316,5 +2324,297 @@ mod tests {
         assert_eq!(items[1].source.as_deref(), Some("files-srv"));
 
         app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn cross_window_tab_drag_raises_hovered_full_window_and_supports_overlap_merge_and_return_to_source()
+     {
+        use std::sync::atomic::Ordering;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        // Window 1 (MAIN) at (0, 0) size (800, 600): Tab A + Tab B.
+        let (ba, ca, _) = TrackingBackend::new();
+        let (bb, cb, _) = TrackingBackend::new();
+        let _tab_a = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Main A".to_string(), GridSize::new(80, 24), ba),
+        );
+        let _tab_b = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Main B".to_string(), GridSize::new(80, 24), bb),
+        );
+
+        // Window 2 at (500, 0) size (800, 600) — overlaps MAIN across x in [500, 800)!
+        let win2 = Window::named(("termc-window", 2u64));
+        let mut state2 = WindowState::new(2);
+        state2.initialized = true;
+        let (bc, cc, _) = TrackingBackend::new();
+        state2.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Win2 C".to_string(), GridSize::new(80, 24), bc),
+        );
+        app.inactive_windows.insert(win2, state2);
+
+        // Window 3 at (1000, 0) size (800, 600) — overlaps win2 across x in [1000, 1300)!
+        let win3 = Window::named(("termc-window", 3u64));
+        let mut state3 = WindowState::new(3);
+        state3.initialized = true;
+        let (bd, cd, _) = TrackingBackend::new();
+        state3.tabs.add_tab(
+            shell,
+            TerminalState::new("Win3 D".to_string(), GridSize::new(80, 24), bd),
+        );
+        app.inactive_windows.insert(win3, state3);
+        app.next_window_id = 4;
+
+        let all_wins = [Window::MAIN, win2, win3];
+        let mut target_main = Offscreen::new(800.0, 600.0, 1.0).expect("main");
+        let mut ctx_main = Context::new(Theme::dark());
+        ctx_main.set_windows(Window::MAIN, &all_wins);
+        ctx_main.set_window_position(Some((0.0, 0.0)));
+
+        let mut target_win2 = Offscreen::new(800.0, 600.0, 1.0).expect("win2");
+        let mut ctx_win2 = Context::new(Theme::dark());
+        ctx_win2.set_windows(win2, &all_wins);
+        ctx_win2.set_window_position(Some((500.0, 0.0)));
+
+        let mut target_win3 = Offscreen::new(800.0, 600.0, 1.0).expect("win3");
+        let mut ctx_win3 = Context::new(Theme::dark());
+        ctx_win3.set_windows(win3, &all_wins);
+        ctx_win3.set_window_position(Some((1000.0, 0.0)));
+
+        // Lay out win3 -> win2 -> MAIN so initial Z-order is MAIN > win2 > win3.
+        ctx_win3.frame(&mut target_win3, &mut app);
+        ctx_win2.frame(&mut target_win2, &mut app);
+        ctx_main.frame(&mut target_main, &mut app);
+        let z_main_init = app.window.geometry.z_order;
+        let z_win2_init = app.inactive_windows[&win2].geometry.z_order;
+        let z_win3_init = app.inactive_windows[&win3].geometry.z_order;
+        assert!(z_main_init > z_win2_init && z_win2_init > z_win3_init);
+
+        // Start dragging Tab B inside MAIN (x~280, y=18 -> drag 20px inside MAIN).
+        ctx_main.input.pointer = Some((280.0, 18.0));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((300.0, 18.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert!(app.drag_hover_raise.is_active_for(Window::MAIN));
+        assert_eq!(
+            app.drag_hover_raise.last_raised_window(),
+            Some(Window::MAIN)
+        );
+        assert_eq!(
+            app.window.geometry.z_order, z_main_init,
+            "dragging inside source window must not redundantly bump Z-order"
+        );
+
+        // 1. Hover win2's exposed TERMINAL BODY (screen (900, 420), far below titlebar!):
+        //    win2 must rise above MAIN even though cursor is not in win2's titlebar yet!
+        ctx_main.input.pointer = Some((900.0, 420.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win2));
+        assert_eq!(app.cross_window_hover, None);
+        let z_win2_raised = app.inactive_windows[&win2].geometry.z_order;
+        assert!(
+            z_win2_raised > app.window.geometry.z_order,
+            "hovering win2's full body must raise win2 above source window MAIN"
+        );
+
+        // Rendering a frame on win2 while MAIN is mid-drag must NOT reset MAIN's drag state.
+        ctx_win2.frame(&mut target_win2, &mut app);
+        assert!(app.drag_hover_raise.is_active_for(Window::MAIN));
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win2));
+
+        // 2. Move into the overlap region over win2's titlebar (screen (600, 18), previously
+        //    occluded by MAIN!). Because win2 was raised, win2 is now topmost and accepts drop!
+        ctx_main.input.pointer = Some((600.0, 18.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(
+            app.cross_window_hover.map(|h| h.target.target_window),
+            Some(win2)
+        );
+        assert_eq!(
+            app.inactive_windows[&win2].geometry.z_order, z_win2_raised,
+            "staying over win2 must be deduplicated with zero extra raises"
+        );
+
+        // 3. Switch hover onto win3's body (screen (1450, 350)) -> win3 rises above win2!
+        ctx_main.input.pointer = Some((1450.0, 350.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win3));
+        let z_win3_raised = app.inactive_windows[&win3].geometry.z_order;
+        assert!(z_win3_raised > z_win2_raised);
+
+        // 4. Move back onto MAIN's exposed body (screen (200, 350)) -> MAIN rises back on top!
+        ctx_main.input.pointer = Some((200.0, 350.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(
+            app.drag_hover_raise.last_raised_window(),
+            Some(Window::MAIN)
+        );
+        assert!(app.window.geometry.z_order > z_win3_raised);
+
+        // 5. Hover win2's exposed titlebar (screen (900, 18)) and release -> merges Tab B into win2!
+        ctx_main.input.pointer = Some((900.0, 18.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win2));
+        assert_eq!(
+            app.cross_window_hover.map(|h| h.target.target_window),
+            Some(win2)
+        );
+
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+
+        assert!(!app.drag_hover_raise.is_active_for(Window::MAIN));
+        assert_eq!(app.drag_hover_raise.last_raised_window(), None);
+        assert_eq!(app.window.tabs.len(), 1);
+        assert_eq!(app.inactive_windows[&win2].tabs.len(), 2);
+        assert_eq!(cb.load(Ordering::SeqCst), 0);
+
+        assert!(app.close_requested(Window::MAIN));
+        assert!(app.close_requested(win2));
+        assert!(app.close_requested(win3));
+        assert_eq!(ca.load(Ordering::SeqCst), 1);
+        assert_eq!(cb.load(Ordering::SeqCst), 1);
+        assert_eq!(cc.load(Ordering::SeqCst), 1);
+        assert_eq!(cd.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn single_tab_drag_raises_hovered_window_preserves_drop_and_restores_source_on_move() {
+        use std::sync::atomic::Ordering;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        // Single-tab MAIN at (0, 0) size (800, 600).
+        let (ba, ca, _) = TrackingBackend::new();
+        app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Sole A".to_string(), GridSize::new(80, 24), ba),
+        );
+
+        // Overlapping win2 at (500, 0) size (800, 600).
+        let win2 = Window::named(("termc-window", 2u64));
+        let mut state2 = WindowState::new(2);
+        state2.initialized = true;
+        let (bb, cb, _) = TrackingBackend::new();
+        state2.tabs.add_tab(
+            shell,
+            TerminalState::new("Win2 B".to_string(), GridSize::new(80, 24), bb),
+        );
+        app.inactive_windows.insert(win2, state2);
+        app.next_window_id = 3;
+
+        let all_wins = [Window::MAIN, win2];
+        let mut target_main = Offscreen::new(800.0, 600.0, 1.0).expect("main");
+        let mut ctx_main = Context::new(Theme::dark());
+        ctx_main.set_windows(Window::MAIN, &all_wins);
+        ctx_main.set_window_position(Some((0.0, 0.0)));
+
+        let mut target_win2 = Offscreen::new(800.0, 600.0, 1.0).expect("win2");
+        let mut ctx_win2 = Context::new(Theme::dark());
+        ctx_win2.set_windows(win2, &all_wins);
+        ctx_win2.set_window_position(Some((500.0, 0.0)));
+
+        // Lay out win2 then MAIN so MAIN starts on top.
+        ctx_win2.frame(&mut target_win2, &mut app);
+        ctx_main.frame(&mut target_main, &mut app);
+        assert!(app.window.geometry.z_order > app.inactive_windows[&win2].geometry.z_order);
+
+        // 1. Start dragging MAIN's sole tab onto win2's body (screen (900, 350)):
+        //    win2 rises above MAIN without aborting the drag.
+        ctx_main.input.pointer = Some((100.0, 18.0));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((900.0, 350.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win2));
+        assert!(app.inactive_windows[&win2].geometry.z_order > app.window.geometry.z_order);
+
+        // 2. Drag back onto MAIN's exposed area (screen (200, 350)) -> MAIN rises back on top!
+        ctx_main.input.pointer = Some((200.0, 350.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(
+            app.drag_hover_raise.last_raised_window(),
+            Some(Window::MAIN)
+        );
+        assert!(app.window.geometry.z_order > app.inactive_windows[&win2].geometry.z_order);
+
+        // 3. Hover win2's body again (win2 rises) and release on win2's body (not titlebar):
+        //    MoveWindow moves MAIN AND restores MAIN back on top of win2!
+        ctx_main.input.pointer = Some((900.0, 350.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert!(app.inactive_windows[&win2].geometry.z_order > app.window.geometry.z_order);
+
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        let move_out = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+        assert!(move_out.window_position.is_some());
+        assert!(!move_out.request_close);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), None);
+        assert!(
+            app.window.geometry.z_order > app.inactive_windows[&win2].geometry.z_order,
+            "moving a single-tab window must restore it on top instead of leaving it behind win2"
+        );
+        let moved_pos = move_out.window_position.unwrap();
+        ctx_main.set_window_position(Some(moved_pos));
+        ctx_main.frame(&mut target_main, &mut app);
+
+        // 4. Drag MAIN's sole tab onto win2's titlebar (screen (620, 18) -> local in MAIN
+        //    (620 - moved_pos.0, 18 - moved_pos.1)) and release -> raises win2 and merges cleanly!
+        ctx_main.input.pointer = Some((100.0, 18.0));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((620.0 - moved_pos.0, 18.0 - moved_pos.1));
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), Some(win2));
+        assert_eq!(
+            app.cross_window_hover.map(|h| h.target.target_window),
+            Some(win2)
+        );
+
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        let merge_out = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+        assert!(merge_out.request_close);
+        assert_eq!(app.drag_hover_raise.last_raised_window(), None);
+        assert_eq!(app.inactive_windows[&win2].tabs.len(), 2);
+        assert_eq!(ca.load(Ordering::SeqCst), 0);
+
+        assert!(app.close_requested(Window::MAIN));
+        assert!(app.close_requested(win2));
+        assert_eq!(ca.load(Ordering::SeqCst), 1);
+        assert_eq!(cb.load(Ordering::SeqCst), 1);
     }
 }

@@ -3,8 +3,9 @@
 //! and unified drag-and-drop / cross-window merge coordination.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use cpui::{Rect, Response, Ui, Waker};
+use cpui::{Rect, Response, Ui, Waker, Window};
 
 use russh::client::Handle;
 
@@ -23,6 +24,166 @@ use crate::ui::titlebar::{
 };
 
 use super::{CrossWindowHover, TermcApp};
+
+/// Minimum cursor travel (in screen pixels) away from the previous raise point
+/// needed to bypass [`DRAG_RAISE_EDGE_COOLDOWN`] and immediately switch windows
+/// again. Prevents rapid Z-order oscillation if the pointer jitters 1-5px across
+/// a shared seam between two adjacent windows right after a raise.
+pub(super) const DRAG_RAISE_EDGE_HYSTERESIS_PX: f32 = 6.0;
+
+/// Short post-raise cooldown window during which tiny (< 6px) boundary jitter
+/// right at the previous raise seam is ignored. Larger intentional cursor moves
+/// (`>= 6px`) bypass this cooldown immediately for zero perceived lag.
+pub(super) const DRAG_RAISE_EDGE_COOLDOWN: Duration = Duration::from_millis(80);
+
+/// Deduplication & boundary-hysteresis state machine for raising whichever open
+/// Termc window is hovered during an active cross-window tab drag.
+///
+/// - Tracks `active_source` so frames rendered by non-source windows never reset
+///   an in-flight drag owned by `source_window`.
+/// - Seeds `last_raised_window` to `Some(source_window)` when a drag begins so
+///   in-window tab reordering emits zero redundant `SetWindowPos` calls.
+/// - Deduplicates repeated frames over the same hovered window (`zero spam`).
+/// - Suppresses rapid micro-jitter oscillation at a shared boundary seam while
+///   keeping genuine window switches instantaneous (`0ms` lag).
+#[derive(Debug, Clone, Default)]
+pub(super) struct DragHoverRaiseState {
+    active_source: Option<Window>,
+    last_raised_window: Option<Window>,
+    last_raise_at: Option<Instant>,
+    last_raise_cursor: Option<(f32, f32)>,
+}
+
+impl DragHoverRaiseState {
+    /// Ensure tracking is initialized for an active drag originating in `source_window`.
+    /// Resets prior state if a new drag starts (or starts from a different window).
+    pub(super) fn ensure_drag_started(&mut self, source_window: Window) {
+        if self.active_source != Some(source_window) {
+            self.active_source = Some(source_window);
+            self.last_raised_window = Some(source_window);
+            self.last_raise_at = None;
+            self.last_raise_cursor = None;
+        }
+    }
+
+    /// Reset all drag-raise tracking when the drag ends or is cancelled.
+    pub(super) fn reset(&mut self) {
+        self.active_source = None;
+        self.last_raised_window = None;
+        self.last_raise_at = None;
+        self.last_raise_cursor = None;
+    }
+
+    /// Returns `true` if this state currently tracks an active drag owned by `window`.
+    pub(super) fn is_active_for(&self, window: Window) -> bool {
+        self.active_source == Some(window)
+    }
+
+    /// Most recently raised Termc window during the active drag (initialized to
+    /// `source_window` at drag start).
+    pub(super) fn last_raised_window(&self) -> Option<Window> {
+        self.last_raised_window
+    }
+
+    /// Clean up references if a window closes mid-drag.
+    pub(super) fn on_window_closed(&mut self, window: Window) {
+        if self.active_source == Some(window) {
+            self.reset();
+        } else if self.last_raised_window == Some(window) {
+            self.last_raised_window = None;
+            self.last_raise_at = None;
+            self.last_raise_cursor = None;
+        }
+    }
+
+    /// Evaluate whether `hovered` should be raised to the top of Z-order right now.
+    ///
+    /// Returns `Some(window)` only when:
+    /// 1. `hovered` is `Some(window)`,
+    /// 2. `window` differs from `last_raised_window` (deduplication), and
+    /// 3. the switch is not a micro-jitter bounce within [`DRAG_RAISE_EDGE_HYSTERESIS_PX`]
+    ///    and [`DRAG_RAISE_EDGE_COOLDOWN`] of the previous raise.
+    ///
+    /// Call [`Self::mark_raised`] once the raise actually succeeds so failed OS calls
+    /// never poison `last_raised_window`.
+    pub(super) fn next_window_to_raise(
+        &self,
+        hovered: Option<Window>,
+        cursor: Option<(f32, f32)>,
+        now: Instant,
+    ) -> Option<Window> {
+        let candidate = hovered?;
+        if self.last_raised_window == Some(candidate) {
+            return None;
+        }
+        if let Some(prev_at) = self.last_raise_at {
+            let within_cooldown = now.saturating_duration_since(prev_at) < DRAG_RAISE_EDGE_COOLDOWN;
+            let near_prev_seam = match (cursor, self.last_raise_cursor) {
+                (Some((x, y)), Some((px, py))) => {
+                    (x - px).hypot(y - py) < DRAG_RAISE_EDGE_HYSTERESIS_PX
+                }
+                _ => false,
+            };
+            if within_cooldown && near_prev_seam {
+                return None;
+            }
+        }
+        Some(candidate)
+    }
+
+    /// Record that `window` was successfully raised at `cursor` and `now`.
+    pub(super) fn mark_raised(&mut self, window: Window, cursor: Option<(f32, f32)>, now: Instant) {
+        self.last_raised_window = Some(window);
+        self.last_raise_at = Some(now);
+        self.last_raise_cursor = cursor;
+    }
+
+    /// Convenience helper combining [`Self::next_window_to_raise`] and [`Self::mark_raised`]
+    /// for pure-Rust state machine testing.
+    #[cfg(test)]
+    pub(super) fn observe_hover(
+        &mut self,
+        hovered: Option<Window>,
+        cursor: Option<(f32, f32)>,
+        now: Instant,
+    ) -> Option<Window> {
+        let window = self.next_window_to_raise(hovered, cursor, now)?;
+        self.mark_raised(window, cursor, now);
+        Some(window)
+    }
+}
+
+/// Combined full-window hover and cross-window tab-strip drop hit-test result.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct DragHitTestResult {
+    cursor_screen: Option<(f32, f32)>,
+    hovered_window: Option<Window>,
+    drop_target: Option<CrossWindowDropTarget>,
+}
+
+/// Pure-Rust Z-order full-window hover hit-test across all open Termc windows
+/// (including `source_window`) in logical screen space.
+///
+/// Unlike [`hit_test_cross_window_target`], this tests the full window client rect
+/// (not only the narrow titlebar/rail band) and uses half-open `[x, x+w) x [y, y+h)`
+/// bounds so adjacent snapped windows hand off cleanly at their shared boundary.
+pub(super) fn hit_test_hovered_window(
+    cursor_screen: (f32, f32),
+    candidates: &[WindowDropCandidate],
+) -> Option<Window> {
+    candidates
+        .iter()
+        .filter(|c| {
+            c.bounds.w > 0.0
+                && c.bounds.h > 0.0
+                && cursor_screen.0 >= c.bounds.x
+                && cursor_screen.0 < c.bounds.x + c.bounds.w
+                && cursor_screen.1 >= c.bounds.y
+                && cursor_screen.1 < c.bounds.y + c.bounds.h
+        })
+        .max_by_key(|c| c.z_order)
+        .map(|c| c.window)
+}
 
 fn connect_sftp_client(
     sftp_state: &mut PaneSftpState,
@@ -645,13 +806,59 @@ impl TermcApp {
         entries.into_iter().map(|(_, v)| v).collect()
     }
 
-    /// Resolve whether the current drag cursor is hovering over another open
-    /// Termc window's active tab strip (horizontal titlebar OR vertical rail),
-    /// using native Win32 Z-order hit-testing when real HWNDs are attached and
+    /// Look up the native Win32 HWND (if any) for an open, non-closing Termc window.
+    fn window_native_hwnd(&self, target: Window) -> Option<usize> {
+        if target == self.active_window {
+            (!self.window.closing_after_transfer).then_some(self.window.geometry.native_hwnd)
+        } else {
+            self.inactive_windows
+                .get(&target)
+                .filter(|s| !s.closing_after_transfer)
+                .map(|s| s.geometry.native_hwnd)
+        }
+    }
+
+    /// Advance `target`'s logical Z-order counter so offscreen / pure-Rust Z-order
+    /// hit-testing stays synchronized after raising a window.
+    fn bump_window_z_order(&mut self, target: Window) {
+        self.z_order_seq += 1;
+        let next_z = self.z_order_seq;
+        if target == self.active_window {
+            self.window.geometry.z_order = next_z;
+        } else if let Some(state) = self.inactive_windows.get_mut(&target) {
+            state.geometry.z_order = next_z;
+        }
+    }
+
+    /// Raise `target` to the top of Z-order during an active tab drag without
+    /// activating it, stealing keyboard focus, or breaking Win32 mouse capture.
+    fn raise_window_for_drag(&mut self, target: Window) -> bool {
+        let Some(native_hwnd) = self.window_native_hwnd(target) else {
+            return false;
+        };
+
+        #[cfg(windows)]
+        if native_hwnd != 0 && !crate::windows_hit_test::raise_window_no_activate(native_hwnd) {
+            return false;
+        }
+        #[cfg(not(windows))]
+        let _ = native_hwnd;
+
+        self.bump_window_z_order(target);
+        true
+    }
+
+    /// Resolve both:
+    /// 1. Which open Termc window (full window rect, including `self.active_window`)
+    ///    is topmost under the current drag cursor (for hover-to-raise), and
+    /// 2. Whether the cursor is also inside another open Termc window's active tab
+    ///    strip (horizontal titlebar OR vertical rail) for cross-window merge.
+    ///
+    /// Uses native Win32 Z-order hit-testing when real HWNDs are attached and
     /// pure-Rust logical Z-order hit-testing offscreen / on non-Windows hosts.
-    fn resolve_cross_window_target(&self, ui: &Ui<'_>) -> Option<CrossWindowDropTarget> {
+    fn resolve_drag_hit_test(&self, ui: &Ui<'_>) -> DragHitTestResult {
         if self.inactive_windows.is_empty() {
-            return None;
+            return DragHitTestResult::default();
         }
 
         #[cfg(windows)]
@@ -675,13 +882,20 @@ impl TermcApp {
                     });
                 }
             }
-            return crate::windows_hit_test::hit_test_native_cross_window_target(
-                self.active_window,
-                &entries,
-            );
+            return match crate::windows_hit_test::hit_test_native_drag(self.active_window, &entries)
+            {
+                Some(hit) => DragHitTestResult {
+                    cursor_screen: Some(hit.cursor_screen),
+                    hovered_window: hit.hovered_window,
+                    drop_target: hit.drop_target,
+                },
+                None => DragHitTestResult::default(),
+            };
         }
 
-        let (px, py) = ui.pointer()?;
+        let Some((px, py)) = ui.pointer() else {
+            return DragHitTestResult::default();
+        };
         let source_bounds = self.window.geometry.bounds;
         let cursor_screen = (source_bounds.x + px, source_bounds.y + py);
         let mut candidates = Vec::with_capacity(1 + self.inactive_windows.len());
@@ -705,12 +919,20 @@ impl TermcApp {
                 });
             }
         }
-        hit_test_cross_window_target(self.active_window, cursor_screen, &candidates)
+        DragHitTestResult {
+            cursor_screen: Some(cursor_screen),
+            hovered_window: hit_test_hovered_window(cursor_screen, &candidates),
+            drop_target: hit_test_cross_window_target(
+                self.active_window,
+                cursor_screen,
+                &candidates,
+            ),
+        }
     }
 
-    /// Track live cross-window drag hover, render the floating drag preview,
-    /// and commit reorder / group drop / cross-window merge / new-window detach
-    /// / single-tab window move when released in both Horizontal & Vertical modes.
+    /// Track live cross-window hover-to-raise & drop highlight, render the floating
+    /// drag preview, and commit reorder / group drop / cross-window merge / new-window
+    /// detach / single-tab window move when released in both Horizontal & Vertical modes.
     pub(super) fn finish_tab_drag(&mut self, ui: &mut Ui<'_>, root_resp: &Response) {
         let orientation = if self.window.vertical_tabs {
             TabStripOrientation::Vertical
@@ -725,7 +947,11 @@ impl TermcApp {
             dropped_outside.or_else(|| ui.drop_target::<TabDragPayload>(root_resp).drop());
 
         if let Some(payload) = dropped {
-            let target = self.resolve_cross_window_target(ui);
+            let hit = self.resolve_drag_hit_test(ui);
+            let last_raised = self.drag_hover_raise.last_raised_window();
+            if self.drag_hover_raise.is_active_for(self.active_window) {
+                self.drag_hover_raise.reset();
+            }
             let cleared_hover = self
                 .cross_window_hover
                 .is_some_and(|h| h.source_window == self.active_window);
@@ -744,7 +970,7 @@ impl TermcApp {
                 self.window.tabs.len(),
                 orientation,
                 rail_width,
-                target,
+                hit.drop_target,
             );
             match outcome {
                 TabDropOutcome::MergeIntoWindow {
@@ -769,6 +995,9 @@ impl TermcApp {
                     if self.window.tabs.drag_tab(tab_id, start, Some(group_id)) {
                         self.window.viewport.request_focus();
                     }
+                    if last_raised.is_some_and(|w| w != self.active_window) {
+                        self.raise_window_for_drag(self.active_window);
+                    }
                 }
                 TabDropOutcome::Reorder {
                     tab_id,
@@ -783,6 +1012,9 @@ impl TermcApp {
                         visual_slot,
                     ) {
                         self.window.viewport.request_focus();
+                    }
+                    if last_raised.is_some_and(|w| w != self.active_window) {
+                        self.raise_window_for_drag(self.active_window);
                     }
                 }
                 TabDropOutcome::Detach {
@@ -811,16 +1043,37 @@ impl TermcApp {
                         self.window.geometry.bounds.x = nx;
                         self.window.geometry.bounds.y = ny;
                     }
+                    if last_raised.is_some_and(|w| w != self.active_window) {
+                        self.raise_window_for_drag(self.active_window);
+                    }
                     self.window.viewport.request_focus();
                 }
-                TabDropOutcome::NoOp => {}
+                TabDropOutcome::NoOp => {
+                    if last_raised.is_some_and(|w| w != self.active_window) {
+                        self.raise_window_for_drag(self.active_window);
+                    }
+                }
             }
             return;
         }
 
         if let Some(payload) = ui.drag_payload::<TabDragPayload>().cloned() {
-            let target = self.resolve_cross_window_target(ui);
-            let next_hover = target.map(|t| CrossWindowHover {
+            self.drag_hover_raise
+                .ensure_drag_started(self.active_window);
+            let hit = self.resolve_drag_hit_test(ui);
+            let now = Instant::now();
+            if let Some(window_to_raise) = self.drag_hover_raise.next_window_to_raise(
+                hit.hovered_window,
+                hit.cursor_screen,
+                now,
+            ) && self.raise_window_for_drag(window_to_raise)
+            {
+                self.drag_hover_raise
+                    .mark_raised(window_to_raise, hit.cursor_screen, now);
+                ui.waker().wake();
+            }
+
+            let next_hover = hit.drop_target.map(|t| CrossWindowHover {
                 source_window: self.active_window,
                 target: t,
             });
@@ -829,7 +1082,7 @@ impl TermcApp {
                 ui.waker().wake();
             }
 
-            let mode = if target.is_some() {
+            let mode = if hit.drop_target.is_some() {
                 DragFeedbackMode::MergeIntoWindow
             } else if self.window.tabs.len() <= 1 {
                 DragFeedbackMode::MoveWindow
@@ -846,12 +1099,24 @@ impl TermcApp {
                 DragFeedbackMode::Reorder
             };
             render_tab_drag_preview(ui, &payload, mode);
-        } else if self
-            .cross_window_hover
-            .is_some_and(|h| h.source_window == self.active_window)
-        {
-            self.cross_window_hover = None;
-            ui.waker().wake();
+        } else {
+            if self.drag_hover_raise.is_active_for(self.active_window) {
+                let last_raised = self.drag_hover_raise.last_raised_window();
+                self.drag_hover_raise.reset();
+                // If Escape cancelled the drag while the source window still holds
+                // keyboard focus, restore the source window back to top so it isn't
+                // left focused behind a previously hovered Termc window.
+                if ui.window_focused() && last_raised.is_some_and(|w| w != self.active_window) {
+                    self.raise_window_for_drag(self.active_window);
+                }
+            }
+            if self
+                .cross_window_hover
+                .is_some_and(|h| h.source_window == self.active_window)
+            {
+                self.cross_window_hover = None;
+                ui.waker().wake();
+            }
         }
     }
 }
@@ -948,5 +1213,277 @@ mod tests {
         assert_eq!(visual_slot_to_full_insert_index(&mgr, &vis, 0), 0);
         assert_eq!(visual_slot_to_full_insert_index(&mgr, &vis, 1), 3);
         assert_eq!(visual_slot_to_full_insert_index(&mgr, &vis, 2), 4);
+    }
+
+    #[test]
+    fn hit_test_hovered_window_covers_full_window_rect_z_order_and_seam_boundaries() {
+        use crate::ui::titlebar::TabStripDropZone;
+
+        let win_a = Window::MAIN;
+        let win_b = Window::named(("termc-window", 2u64));
+        let win_c = Window::named(("termc-window", 3u64));
+
+        let mut candidates = vec![
+            WindowDropCandidate {
+                window: win_a,
+                bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+                scale: 1.0,
+                tab_rects: Vec::new(),
+                drop_zone: TabStripDropZone::HorizontalTitlebar,
+                z_order: 3,
+            },
+            WindowDropCandidate {
+                window: win_b,
+                bounds: Rect::new(500.0, 0.0, 800.0, 600.0),
+                scale: 1.0,
+                tab_rects: Vec::new(),
+                drop_zone: TabStripDropZone::HorizontalTitlebar,
+                z_order: 2,
+            },
+            WindowDropCandidate {
+                window: win_c,
+                bounds: Rect::new(1300.0, 0.0, 800.0, 600.0),
+                scale: 1.0,
+                tab_rects: Vec::new(),
+                drop_zone: TabStripDropZone::HorizontalTitlebar,
+                z_order: 1,
+            },
+            // Zero-sized window rect must be skipped.
+            WindowDropCandidate {
+                window: Window::named(("termc-window", 99u64)),
+                bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+                scale: 1.0,
+                tab_rects: Vec::new(),
+                drop_zone: TabStripDropZone::HorizontalTitlebar,
+                z_order: 99,
+            },
+        ];
+
+        // Hovering deep in win_a's terminal body (y=480, far below titlebar) hits win_a.
+        assert_eq!(
+            hit_test_hovered_window((200.0, 480.0), &candidates),
+            Some(win_a)
+        );
+        // Overlap between win_a (z=3) and win_b (z=2) hits win_a first.
+        assert_eq!(
+            hit_test_hovered_window((650.0, 480.0), &candidates),
+            Some(win_a)
+        );
+        // Exposed body of win_b (x=950, y=520) hits win_b even far below its titlebar.
+        assert_eq!(
+            hit_test_hovered_window((950.0, 520.0), &candidates),
+            Some(win_b)
+        );
+        // After raising win_b above win_a (z=4 > 3), the overlap region now hits win_b!
+        candidates[1].z_order = 4;
+        assert_eq!(
+            hit_test_hovered_window((650.0, 480.0), &candidates),
+            Some(win_b)
+        );
+        // Shared seam between snapped win_b [500, 1300) and win_c [1300, 2100): exact handoff.
+        assert_eq!(
+            hit_test_hovered_window((1299.5, 300.0), &candidates),
+            Some(win_b)
+        );
+        assert_eq!(
+            hit_test_hovered_window((1300.0, 300.0), &candidates),
+            Some(win_c)
+        );
+        // Empty desktop outside all Termc windows returns None.
+        assert_eq!(hit_test_hovered_window((2500.0, 300.0), &candidates), None);
+    }
+
+    #[test]
+    fn drag_hover_raise_deduplicates_switches_across_targets_and_resets_cleanly() {
+        let win_a = Window::MAIN;
+        let win_b = Window::named(("termc-window", 2u64));
+        let win_c = Window::named(("termc-window", 3u64));
+        let t0 = Instant::now();
+
+        let mut state = DragHoverRaiseState::default();
+        assert!(!state.is_active_for(win_a));
+        assert_eq!(state.last_raised_window(), None);
+
+        // Starting a drag seeds last_raised_window to source window so in-window
+        // tab reordering produces zero redundant SetWindowPos calls.
+        state.ensure_drag_started(win_a);
+        assert!(state.is_active_for(win_a));
+        assert!(!state.is_active_for(win_b));
+        assert_eq!(state.last_raised_window(), Some(win_a));
+        assert_eq!(
+            state.observe_hover(Some(win_a), Some((120.0, 18.0)), t0),
+            None
+        );
+        assert_eq!(
+            state.observe_hover(
+                Some(win_a),
+                Some((340.0, 22.0)),
+                t0 + Duration::from_millis(5)
+            ),
+            None
+        );
+
+        // Hovering another Termc window raises it immediately on the first frame.
+        assert_eq!(
+            state.observe_hover(
+                Some(win_b),
+                Some((950.0, 300.0)),
+                t0 + Duration::from_millis(10)
+            ),
+            Some(win_b)
+        );
+        assert_eq!(state.last_raised_window(), Some(win_b));
+
+        // Staying over win_b across multiple frames is deduplicated (zero spam).
+        assert_eq!(
+            state.observe_hover(
+                Some(win_b),
+                Some((960.0, 120.0)),
+                t0 + Duration::from_millis(15)
+            ),
+            None
+        );
+        assert_eq!(
+            state.observe_hover(
+                Some(win_b),
+                Some((960.0, 18.0)),
+                t0 + Duration::from_millis(20)
+            ),
+            None
+        );
+
+        // Passing over empty desktop / foreign app does not raise and keeps win_b cached,
+        // so returning to win_b also emits zero redundant raises.
+        assert_eq!(
+            state.observe_hover(None, Some((1500.0, 18.0)), t0 + Duration::from_millis(25)),
+            None
+        );
+        assert_eq!(
+            state.observe_hover(
+                Some(win_b),
+                Some((980.0, 18.0)),
+                t0 + Duration::from_millis(30)
+            ),
+            None
+        );
+
+        // Switching to a second target window win_c raises win_c immediately.
+        assert_eq!(
+            state.observe_hover(
+                Some(win_c),
+                Some((1450.0, 200.0)),
+                t0 + Duration::from_millis(35)
+            ),
+            Some(win_c)
+        );
+
+        // Moving back over the source window win_a raises win_a back to top.
+        assert_eq!(
+            state.observe_hover(
+                Some(win_a),
+                Some((200.0, 200.0)),
+                t0 + Duration::from_millis(40)
+            ),
+            Some(win_a)
+        );
+
+        // Failed OS raise (calling next_window_to_raise without mark_raised) must not
+        // poison last_raised_window.
+        assert_eq!(
+            state.next_window_to_raise(
+                Some(win_b),
+                Some((950.0, 200.0)),
+                t0 + Duration::from_millis(45)
+            ),
+            Some(win_b)
+        );
+        assert_eq!(state.last_raised_window(), Some(win_a));
+
+        // Closing a non-source last-raised window clears only the cached target.
+        state.mark_raised(win_b, Some((950.0, 200.0)), t0 + Duration::from_millis(50));
+        state.on_window_closed(win_b);
+        assert!(state.is_active_for(win_a));
+        assert_eq!(state.last_raised_window(), None);
+
+        // Closing the active source window (or calling reset) resets everything cleanly.
+        state.on_window_closed(win_a);
+        assert!(!state.is_active_for(win_a));
+        assert_eq!(state.last_raised_window(), None);
+
+        state.ensure_drag_started(win_b);
+        state.reset();
+        assert!(!state.is_active_for(win_b));
+        assert_eq!(state.last_raised_window(), None);
+    }
+
+    #[test]
+    fn drag_hover_raise_edge_hysteresis_blocks_micro_jitter_but_allows_intentional_moves_and_cooldown()
+     {
+        let win_a = Window::MAIN;
+        let win_b = Window::named(("termc-window", 2u64));
+        let t0 = Instant::now();
+
+        let mut state = DragHoverRaiseState::default();
+        state.ensure_drag_started(win_a);
+
+        // Cross shared seam x=800 from win_a onto win_b -> raises win_b immediately.
+        assert_eq!(
+            state.observe_hover(Some(win_b), Some((801.0, 200.0)), t0),
+            Some(win_b)
+        );
+
+        // Micro-jitter 2px back onto win_a 10ms later -> suppressed to prevent boundary flicker.
+        assert_eq!(
+            state.observe_hover(
+                Some(win_a),
+                Some((799.0, 200.0)),
+                t0 + Duration::from_millis(10)
+            ),
+            None
+        );
+        // Still within < 6px of seam at 30ms -> still suppressed.
+        assert_eq!(
+            state.observe_hover(
+                Some(win_a),
+                Some((796.0, 202.0)),
+                t0 + Duration::from_millis(30)
+            ),
+            None
+        );
+        assert_eq!(state.last_raised_window(), Some(win_b));
+
+        // Intentional move >= 6px into win_a bypasses cooldown immediately (0ms lag).
+        assert_eq!(
+            state.observe_hover(
+                Some(win_a),
+                Some((790.0, 200.0)),
+                t0 + Duration::from_millis(35)
+            ),
+            Some(win_a)
+        );
+
+        // Now cross back onto win_b at (801, 200) at t1, then hold 2px inside win_a
+        // until DRAG_RAISE_EDGE_COOLDOWN elapses -> raises win_a once cooldown expires.
+        let t1 = t0 + Duration::from_millis(40);
+        assert_eq!(
+            state.observe_hover(Some(win_b), Some((801.0, 200.0)), t1),
+            Some(win_b)
+        );
+        assert_eq!(
+            state.observe_hover(
+                Some(win_a),
+                Some((799.0, 200.0)),
+                t1 + DRAG_RAISE_EDGE_COOLDOWN - Duration::from_millis(1)
+            ),
+            None
+        );
+        assert_eq!(
+            state.observe_hover(
+                Some(win_a),
+                Some((799.0, 200.0)),
+                t1 + DRAG_RAISE_EDGE_COOLDOWN
+            ),
+            Some(win_a)
+        );
     }
 }
