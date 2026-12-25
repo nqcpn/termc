@@ -232,6 +232,8 @@ pub struct TabManager {
     next_tab_id: u64,
     next_pane_id: u64,
     groups: Vec<TabGroup>,
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     next_group_id: u64,
 }
 
@@ -770,6 +772,8 @@ impl TabManager {
     // -----------------------------------------------------------------------
 
     /// All open tab groups, in the order they were created.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn groups(&self) -> &[TabGroup] {
         &self.groups
     }
@@ -780,12 +784,16 @@ impl TabManager {
     }
 
     /// Number of tabs currently in the group with `id` (0 if it does not exist).
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn group_tab_count(&self, id: TabGroupId) -> usize {
         self.group_span(id)
             .map_or(0, |(start, end)| end - start + 1)
     }
 
     /// The tabs of the group with `id`, in display order.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn group_tabs(&self, id: TabGroupId) -> Vec<&Tab> {
         match self.group_span(id) {
             Some((start, end)) => self.tabs[start..=end].iter().collect(),
@@ -794,17 +802,23 @@ impl TabManager {
     }
 
     /// Look up a tab by id.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn tab(&self, id: TabId) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
     }
 
     /// The group id of the tab with `tab_id`, if the tab exists and is grouped.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn tab_group_id(&self, tab_id: TabId) -> Option<TabGroupId> {
         self.tab(tab_id).and_then(|tab| tab.group_id)
     }
 
     /// Whether `tab` is hidden because its group is collapsed. The active tab
     /// of a collapsed group stays visible so the terminal never shows nothing.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn tab_is_hidden(&self, tab: &Tab) -> bool {
         let Some(group_id) = tab.group_id else {
             return false;
@@ -821,6 +835,8 @@ impl TabManager {
     /// it sat in the middle of its old group it slides to that group's nearer
     /// edge so the remaining members stay contiguous. The tab becomes the
     /// active tab. Returns `None` if `tab_id` does not exist.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn create_group_with_tab(
         &mut self,
         tab_id: TabId,
@@ -861,6 +877,8 @@ impl TabManager {
     }
 
     /// Rename the group with `group_id`. Returns `false` if it does not exist.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn rename_group(&mut self, group_id: TabGroupId, name: impl Into<String>) -> bool {
         let Some(group) = self.group_mut(group_id) else {
             return false;
@@ -871,6 +889,8 @@ impl TabManager {
 
     /// Change the accent color of the group with `group_id`. Returns `false`
     /// if it does not exist.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn set_group_color(&mut self, group_id: TabGroupId, color: TabColor) -> bool {
         let Some(group) = self.group_mut(group_id) else {
             return false;
@@ -881,6 +901,8 @@ impl TabManager {
 
     /// Toggle the collapsed state of the group with `group_id`, returning the
     /// new state, or `None` if the group does not exist.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn toggle_group_collapsed(&mut self, group_id: TabGroupId) -> Option<bool> {
         let group = self.group_mut(group_id)?;
         group.collapsed = !group.collapsed;
@@ -894,6 +916,8 @@ impl TabManager {
     /// to the group it stays selected and visible as the group's header tab
     /// (Edge behavior) while its sibling tabs are hidden; see
     /// [`Self::tab_is_hidden`].
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn set_group_collapsed(&mut self, group_id: TabGroupId, collapsed: bool) -> bool {
         let Some(group) = self.group_mut(group_id) else {
             return false;
@@ -908,6 +932,8 @@ impl TabManager {
     /// expanded so the tab is visible. A tab coming from another group leaves
     /// that group first (which is deleted if it becomes empty). Returns
     /// `false` if an id is unknown or the tab is already in that group.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn add_tab_to_group(&mut self, tab_id: TabId, group_id: TabGroupId) -> bool {
         let Some(from) = self.tab_index(tab_id) else {
             return false;
@@ -937,6 +963,8 @@ impl TabManager {
     /// its first half, otherwise immediately after it, so the remaining members
     /// stay contiguous. An emptied group is deleted. Returns `false` if the tab
     /// does not exist or is not grouped.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn remove_tab_from_group(&mut self, tab_id: TabId) -> bool {
         let Some(index) = self.tab_index(tab_id) else {
             return false;
@@ -960,6 +988,8 @@ impl TabManager {
     /// Dissolve the group with `group_id`: every member stays open in place,
     /// only its group membership is cleared. Returns `false` if the group does
     /// not exist.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn ungroup(&mut self, group_id: TabGroupId) -> bool {
         let Some((start, end)) = self.group_span(group_id) else {
             return false;
@@ -979,6 +1009,8 @@ impl TabManager {
     /// it was inside, the tab now occupying the group's old start index (or
     /// the new last tab) becomes active. Returns an empty list if the group
     /// does not exist.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn close_group(&mut self, group_id: TabGroupId) -> Vec<Tab> {
         let Some((start, end)) = self.group_span(group_id) else {
             return Vec::new();
@@ -1016,6 +1048,8 @@ impl TabManager {
     /// - An ungrouped tab dropped inside another group's span is inserted at
     ///   the span's start or end, whichever side of the midpoint the drop
     ///   lands on.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn move_tab_to_slot(&mut self, tab_id: TabId, slot: usize) -> bool {
         let Some(from) = self.tab_index(tab_id) else {
             return false;
@@ -1067,6 +1101,8 @@ impl TabManager {
     ///   appended to the group. The group is expanded so the tab is visible.
     ///
     /// Returns `false` if an id is unknown or nothing changed.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     pub fn drag_tab(
         &mut self,
         tab_id: TabId,
@@ -1167,6 +1203,8 @@ impl TabManager {
 
     /// Pick a palette color not used by any live group, cycling through the
     /// palette once all colors are taken.
+    // Wired in Stage 2 vertical tabs & tab groups UI
+    #[allow(dead_code)]
     fn next_group_color(&self) -> TabColor {
         TabColor::ALL
             .iter()
