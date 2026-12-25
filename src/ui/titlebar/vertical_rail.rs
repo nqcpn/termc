@@ -1,4 +1,4 @@
-//! Edge-style left Vertical Tabs Rail with expanded (~220px) and collapsed (~48px)
+//! Edge-style left Vertical Tabs Rail with expanded (~200px) and collapsed (~40px)
 //! modes, collapsible tab groups with signature vertical group-colored left guide bars,
 //! "+ New Tab" + SSH launcher dropdown, vertical drag reordering, and cross-window drop highlight.
 
@@ -25,62 +25,63 @@ use crate::ui::titlebar::{
 use crate::ui::{ChromeColors, truncate_for_width};
 
 /// Expanded Edge-style vertical tab rail width in logical pixels.
-pub const VERTICAL_RAIL_EXPANDED_WIDTH: f32 = 220.0;
+pub const VERTICAL_RAIL_EXPANDED_WIDTH: f32 = 200.0;
 
-/// Collapsed compact icon rail width in logical pixels.
-pub const VERTICAL_RAIL_COLLAPSED_WIDTH: f32 = 48.0;
+/// Collapsed compact icon rail width in logical pixels (39px inner + 1px right border).
+pub const VERTICAL_RAIL_COLLAPSED_WIDTH: f32 = 40.0;
 
 const RAIL_HEADER_HEIGHT: f32 = 36.0;
-/// Horizontal center of the 36px collapsed row card (x = 6..42) inside the rail. Every
+/// Horizontal center of the 32px collapsed row card (x = 4..36) inside the rail. Every
 /// icon (tab, group, launcher +, launcher chevron, and the collapse/expand toggle) is
-/// centered on this single vertical spine in BOTH collapsed (48px) and expanded (220px)
+/// centered on this single vertical spine in BOTH collapsed (40px) and expanded (200px)
 /// modes so toggling the rail produces zero horizontal/vertical icon jump.
-pub(crate) const RAIL_ICON_SPINE_X: f32 = 24.0;
-/// Collapsed row box width (x = 6..42 inside the 48px rail).
-const RAIL_ROW_BOX_W: f32 = 36.0;
+pub(crate) const RAIL_ICON_SPINE_X: f32 = 20.0;
+/// Collapsed row box width (x = 4..36 inside the 40px rail).
+pub(crate) const RAIL_ROW_BOX_W: f32 = 32.0;
 /// Session icon geometry inside every vertical tab row: `13px` icon centered on the
-/// modal x=24 spine inside the 36px row box, i.e. inset `(36 - 13) / 2 = 11.5px`.
+/// modal x=20 spine inside the 32px row box, i.e. inset `(32 - 13) / 2 = 9.5px`.
 const TAB_ICON_SIZE: f32 = 13.0;
 const TAB_ICON_X: f32 = (RAIL_ROW_BOX_W - TAB_ICON_SIZE) * 0.5;
-/// Left padding of the rail header row (same in expanded and collapsed modes). The 28px
-/// collapse/expand toggle button spans x = 10..38, centered on the x=24 icon spine.
-const RAIL_HEADER_PADDING_X: f32 = RAIL_ICON_SPINE_X - 14.0;
-const RAIL_TOGGLE_BTN_W: f32 = 28.0;
+/// Collapse/expand toggle button width (matches the 32px row card at x = 4..36).
+pub(crate) const RAIL_TOGGLE_BTN_W: f32 = RAIL_ROW_BOX_W;
+/// Left padding of the rail header row (same in expanded and collapsed modes). The 32px
+/// collapse/expand toggle button spans x = 4..36, centered on the x=20 icon spine.
+pub(crate) const RAIL_HEADER_PADDING_X: f32 = RAIL_ICON_SPINE_X - RAIL_TOGGLE_BTN_W * 0.5;
 const RAIL_TOGGLE_ICON_SIZE: f32 = 14.0;
 const VERTICAL_TAB_ROW_HEIGHT: f32 = 32.0;
 const VERTICAL_GROUP_HEADER_HEIGHT: f32 = 28.0;
 /// Collapse chevron geometry in the expanded group header: 11px glyph centered on the
-/// shared x=24 icon spine inside the 36px row box (`(36 - 11) / 2 = 12.5px`).
+/// shared x=20 icon spine inside the 32px row box (`(32 - 11) / 2 = 10.5px`).
 const GROUP_CHEVRON_SIZE: f32 = 11.0;
 const GROUP_CHEVRON_X: f32 = (RAIL_ROW_BOX_W - GROUP_CHEVRON_SIZE) * 0.5;
 /// Colored group indicator dot geometry in the expanded group header: placed cleanly to
-/// the right of the collapse chevron (`12.5 + 11.0 + 4.5 = 28.0px`) so they never overlap.
+/// the right of the collapse chevron (`10.5 + 11.0 + 4.5 = 26.0px`) so they never overlap.
 const GROUP_DOT_SIZE: f32 = 8.0;
 const GROUP_EXPANDED_DOT_X: f32 = GROUP_CHEVRON_X + GROUP_CHEVRON_SIZE + 4.5;
 const GROUP_EXPANDED_LABEL_X: f32 = GROUP_EXPANDED_DOT_X + GROUP_DOT_SIZE + 6.0;
-/// Compact 48px group badge dot and spacing before its tab count.
+/// Compact 40px group badge dot and spacing before its tab count.
 const GROUP_COMPACT_DOT_SIZE: f32 = 7.0;
 const GROUP_COMPACT_DOT_GAP: f32 = 3.0;
 
-/// Padding between the rail edge and the launcher rows / tab list contents (x = 6).
-const RAIL_LIST_PADDING_X: f32 = 6.0;
+/// Padding between the rail edge and the launcher rows / tab list contents (x = 4).
+const RAIL_LIST_PADDING_X: f32 = 4.0;
 /// Fluent/Edge-style active tab indicator bar (identical in collapsed and expanded modes):
 /// 3px wide x 16px tall, vertically centered in the row, inset 1.5px from the row's left
 /// edge (row-local x = 1.5..4.5) so it never clips the rounded card border and leaves
-/// ~6.5px clear breathing room before the centered x=24 icon spine.
+/// 5px clear breathing room before the centered x=20 icon spine (`TAB_ICON_X = 9.5`).
 const ACTIVE_BAR_W: f32 = 3.0;
 const ACTIVE_BAR_H: f32 = 16.0;
 const ACTIVE_BAR_INSET_X: f32 = 1.5;
 const ACTIVE_BAR_RADIUS: f32 = 1.5;
 /// Compact icon-button width shared by the stacked "+ New Tab" row and the launcher
-/// dropdown row in collapsed 48px mode (x = 6..42 inside the rail, matching tab tiles).
-const RAIL_LAUNCHER_ICON_W: f32 = 36.0;
+/// dropdown row in collapsed 40px mode (x = 4..36 inside the rail, matching tab tiles).
+const RAIL_LAUNCHER_ICON_W: f32 = RAIL_ROW_BOX_W;
 /// Height of each stacked launcher row (same as a vertical tab row).
 const RAIL_LAUNCHER_ROW_H: f32 = 28.0;
 /// Vertical gap between the "+ New Tab" row and the launcher dropdown row.
 const RAIL_LAUNCHER_ROW_GAP: f32 = 3.0;
 /// Vertical gap between rows in the vertical tab list. Even so row Y positions land on whole
-/// pixels in both 220px and 48px rails (no 1px drift from subpixel snapping).
+/// pixels in both 200px and 40px rails (no 1px drift from subpixel snapping).
 const RAIL_LIST_ROW_GAP: f32 = 4.0;
 
 /// Output produced by [`render_vertical_rail`] for a single frame.
@@ -103,7 +104,7 @@ pub struct VerticalRailOutput {
     /// context menus, or any nested submenu) is open.
     pub context_menu_open: bool,
     /// Screen-space rect of the rail header collapse/expand toggle button (identical in
-    /// expanded 220px and collapsed 48px modes).
+    /// expanded 200px and collapsed 40px modes).
     pub toggle_button_rect: Rect,
     /// Screen-space rect of the group header canvases (expanded header / compact badge).
     pub group_header_canvas_rects: Vec<(TabGroupId, Rect)>,
@@ -121,7 +122,7 @@ pub struct VerticalRailOutput {
     pub active_bar_rect: Option<Rect>,
 }
 
-/// Render the Edge-style Vertical Tabs Rail (expanded 220px or compact 48px icon rail).
+/// Render the Edge-style Vertical Tabs Rail (expanded 200px or compact 40px icon rail).
 #[allow(clippy::too_many_arguments)]
 pub fn render_vertical_rail(
     ui: &mut Ui<'_>,
@@ -296,7 +297,7 @@ pub fn render_vertical_rail(
                                     // (same column, gap 2, no extra gutter). Wrapping the
                                     // members column in a stack lets the expanded-mode left
                                     // guide bar position itself relative to the members stack
-                                    // (at rail-local x=1..4 = stack-local x=-5..-2), so it
+                                    // (at rail-local x=1..4 = stack-local x=-3..0), so it
                                     // tracks member Y exactly on frame 1 and across scrolling.
                                     ui.stack().w_fill().children(|ui| {
                                         ui.column().w_fill().gap(2).children(|ui| {
@@ -341,7 +342,7 @@ pub fn render_vertical_rail(
                                             let (_, guide_resp) = ui
                                                 .row()
                                                 .absolute()
-                                                .left(-5.0)
+                                                .left(-3.0)
                                                 .inset_y(2)
                                                 .w(3)
                                                 .rounded(2)
@@ -511,9 +512,9 @@ fn render_rail_header(
                     } else {
                         ChromeColors::TEXT_MUTED
                     };
-                    // Centered on the shared x=24 icon spine in both expanded and collapsed
-                    // modes (button spans x=10..38, so the 14px icon sits at local x=7..21,
-                    // screen x = 17..31, center x = 24.0).
+                    // Centered on the shared x=20 icon spine in both expanded and collapsed
+                    // modes (button spans x=4..36, so the 14px icon sits at local x=9..23,
+                    // screen x = 13..27, center x = 20.0).
                     p.icon(
                         icon,
                         Rect::new(
@@ -608,8 +609,8 @@ fn render_vertical_group_header(
                 }
 
                 // Chevron (right when collapsed, down when expanded): centered on the
-                // shared x=24 icon spine inside the 36px collapsed row box (local x =
-                // 12.5..23.5, center 18.0 -> screen x = 24.0).
+                // shared x=20 icon spine inside the 32px collapsed row box (local x =
+                // 10.5..21.5, center 16.0 -> screen x = 20.0).
                 let chev = if collapsed {
                     IconName::ChevronRight
                 } else {
@@ -668,10 +669,10 @@ fn render_vertical_group_header(
                 p.text(label_font, (label_x, (h - 14.0) * 0.5), &label, label_color);
             })
     } else {
-        // Compact 48px rail group badge: same 28px height as the expanded group header so the
+        // Compact 40px rail group badge: same 28px height as the expanded group header so the
         // group row never changes height/position when toggling the rail. Uses a contrasting
         // surface tint + left accent stripe + visible colored dot and tab count.
-        ui.canvas(36, VERTICAL_GROUP_HEADER_HEIGHT as u32)
+        ui.canvas(RAIL_ROW_BOX_W as u32, VERTICAL_GROUP_HEADER_HEIGHT as u32)
             .aria_label(&aria)
             .paint(|p| {
                 let (w, h) = p.size();
@@ -824,7 +825,7 @@ fn render_vertical_tab_row(
     let row_w: Sizing = if expanded_display {
         Sizing::FILL
     } else {
-        Sizing::Fixed(36.0)
+        Sizing::Fixed(RAIL_ROW_BOX_W)
     };
 
     let (_, row_resp) = ui
@@ -967,7 +968,7 @@ fn render_vertical_tab_row(
                         }
                     });
                 } else {
-                    // Compact 48px icon tile.
+                    // Compact 40px icon tile.
                     let body_resp = ui
                         .canvas(Sizing::FILL, VERTICAL_TAB_ROW_HEIGHT as u32)
                         .aria_label(&tab.title)
@@ -984,7 +985,7 @@ fn render_vertical_tab_row(
                             } else {
                                 ChromeColors::TEXT_MUTED
                             });
-                            // Same icon geometry as the expanded 220px row: the icon stays at the
+                            // Same icon geometry as the expanded 200px row: the icon stays at the
                             // exact same (x, y) when the rail is expanded or collapsed.
                             p.icon(session_icon, icon_rect, icon_color);
                             // Same Design A1 micro status badge anchored to the icon's
@@ -1033,7 +1034,7 @@ fn render_vertical_tab_row(
                 if let Some((bar_color, _)) = bar_overlay {
                     // Fluent/Edge-style active indicator bar: 3px wide x 16px tall, vertically
                     // centered, row-local x = 1.5..4.5 (never clips the card radius and stays
-                    // ~6.5px clear of the centered x=24 icon spine). Identical in both modes.
+                    // 5px clear of the centered x=20 icon spine). Identical in both modes.
                     ui.stack()
                         .absolute()
                         .left(ACTIVE_BAR_INSET_X)
@@ -1148,15 +1149,15 @@ struct RailLauncherRects {
 
 /// Render the Edge-style stacked launcher rows directly below the bottom-most vertical tab:
 ///
-/// - Row 1: "+ New Tab" — compact 36px icon button in collapsed 48px mode (x = 6..42,
-///   matching the compact tab tiles); full-width bar in expanded 220px mode showing the
+/// - Row 1: "+ New Tab" — compact 32px icon button in collapsed 40px mode (x = 4..36,
+///   matching the compact tab tiles); full-width bar in expanded 200px mode showing the
 ///   `+` icon at the same left X plus a "New Tab" label.
-/// - Row 2: launcher dropdown (chevron) — compact 36px icon button at the exact same
+/// - Row 2: launcher dropdown (chevron) — compact 32px icon button at the exact same
 ///   horizontal alignment in collapsed mode; full-width bar directly beneath row 1 in
 ///   expanded mode showing the chevron at the same left X plus a concise label.
 ///
 /// Both rows keep the icon at the same left X in both modes, so expanding/collapsing
-/// widens the bars without any horizontal icon jump or overflow past the 48px rail.
+/// widens the bars without any horizontal icon jump or overflow past the 40px rail.
 fn render_rail_launcher_rows(
     ui: &mut Ui<'_>,
     expanded_display: bool,
@@ -1173,11 +1174,11 @@ fn render_rail_launcher_rows(
     } else {
         Sizing::Fixed(RAIL_LAUNCHER_ICON_W)
     };
-    // Left inset of the 13px launcher icon inside each row: centered inside the 36px row box
-    // ((36 - 13) / 2 = 11.5px) in BOTH modes, which puts the icon center on the shared
-    // x = 24.0 icon spine (6 + 11.5 + 6.5 = 24.0) exactly like the tab rows.
+    // Left inset of the 13px launcher icon inside each row: centered inside the 32px row box
+    // ((32 - 13) / 2 = 9.5px) in BOTH modes, which puts the icon center on the shared
+    // x = 20.0 icon spine (4 + 9.5 + 6.5 = 20.0) exactly like the tab rows.
     const ICON_INSET_X: f32 = (RAIL_ROW_BOX_W - 13.0) * 0.5;
-    // Expanded-mode label starts 8px after the icon's right edge (11.5 + 13 + 8 = 32.5).
+    // Expanded-mode label starts 8px after the icon's right edge (9.5 + 13 + 8 = 30.5).
     const LABEL_X: f32 = ICON_INSET_X + 13.0 + 8.0;
 
     let (_, column_resp) = ui
@@ -1514,12 +1515,12 @@ mod tests {
         assert!((e_plus.x - RAIL_LIST_PADDING_X).abs() < 0.5);
         assert!((c_plus.x - RAIL_LIST_PADDING_X).abs() < 0.5);
 
-        // Collapsed: compact 36px icon buttons matching the compact tab tile width,
-        // fitting exactly inside the 48px rail (6..42) with zero overflow.
+        // Collapsed: compact 32px icon buttons matching the compact tab tile width,
+        // fitting exactly inside the 40px rail (4..36) with zero overflow.
         assert_eq!(c_rail.w, VERTICAL_RAIL_COLLAPSED_WIDTH);
         assert_eq!(c_plus.w, RAIL_LAUNCHER_ICON_W);
         assert_eq!(c_picker.w, RAIL_LAUNCHER_ICON_W);
-        assert_eq!(c_plus.x + c_plus.w, 42.0);
+        assert_eq!(c_plus.x + c_plus.w, 36.0);
         assert!(c_plus.x + c_plus.w <= c_rail.x + c_rail.w - 1.0);
         assert!(c_picker.x + c_picker.w <= c_rail.x + c_rail.w - 1.0);
 
@@ -1622,7 +1623,7 @@ mod tests {
 
     #[test]
     fn vertical_rail_toggle_button_and_tab_icons_align_pixel_for_pixel_between_modes() {
-        // Expanded (220px) vs collapsed (48px) rail must place the collapse/expand toggle
+        // Expanded (200px) vs collapsed (40px) rail must place the collapse/expand toggle
         // button, every tab row, every tab icon, and the group header/badge canvas at the
         // exact same (x, y) coordinates, so toggling the rail never shifts them.
         let gid = TabGroupId(7);
@@ -1702,7 +1703,7 @@ mod tests {
         );
         assert!((e_toggle_icon.0 - c_toggle_icon.0).abs() < 0.01);
         assert!((e_toggle_icon.1 - c_toggle_icon.1).abs() < 0.01);
-        // The toggle icon is centered on the shared x = 24 icon spine in BOTH modes.
+        // The toggle icon is centered on the shared x = 20 icon spine in BOTH modes.
         assert!(
             (e_toggle.x + e_toggle.w * 0.5 - RAIL_ICON_SPINE_X).abs() < 0.01,
             "expanded toggle center x {} != spine {}",
@@ -1715,9 +1716,14 @@ mod tests {
             c_toggle.x + c_toggle.w * 0.5,
             RAIL_ICON_SPINE_X
         );
-        // Collapsed toggle fits inside the 48px rail.
+        // Collapsed toggle fits inside the 40px rail and matches the 32px row column (x=4..36).
         assert!(c_toggle.x >= c.rail_rect.x);
         assert!(c_toggle.x + c_toggle.w <= c.rail_rect.x + c.rail_rect.w - 1.0);
+        assert!((c_toggle.x - 4.0).abs() < 0.01);
+        assert!((c_toggle.w - 32.0).abs() < 0.01);
+        assert!((c_toggle.right() - 36.0).abs() < 0.01);
+        assert!((e_toggle.x - 4.0).abs() < 0.01);
+        assert!((e_toggle.w - 32.0).abs() < 0.01);
 
         // (2) Tab rows: same Y and H, same X, and the collapsed row never overflows the rail.
         assert_eq!(e.tab_rects.len(), c.tab_rects.len());
@@ -1758,11 +1764,11 @@ mod tests {
             );
             assert!((e_icon.w - c_icon.w).abs() < 0.01);
             assert!((e_icon.h - c_icon.h).abs() < 0.01);
-            // Icon fits inside the 48px collapsed rail.
+            // Icon fits inside the 40px collapsed rail.
             assert!(c_icon.x >= c.rail_rect.x);
             assert!(c_icon.x + c_icon.w <= c.rail_rect.x + c.rail_rect.w - 1.0);
-            // Icon is horizontally centered on the shared x = 24 icon spine in BOTH modes
-            // (equal horizontal margins inside the 36px row box x = 6..42).
+            // Icon is horizontally centered on the shared x = 20 icon spine in BOTH modes
+            // (equal horizontal margins inside the 32px row box x = 4..36).
             for (mode, icon) in [("expanded", e_icon), ("collapsed", c_icon)] {
                 assert!(
                     (icon.x + icon.w * 0.5 - RAIL_ICON_SPINE_X).abs() < 0.01,
@@ -1810,7 +1816,7 @@ mod tests {
             active_icon.x
         );
 
-        // (4) Group header canvas: same (x, y) in both modes, fits in the 48px rail.
+        // (4) Group header canvas: same (x, y) in both modes, fits in the 40px rail.
         assert_eq!(
             e.group_header_canvas_rects.len(),
             c.group_header_canvas_rects.len()
@@ -1844,8 +1850,8 @@ mod tests {
         let c_picker = c.launcher_rect.unwrap();
         assert!((e_plus.x - c_plus.x).abs() < 0.01 && (e_plus.y - c_plus.y).abs() < 0.01);
         assert!((e_picker.x - c_picker.x).abs() < 0.01 && (e_picker.y - c_picker.y).abs() < 0.01);
-        // The 13px "+" and "▾" launcher icons are centered on the shared x = 24 icon
-        // spine inside their rows in BOTH modes (inset (36 - 13) / 2 = 11.5px).
+        // The 13px "+" and "▾" launcher icons are centered on the shared x = 20 icon
+        // spine inside their rows in BOTH modes (inset (32 - 13) / 2 = 9.5px).
         for (mode, row) in [
             ("expanded plus", e_plus),
             ("collapsed plus", c_plus),
@@ -1857,6 +1863,31 @@ mod tests {
             assert!(
                 (center_x - RAIL_ICON_SPINE_X).abs() < 0.01,
                 "{mode} icon center x {center_x} != spine {RAIL_ICON_SPINE_X}"
+            );
+        }
+
+        // (6) In collapsed 40px mode, toggle button, group badge, tab tiles, +, and chevron
+        // all share exact x=4..36, width=32px, and icon center x=20px.
+        let mut aligned_rects = vec![c_toggle, c_plus, c_picker];
+        aligned_rects.extend(c.tab_rects.iter().map(|(_, r)| *r));
+        aligned_rects.extend(c.group_header_canvas_rects.iter().map(|(_, r)| *r));
+        for r in aligned_rects {
+            assert!((r.x - 4.0).abs() < 0.01, "collapsed rect x {} != 4.0", r.x);
+            assert!(
+                (r.w - 32.0).abs() < 0.01,
+                "collapsed rect w {} != 32.0",
+                r.w
+            );
+            assert!(
+                (r.right() - 36.0).abs() < 0.01,
+                "collapsed rect right {} != 36.0",
+                r.right()
+            );
+            assert!(
+                (r.x + r.w * 0.5 - RAIL_ICON_SPINE_X).abs() < 0.01,
+                "collapsed rect center {} != {}",
+                r.x + r.w * 0.5,
+                RAIL_ICON_SPINE_X
             );
         }
     }
@@ -1911,7 +1942,7 @@ mod tests {
 
     #[test]
     fn vertical_rail_offscreen_pixels_show_a1_badges_and_centered_active_bar() {
-        // Offscreen pixel assertions in BOTH collapsed (48px) and expanded (220px) modes:
+        // Offscreen pixel assertions in BOTH collapsed (40px) and expanded (200px) modes:
         // - the active tab's Fluent blue bar is painted inside the rounded card (3px wide,
         //   vertically centered, never clipped at the top-left corner);
         // - a normally connected/alive tab renders a completely clean icon (no green dot);
@@ -2276,7 +2307,7 @@ mod tests {
                 (bar.w - 3.0).abs() < 0.01 && (bar.h - 16.0).abs() < 0.01,
                 "{name}"
             );
-            // Row-local inset 1.5..4.5: clear of the rounded card edge and the x=24 icon.
+            // Row-local inset 1.5..4.5: clear of the rounded card edge and the x=20 icon.
             assert!(bar.x - row.x >= 1.0, "{name}");
             assert_eq!(ACTIVE_BAR_RADIUS, 1.5);
         }
@@ -2566,7 +2597,7 @@ mod tests {
             }]
         };
 
-        // 1. Expanded group header: chevron centered on x=24 spine, dot cleanly to its right
+        // 1. Expanded group header: chevron centered on x=20 spine, dot cleanly to its right
         //    with zero overlap.
         const {
             assert!(GROUP_CHEVRON_X + GROUP_CHEVRON_SIZE + 2.0 <= GROUP_EXPANDED_DOT_X);
@@ -2586,7 +2617,7 @@ mod tests {
         );
         assert!(
             (chevron_rect.x + chevron_rect.w * 0.5 - RAIL_ICON_SPINE_X).abs() < 0.01,
-            "expanded group chevron must stay centered on x=24 spine"
+            "expanded group chevron must stay centered on x=20 spine"
         );
         let dot_rect = Rect::new(
             e_header.x + GROUP_EXPANDED_DOT_X,
@@ -2626,7 +2657,7 @@ mod tests {
             "group colored dot must be visibly painted beside the chevron"
         );
 
-        // 2. Collapsed 48px group badge: dark surface tint background (NOT solid group_color),
+        // 2. Collapsed 40px group badge: dark surface tint background (NOT solid group_color),
         //    with a clearly contrasting saturated group_color dot and bright count text.
         let c_cap = Rc::new(RefCell::new(Captured::default()));
         let (c_target, _c_ctx) =

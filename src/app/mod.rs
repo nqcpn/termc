@@ -191,10 +191,10 @@ struct WindowState {
     /// True while any menu hosted by the EXPANDED (hover-peek overlay) rail — tab/group
     /// right-click context menus, the launcher dropdown, or any nested submenu — is open;
     /// keeps hover-peek expanded so the menu host stays mounted while the pointer is on
-    /// menu/submenu items outside the 220px rail band.
+    /// menu/submenu items outside the 200px rail band.
     vertical_rail_expanded_menu_open: bool,
     /// Suppresses immediate hover-peek right after clicking Collapse until the pointer leaves
-    /// the collapsed 48px rail (kept so the collapse click does not instantly re-expand peek).
+    /// the collapsed 40px rail (kept so the collapse click does not instantly re-expand peek).
     vertical_rail_peek_suppressed: bool,
     viewport: ViewportState,
     overlays: OverlayState,
@@ -209,6 +209,14 @@ struct WindowState {
     vertical_rail_launcher_button_rect: Option<Rect>,
     #[cfg(test)]
     settings_button_rect: Rect,
+    #[cfg(test)]
+    vertical_rail_new_tab_button_rect: Option<Rect>,
+    #[cfg(test)]
+    vertical_rail_toggle_button_rect: Option<Rect>,
+    #[cfg(test)]
+    titlebar_toggle_slot_rect: Option<Rect>,
+    #[cfg(test)]
+    titlebar_toggle_button_rect: Option<Rect>,
     /// Exact pointer coordinates captured on mouse-down over a tab so
     /// single-tab window drags preserve the grab offset cleanly.
     pending_tab_grab: Option<(TabId, (f32, f32))>,
@@ -245,6 +253,14 @@ impl WindowState {
             vertical_rail_launcher_button_rect: None,
             #[cfg(test)]
             settings_button_rect: Rect::default(),
+            #[cfg(test)]
+            vertical_rail_new_tab_button_rect: None,
+            #[cfg(test)]
+            vertical_rail_toggle_button_rect: None,
+            #[cfg(test)]
+            titlebar_toggle_slot_rect: None,
+            #[cfg(test)]
+            titlebar_toggle_button_rect: None,
             pending_tab_grab: None,
             geometry: WindowGeometry::default(),
             notifications: NotificationCenter::new(),
@@ -1535,13 +1551,28 @@ mod tests {
         let expanded_rect = app.window.vertical_rail_rect.expect("vertical rail rect");
         assert!(
             (expanded_rect.w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5,
-            "expanded rail should be ~220px, got {}",
+            "expanded rail should be ~200px, got {}",
             expanded_rect.w
         );
         assert_eq!(app.window.tab_strip_rects.len(), 2);
+        let tb_slot = app
+            .window
+            .titlebar_toggle_slot_rect
+            .expect("titlebar toggle slot");
+        let tb_btn = app
+            .window
+            .titlebar_toggle_button_rect
+            .expect("titlebar toggle btn");
+        let rail_btn = app
+            .window
+            .vertical_rail_toggle_button_rect
+            .expect("rail toggle btn");
+        assert!((tb_slot.w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 0.01);
+        assert!((tb_btn.x - 4.0).abs() < 0.01 && (tb_btn.w - 32.0).abs() < 0.01);
+        assert!((tb_btn.x - rail_btn.x).abs() < 0.01 && (tb_btn.w - rail_btn.w).abs() < 0.01);
 
-        // Click the Collapse Rail button at the top-left of the vertical rail (x=22, y=TITLEBAR_HEIGHT+18).
-        ctx.input.pointer = Some((22.0, TITLEBAR_HEIGHT + 18.0));
+        // Click the Collapse Rail button at the top-left of the vertical rail (x=20, y=TITLEBAR_HEIGHT+18).
+        ctx.input.pointer = Some((20.0, TITLEBAR_HEIGHT + 18.0));
         ctx.input.pressed = true;
         ctx.input.down = true;
         ctx.frame(&mut target, &mut app);
@@ -1557,11 +1588,34 @@ mod tests {
         let collapsed_rect = app.window.vertical_rail_rect.expect("collapsed rail rect");
         assert!(
             (collapsed_rect.w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5,
-            "collapsed rail should be ~48px, got {}",
+            "collapsed rail should be ~40px, got {}",
             collapsed_rect.w
         );
+        // Verify top-left titlebar toggle slot & button align identically with collapsed rail
+        // column (40px slot; 32px button/cards at x=4..36, center x=20px).
+        let tb_slot = app.window.titlebar_toggle_slot_rect.unwrap();
+        let tb_btn = app.window.titlebar_toggle_button_rect.unwrap();
+        let rail_btn = app.window.vertical_rail_toggle_button_rect.unwrap();
+        let plus_btn = app.window.vertical_rail_new_tab_button_rect.unwrap();
+        let picker_btn = app.window.vertical_rail_launcher_button_rect.unwrap();
+        assert!((tb_slot.w - collapsed_rect.w).abs() < 0.01);
+        for r in [
+            tb_btn,
+            rail_btn,
+            app.window.tab_strip_rects[0].1,
+            plus_btn,
+            picker_btn,
+        ] {
+            assert!((r.x - 4.0).abs() < 0.01, "rect {r:?} x != 4.0");
+            assert!((r.w - 32.0).abs() < 0.01, "rect {r:?} w != 32.0");
+            assert!((r.right() - 36.0).abs() < 0.01, "rect {r:?} right != 36.0");
+            assert!(
+                (r.x + r.w * 0.5 - 20.0).abs() < 0.01,
+                "rect {r:?} center != 20.0"
+            );
+        }
 
-        // Move pointer into terminal area to clear hover-peek suppression, then hover collapsed rail -> peeks to 220px.
+        // Move pointer into terminal area to clear hover-peek suppression, then hover collapsed rail -> peeks to 200px.
         ctx.input.pointer = Some((500.0, 200.0));
         ctx.frame(&mut target, &mut app);
         assert!(!app.window.vertical_rail_hover_peek);
@@ -1573,11 +1627,11 @@ mod tests {
         let peek_rect = app.window.vertical_rail_rect.expect("peek rail rect");
         assert!(
             (peek_rect.w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5,
-            "hover-peek overlay should expand to ~220px, got {}",
+            "hover-peek overlay should expand to ~200px, got {}",
             peek_rect.w
         );
 
-        // Move pointer back out -> returns immediately to 48px compact icon rail.
+        // Move pointer back out -> returns immediately to 40px compact icon rail.
         ctx.input.pointer = Some((400.0, 150.0));
         ctx.frame(&mut target, &mut app);
         assert!(!app.window.vertical_rail_hover_peek);
@@ -1607,8 +1661,8 @@ mod tests {
     #[test]
     fn offscreen_collapse_then_immediate_hover_on_collapsed_rail_peeks_without_delay() {
         // Regression: after clicking Collapse, moving the pointer anywhere inside the old
-        // 220px band (e.g. x~190) must count as leaving the 48px collapsed rail so that
-        // immediately hovering the 48px rail again re-expands hover-peek on the very next
+        // 200px band (e.g. x~190) must count as leaving the 40px collapsed rail so that
+        // immediately hovering the 40px rail again re-expands hover-peek on the very next
         // frame, with no multi-second (or any) delay.
         let mut app = TermcApp::new();
         app.window.initialized = true;
@@ -1644,7 +1698,7 @@ mod tests {
         );
 
         // Click the Collapse button at the top-left of the rail (x=22, y=TITLEBAR_HEIGHT+18):
-        // the rail must collapse to 48px and must not flicker back open on the same/next frame
+        // the rail must collapse to 40px and must not flicker back open on the same/next frame
         // while the pointer is still over the collapse button.
         ctx.input.pointer = Some((22.0, TITLEBAR_HEIGHT + 18.0));
         ctx.frame(&mut target, &mut app);
@@ -1663,7 +1717,7 @@ mod tests {
         let collapsed_w = app.window.vertical_rail_rect.unwrap().w;
         assert!(
             (collapsed_w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5,
-            "collapsed rail should be ~48px, got {collapsed_w}"
+            "collapsed rail should be ~40px, got {collapsed_w}"
         );
 
         // Stay over the collapsed rail without leaving it -> still no peek (no flicker).
@@ -1672,29 +1726,29 @@ mod tests {
         assert!(!app.window.vertical_rail_hover_peek);
         assert!(app.window.vertical_rail_peek_suppressed);
 
-        // Move right of the 48px rail but inside the old 220px expanded band (e.g. x~190):
+        // Move right of the 40px rail but inside the old 200px expanded band (e.g. x~190):
         // this must lift the post-collapse suppression.
         ctx.input.pointer = Some((190.0, 150.0));
         ctx.frame(&mut target, &mut app);
         assert!(!app.window.vertical_rail_hover_peek);
         assert!(
             !app.window.vertical_rail_peek_suppressed,
-            "moving out of the 48px collapsed rail must re-arm hover-peek"
+            "moving out of the 40px collapsed rail must re-arm hover-peek"
         );
         assert!(
             (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 1.5
         );
 
-        // Move left onto the 48px collapsed rail -> hover-peek expands on that very frame.
+        // Move left onto the 40px collapsed rail -> hover-peek expands on that very frame.
         ctx.input.pointer = Some((20.0, 150.0));
         ctx.frame(&mut target, &mut app);
         assert!(
             app.window.vertical_rail_hover_peek,
-            "hovering the 48px collapsed rail after collapse must expand hover-peek immediately"
+            "hovering the 40px collapsed rail after collapse must expand hover-peek immediately"
         );
         assert!(
             (app.window.vertical_rail_rect.unwrap().w - VERTICAL_RAIL_EXPANDED_WIDTH).abs() < 1.5,
-            "hover-peek overlay should be ~220px"
+            "hover-peek overlay should be ~200px"
         );
 
         // Moving back out onto the terminal collapses peek again immediately.
@@ -1959,7 +2013,7 @@ mod tests {
             Context::new(Theme::dark().with_motion_effect(cpui::MotionEffect::Popup, false));
         ctx.frame(&mut target, &mut app);
 
-        // 1. Hover into the collapsed 48px rail -> hover-peek expands to 220px.
+        // 1. Hover into the collapsed 40px rail -> hover-peek expands to 200px.
         ctx.input.pointer = Some((20.0, 150.0));
         ctx.frame(&mut target, &mut app);
         ctx.frame(&mut target, &mut app);
@@ -2038,7 +2092,7 @@ mod tests {
         let submenu_pt = submenu_pt.expect("expected SSH group level-2 submenu to open past x=220");
         assert!(
             submenu_pt.0 > crate::ui::titlebar::VERTICAL_RAIL_EXPANDED_WIDTH,
-            "submenu point {submenu_pt:?} must lie outside the 220px rail"
+            "submenu point {submenu_pt:?} must lie outside the 200px rail"
         );
         let snap_with_submenu = target.snapshot().pixels.clone();
 
@@ -2060,7 +2114,7 @@ mod tests {
                 - crate::ui::titlebar::VERTICAL_RAIL_EXPANDED_WIDTH)
                 .abs()
                 < 1.0,
-            "rail width must remain expanded (220px)"
+            "rail width must remain expanded (200px)"
         );
         // Verify pixels inside the level-2 submenu at x > 220 are still rendered (not collapsed).
         let snap_hover_submenu = target.snapshot();
@@ -2084,7 +2138,7 @@ mod tests {
         assert!(app.window.vertical_rail_expanded_menu_open);
         assert!(app.window.vertical_rail_hover_peek);
 
-        // Press Escape a second time: closes level-1 dropdown and collapses peek back to 48px.
+        // Press Escape a second time: closes level-1 dropdown and collapses peek back to 40px.
         ctx.input.push_key(Key::Escape);
         ctx.frame(&mut target, &mut app);
         ctx.frame(&mut target, &mut app);

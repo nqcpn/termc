@@ -343,7 +343,7 @@ impl TermcApp {
         }
         // Keep the hover-peek rail (and therefore the menu host containing any open
         // launcher dropdown, tab/group right-click context menu, or nested submenu) alive
-        // while the pointer moves onto menu/submenu items outside the 220px rail.
+        // while the pointer moves onto menu/submenu items outside the 200px rail.
         // Only menus opened from the expanded (peek overlay) render need this: collapsing
         // to the inline compact rail would unmount the overlay and close the menu.
         if self.window.vertical_rail_expanded_menu_open {
@@ -363,8 +363,8 @@ impl TermcApp {
 
         if self.window.vertical_rail_peek_suppressed {
             // The collapse click happens on the collapse button, which sits inside the
-            // collapsed 48px rail. Only lift the suppression once the pointer has left the
-            // collapsed rail region; moving right of it within the old 220px band counts.
+            // collapsed 40px rail. Only lift the suppression once the pointer has left the
+            // collapsed rail region; moving right of it within the old 200px band counts.
             if !over_collapsed_rail {
                 self.window.vertical_rail_peek_suppressed = false;
             }
@@ -427,6 +427,11 @@ impl TermcApp {
             self.window.group_header_rects = out.group_rects;
             self.window.pending_tab_grab = out.pending_tab_grab;
         }
+        #[cfg(test)]
+        {
+            self.window.titlebar_toggle_slot_rect = Some(out.vertical_toggle_slot_rect);
+            self.window.titlebar_toggle_button_rect = Some(out.vertical_toggle_button_rect);
+        }
 
         self.handle_titlebar_actions(out.actions, ui);
     }
@@ -471,6 +476,8 @@ impl TermcApp {
         #[cfg(test)]
         {
             self.window.vertical_rail_launcher_button_rect = out.launcher_button_rect;
+            self.window.vertical_rail_new_tab_button_rect = out.new_tab_button_rect;
+            self.window.vertical_rail_toggle_button_rect = Some(out.toggle_button_rect);
         }
         let prev_expanded_menu_open = self.window.vertical_rail_expanded_menu_open;
         self.window.vertical_rail_expanded_menu_open = out.context_menu_open && expanded_display;

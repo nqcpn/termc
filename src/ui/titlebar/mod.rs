@@ -148,6 +148,12 @@ pub struct TitlebarOutput {
     pub pending_tab_grab: Option<(TabId, (f32, f32))>,
     #[cfg(test)]
     pub settings_button_rect: Rect,
+    /// Screen-space rect of the top-left vertical/horizontal tabs toggle slot.
+    #[allow(dead_code)]
+    pub vertical_toggle_slot_rect: Rect,
+    /// Screen-space rect of the top-left vertical/horizontal tabs toggle button.
+    #[allow(dead_code)]
+    pub vertical_toggle_button_rect: Rect,
 }
 
 /// Compute `(tab_width, tab_strip_width)` so tabs shrink gracefully as more are
@@ -198,6 +204,8 @@ pub fn render_titlebar(
     let mut pending_tab_grab = drag_ctx.pending_tab_grab;
     let mut settings_button_rect = Rect::default();
     let mut popup_trigger_hovered = false;
+    let mut vertical_toggle_slot_rect = Rect::default();
+    let mut vertical_toggle_button_rect = Rect::default();
     let is_maximized = ui.window_maximized();
     let window_size = ui.window_size();
     let window_w = window_size.0;
@@ -269,12 +277,20 @@ pub fn render_titlebar(
         .drag_window()
         .children(|ui| {
             // Top-left Edge-style Vertical / Horizontal Tabs toggle button.
-            ui.row()
-                .w(BRAND_WIDTH)
+            // In vertical tabs mode, match the 40px collapsed vertical rail column (39px
+            // inner + 1px hairline) with the 32px button at x=4..36 centered on x=20.0.
+            // In horizontal tabs mode, keep the compact 36px slot with 28x26 button.
+            let toggle_slot_w = if vertical_tabs {
+                VERTICAL_RAIL_COLLAPSED_WIDTH
+            } else {
+                BRAND_WIDTH
+            };
+            let (_, slot_resp) = ui
+                .row()
+                .w(toggle_slot_w)
                 .h_fill()
-                .justify_center()
                 .items_center()
-                .children(|ui| {
+                .children_with_response(|ui| {
                     let (icon, tip, aria) = if vertical_tabs {
                         (
                             IconName::Sidebar,
@@ -288,49 +304,84 @@ pub fn render_titlebar(
                             "Switch to Vertical Tabs",
                         )
                     };
-                    let toggle_resp = ui.canvas(28, 26).aria_label(aria).paint(|p| {
-                        let (w, h) = p.size();
-                        let hovered = p.response().hovered();
-                        if vertical_tabs {
-                            let bg = if hovered {
-                                ChromeColors::TAB_ACCENT.alpha(0.26)
+                    let mut paint_toggle_btn = |ui: &mut Ui<'_>, btn_w: u32| -> cpui::Response {
+                        let resp = ui.canvas(btn_w, 26).aria_label(aria).paint(|p| {
+                            let (w, h) = p.size();
+                            let hovered = p.response().hovered();
+                            if vertical_tabs {
+                                let bg = if hovered {
+                                    ChromeColors::TAB_ACCENT.alpha(0.26)
+                                } else {
+                                    ChromeColors::TAB_ACCENT.alpha(0.14)
+                                };
+                                p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, bg);
+                            } else if hovered {
+                                p.rounded(
+                                    Rect::new(0.0, 0.0, w, h),
+                                    5.0,
+                                    ChromeColors::WINDOW_BTN_HOVER,
+                                );
+                            }
+                            let icon_color = if vertical_tabs {
+                                ChromeColors::TAB_ACCENT
+                            } else if hovered {
+                                ChromeColors::TEXT_PRIMARY
                             } else {
-                                ChromeColors::TAB_ACCENT.alpha(0.14)
+                                ChromeColors::TEXT_MUTED
                             };
-                            p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, bg);
-                        } else if hovered {
-                            p.rounded(
-                                Rect::new(0.0, 0.0, w, h),
-                                5.0,
-                                ChromeColors::WINDOW_BTN_HOVER,
+                            p.icon(
+                                icon,
+                                Rect::new((w - 15.0) * 0.5, (h - 15.0) * 0.5, 15.0, 15.0),
+                                icon_color,
                             );
+                        });
+                        ui.tooltip(&resp, tip);
+                        if resp.clicked() {
+                            actions.push(TitlebarAction::ToggleVerticalTabs);
                         }
-                        let icon_color = if vertical_tabs {
-                            ChromeColors::TAB_ACCENT
-                        } else if hovered {
-                            ChromeColors::TEXT_PRIMARY
-                        } else {
-                            ChromeColors::TEXT_MUTED
-                        };
-                        p.icon(
-                            icon,
-                            Rect::new((w - 15.0) * 0.5, (h - 15.0) * 0.5, 15.0, 15.0),
-                            icon_color,
-                        );
-                    });
-                    ui.tooltip(&toggle_resp, tip);
-                    if toggle_resp.clicked() {
-                        actions.push(TitlebarAction::ToggleVerticalTabs);
+                        resp
+                    };
+
+                    if vertical_tabs {
+                        ui.row()
+                            .w_fill()
+                            .h_fill()
+                            .pl(vertical_rail::RAIL_HEADER_PADDING_X)
+                            .items_center()
+                            .children(|ui| {
+                                let resp =
+                                    paint_toggle_btn(ui, vertical_rail::RAIL_TOGGLE_BTN_W as u32);
+                                vertical_toggle_button_rect = resp.rect();
+                            });
+                        ui.row()
+                            .w(1)
+                            .h(18)
+                            .bg(ChromeColors::BORDER.alpha(0.55))
+                            .children(|_| {});
+                    } else {
+                        ui.row()
+                            .w_fill()
+                            .h_fill()
+                            .justify_center()
+                            .items_center()
+                            .children(|ui| {
+                                let resp = paint_toggle_btn(ui, 28);
+                                vertical_toggle_button_rect = resp.rect();
+                            });
                     }
                 });
+            vertical_toggle_slot_rect = slot_resp.rect();
 
             if vertical_tabs {
                 // Compact vertical-mode titlebar: active tab title (draggable) + [Profiles] [SFTP].
+                // 10px left padding aligns the active tab title text cleanly with the terminal
+                // viewport's left text column (`TERMINAL_PADDING_X = 10.0` at x=40+10=50).
                 let active_tab = tabs.iter().find(|t| t.active);
                 ui.row()
                     .w_fill()
                     .h_fill()
-                    .px(6)
+                    .pl(10)
+                    .pr(6)
                     .gap(8)
                     .items_center()
                     .children(|ui| {
@@ -748,6 +799,8 @@ pub fn render_titlebar(
         pending_tab_grab,
         #[cfg(test)]
         settings_button_rect,
+        vertical_toggle_slot_rect,
+        vertical_toggle_button_rect,
     }
 }
 
@@ -972,6 +1025,8 @@ mod tests {
             vertical_tabs: bool,
             shell: ShellProfile,
             actions: Vec<TitlebarAction>,
+            toggle_slot_rect: Rect,
+            toggle_button_rect: Rect,
         }
 
         impl App for ToggleHarness {
@@ -991,6 +1046,8 @@ mod tests {
                         &self.shell,
                         &[],
                     );
+                    self.toggle_slot_rect = out.vertical_toggle_slot_rect;
+                    self.toggle_button_rect = out.vertical_toggle_button_rect;
                     for a in out.actions {
                         if matches!(a, TitlebarAction::ToggleVerticalTabs) {
                             self.vertical_tabs = !self.vertical_tabs;
@@ -1013,11 +1070,15 @@ mod tests {
             vertical_tabs: false,
             shell,
             actions: Vec::new(),
+            toggle_slot_rect: Rect::default(),
+            toggle_button_rect: Rect::default(),
         };
         let mut target = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
         let mut ctx = Context::new(Theme::dark());
         ctx.frame(&mut target, &mut app);
         assert!(!app.vertical_tabs);
+        assert!((app.toggle_slot_rect.w - BRAND_WIDTH).abs() < 0.01);
+        assert!((app.toggle_button_rect.w - 28.0).abs() < 0.01);
 
         // Click top-left toggle button (centered inside BRAND_WIDTH = 36, height = 38).
         ctx.input.pointer = Some((18.0, 19.0));
@@ -1029,7 +1090,28 @@ mod tests {
         ctx.input.down = false;
         ctx.frame(&mut target, &mut app);
         ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
         assert!(app.vertical_tabs);
+        // In vertical mode, the left slot matches VERTICAL_RAIL_COLLAPSED_WIDTH (40px)
+        // and the toggle button matches the 32px rail column (x=4..36, center x=20px).
+        assert!(
+            (app.toggle_slot_rect.x - 0.0).abs() < 0.01
+                && (app.toggle_slot_rect.w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 0.01,
+            "vertical titlebar toggle slot {:?} must match collapsed rail width {}",
+            app.toggle_slot_rect,
+            VERTICAL_RAIL_COLLAPSED_WIDTH
+        );
+        assert!(
+            (app.toggle_button_rect.x - 4.0).abs() < 0.01
+                && (app.toggle_button_rect.w - 32.0).abs() < 0.01
+                && (app.toggle_button_rect.right() - 36.0).abs() < 0.01
+                && (app.toggle_button_rect.x + app.toggle_button_rect.w * 0.5
+                    - vertical_rail::RAIL_ICON_SPINE_X)
+                    .abs()
+                    < 0.01,
+            "vertical titlebar toggle button {:?} must align to x=4..36, center=20",
+            app.toggle_button_rect
+        );
 
         // Click again to switch back to horizontal mode.
         ctx.input.pressed = true;
@@ -1040,7 +1122,10 @@ mod tests {
         ctx.input.down = false;
         ctx.frame(&mut target, &mut app);
         ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
         assert!(!app.vertical_tabs);
+        assert!((app.toggle_slot_rect.w - BRAND_WIDTH).abs() < 0.01);
+        assert!((app.toggle_button_rect.w - 28.0).abs() < 0.01);
     }
 
     #[test]
