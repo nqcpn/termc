@@ -119,7 +119,6 @@ pub(super) struct CrossWindowHover {
 struct WindowState {
     window_number: u64,
     tabs: TabManager,
-    sftp_open: bool,
     sftp_states: HashMap<PaneId, PaneSftpState>,
     spawn_error: Option<String>,
     palette: TerminalPalette,
@@ -168,7 +167,6 @@ impl WindowState {
         Self {
             window_number,
             tabs: TabManager::new(),
-            sftp_open: false,
             sftp_states: HashMap::new(),
             spawn_error: None,
             palette: TerminalPalette::default(),
@@ -318,11 +316,21 @@ impl TermcApp {
     }
 
     fn active_sftp_modal_open(&self) -> bool {
-        self.window
-            .tabs
-            .active_pane()
-            .and_then(|p| self.window.sftp_states.get(&p.id))
-            .is_some_and(PaneSftpState::has_open_modal)
+        self.window.tabs.active_tab_sftp_open()
+            && self
+                .window
+                .tabs
+                .active_pane()
+                .and_then(|p| self.window.sftp_states.get(&p.id))
+                .is_some_and(PaneSftpState::has_open_modal)
+    }
+
+    pub(super) fn toggle_active_tab_sftp(&mut self) {
+        if let Some(is_open) = self.window.tabs.toggle_active_tab_sftp()
+            && !is_open
+        {
+            self.window.viewport.request_focus();
+        }
     }
 
     fn has_modal_input_capture(&self) -> bool {
@@ -625,8 +633,8 @@ mod tests {
             GridSize::new(80, 24),
             Box::new(DummyBackend),
         );
-        app.window.tabs.add_ssh_tab(profile, term);
-        app.window.sftp_open = true;
+        let ssh_tab = app.window.tabs.add_ssh_tab(profile, term);
+        assert!(app.window.tabs.set_tab_sftp_open(ssh_tab, true));
         app.window.viewport.pending_focus_terminal = true;
         ctx.frame(&mut target, &mut app);
         assert!(
@@ -653,7 +661,8 @@ mod tests {
         // Close SFTP sidebar via Ctrl+Shift+E: focus must return to terminal.
         ctx.input.push_shortcut(Shortcut::command('e').shift());
         ctx.frame(&mut target, &mut app);
-        assert!(!app.window.sftp_open);
+        assert!(!app.window.tabs.active_tab_sftp_open());
+        assert!(!app.window.tabs.tab_sftp_open(ssh_tab));
         assert!(
             app.window.viewport.terminal_focused,
             "closing SFTP sidebar should restore terminal focus"
@@ -925,7 +934,7 @@ mod tests {
             ..Default::default()
         };
         app.window.sftp_states.insert(pane_b, sftp_b);
-        app.window.sftp_open = true;
+        assert!(app.window.tabs.set_tab_sftp_open(tab_b, true));
 
         let mut target_main = Offscreen::new(1100.0, 700.0, 1.0).expect("main target");
         let mut ctx_main = Context::new(Theme::dark());
@@ -1021,7 +1030,7 @@ mod tests {
             Some(TabColor::Red)
         );
         assert_eq!(app.window.font_size, 16.0);
-        assert!(app.window.sftp_open);
+        assert!(app.window.tabs.active_tab_sftp_open());
         let new_pane_b = app.window.tabs.active_pane().unwrap().id;
         assert_eq!(
             app.window
@@ -1188,7 +1197,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        app.window.sftp_open = true;
+        assert!(app.window.tabs.set_tab_sftp_open(tab_b, true));
 
         // Window 2 at (900, 0) size (800, 600): Tab C + Tab D.
         let win2 = Window::named(("termc-window", 2u64));
@@ -1286,7 +1295,7 @@ mod tests {
             app.window.tabs.active_tab().unwrap().color,
             Some(TabColor::Green)
         );
-        assert!(app.window.sftp_open);
+        assert!(app.window.tabs.active_tab_sftp_open());
         let merged_pane_b = app.window.tabs.active_pane().unwrap().id;
         assert_eq!(
             app.window
@@ -3142,5 +3151,454 @@ mod tests {
             assert_eq!(cg1.load(Ordering::SeqCst), 1);
             assert_eq!(cu1.load(Ordering::SeqCst), 1);
         }
+    }
+
+    fn make_test_ssh_profile(id: &str, host: &str) -> SshProfile {
+        SshProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            group: None,
+            host: host.to_string(),
+            port: 22,
+            username: "deploy".to_string(),
+            auth: SshAuthMethod::Password,
+            keepalive_secs: 30,
+        }
+    }
+
+    #[test]
+    fn offscreen_per_tab_sftp_toggle_is_independent_and_preserves_across_local_tab_switch() {
+        use std::sync::atomic::Ordering;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let (b_local, c_local, _) = TrackingBackend::new();
+        let (b_ssh_a, c_ssh_a, _) = TrackingBackend::new();
+        let (b_ssh_b, c_ssh_b, _) = TrackingBackend::new();
+
+        let tab_local = app.window.tabs.add_tab(
+            shell,
+            TerminalState::new("Local".to_string(), GridSize::new(80, 24), b_local),
+        );
+        let tab_ssh_a = app.window.tabs.add_ssh_tab(
+            make_test_ssh_profile("ssh-a", "10.0.0.1"),
+            TerminalState::new("SSH A".to_string(), GridSize::new(80, 24), b_ssh_a),
+        );
+        let tab_ssh_b = app.window.tabs.add_ssh_tab(
+            make_test_ssh_profile("ssh-b", "10.0.0.2"),
+            TerminalState::new("SSH B".to_string(), GridSize::new(80, 24), b_ssh_b),
+        );
+
+        // Every new tab defaults to sftp_open == false.
+        assert!(!app.window.tabs.tab_sftp_open(tab_local));
+        assert!(!app.window.tabs.tab_sftp_open(tab_ssh_a));
+        assert!(!app.window.tabs.tab_sftp_open(tab_ssh_b));
+        assert!(!app.window.tabs.active_tab_sftp_open());
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        let full_cols = app.window.tabs.active_pane().unwrap().terminal.size().cols;
+
+        let click_at =
+            |ctx: &mut Context, target: &mut Offscreen, app: &mut TermcApp, x: f32, y: f32| {
+                ctx.input.pointer = Some((x, y));
+                ctx.input.pressed = true;
+                ctx.input.down = true;
+                ctx.frame(target, app);
+                ctx.input.pressed = false;
+                ctx.input.released = true;
+                ctx.input.down = false;
+                ctx.frame(target, app);
+                ctx.input.released = false;
+                ctx.frame(target, app);
+            };
+
+        let titlebar_sftp_has_accent = |snap: &cpui::Snapshot| -> bool {
+            // In 1100px vertical-tabs mode, compact [SFTP] button sits at x=904..962, y=6..32.
+            for y in 6..32usize {
+                for x in 904..962usize {
+                    let px = snap.pixels[y * snap.width as usize + x];
+                    let r = ((px >> 16) & 0xff) as i32;
+                    let g = ((px >> 8) & 0xff) as i32;
+                    let b = (px & 0xff) as i32;
+                    if (r - 0x61).abs() <= 20 && (g - 0xaf).abs() <= 20 && (b - 0xef).abs() <= 20 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        // Select SSH Tab A and toggle SFTP open via titlebar [SFTP] button (center ~(933, 19)).
+        assert!(app.window.tabs.select_tab(tab_ssh_a));
+        app.window.viewport.on_tab_switched();
+        ctx.frame(&mut target, &mut app);
+        assert!(!titlebar_sftp_has_accent(target.snapshot()));
+
+        click_at(&mut ctx, &mut target, &mut app, 933.0, 19.0);
+        assert!(app.window.tabs.tab_sftp_open(tab_ssh_a));
+        assert!(app.window.tabs.active_tab_sftp_open());
+        assert!(!app.window.tabs.tab_sftp_open(tab_ssh_b));
+        assert!(!app.window.tabs.tab_sftp_open(tab_local));
+        assert!(titlebar_sftp_has_accent(target.snapshot()));
+        let sftp_open_cols = app.window.tabs.active_pane().unwrap().terminal.size().cols;
+        assert!(
+            sftp_open_cols < full_cols,
+            "rendering SFTP sidebar must narrow terminal viewport ({sftp_open_cols} < {full_cols})"
+        );
+
+        // Clicking inside Tab A's SFTP sidebar blurs terminal.
+        click_at(&mut ctx, &mut target, &mut app, 950.0, 200.0);
+        assert!(
+            !app.window.viewport.terminal_focused,
+            "clicking Tab A's open SFTP sidebar must blur terminal"
+        );
+
+        // Switch to SSH Tab B via Ctrl+Tab: Tab B's SFTP must stay closed, sidebar hides,
+        // titlebar highlight clears, and Tab B's terminal gets focus.
+        ctx.input.push_shortcut(Shortcut::new(Key::Tab).ctrl());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.window.tabs.active_tab().unwrap().id, tab_ssh_b);
+        assert!(!app.window.tabs.active_tab_sftp_open());
+        assert!(!app.window.tabs.tab_sftp_open(tab_ssh_b));
+        assert!(app.window.tabs.tab_sftp_open(tab_ssh_a));
+        assert!(!titlebar_sftp_has_accent(target.snapshot()));
+        assert_eq!(
+            app.window.tabs.active_pane().unwrap().terminal.size().cols,
+            full_cols
+        );
+        assert!(
+            app.window.viewport.terminal_focused,
+            "switching to Tab B (SFTP closed) must focus Tab B's terminal"
+        );
+
+        // Clicking at (950, 200) on Tab B hits the terminal (not a sidebar), keeping focus.
+        click_at(&mut ctx, &mut target, &mut app, 950.0, 200.0);
+        assert!(app.window.viewport.terminal_focused);
+
+        // Toggle Tab B's SFTP open via Ctrl+Shift+E, then close it again: Tab A stays open.
+        ctx.input.push_shortcut(Shortcut::command('e').shift());
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.tabs.tab_sftp_open(tab_ssh_b));
+        assert!(app.window.tabs.tab_sftp_open(tab_ssh_a));
+        assert!(titlebar_sftp_has_accent(target.snapshot()));
+
+        ctx.input.push_shortcut(Shortcut::command('e').shift());
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.tabs.tab_sftp_open(tab_ssh_b));
+        assert!(app.window.tabs.tab_sftp_open(tab_ssh_a));
+
+        // Switch from SSH Tab A (SFTP open) -> Local tab: hides SFTP cleanly without clearing Tab A.
+        assert!(app.window.tabs.select_tab(tab_ssh_a));
+        app.window.viewport.on_tab_switched();
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.tabs.active_tab_sftp_open());
+        assert!(titlebar_sftp_has_accent(target.snapshot()));
+
+        ctx.input.push_shortcut(Shortcut::new('1').ctrl());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.window.tabs.active_tab().unwrap().id, tab_local);
+        assert!(!app.window.tabs.active_tab_sftp_open());
+        assert!(app.window.tabs.tab_sftp_open(tab_ssh_a));
+        assert!(!titlebar_sftp_has_accent(target.snapshot()));
+        assert_eq!(
+            app.window.tabs.active_pane().unwrap().terminal.size().cols,
+            full_cols
+        );
+
+        // Both titlebar [SFTP] click and Ctrl+Shift+E on a Local tab are no-ops.
+        click_at(&mut ctx, &mut target, &mut app, 933.0, 19.0);
+        ctx.input.push_shortcut(Shortcut::command('e').shift());
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.tabs.tab_sftp_open(tab_local));
+        assert!(!app.window.tabs.active_tab_sftp_open());
+        assert!(app.window.tabs.tab_sftp_open(tab_ssh_a));
+
+        // Switching back to SSH Tab A (Ctrl+2) restores its SFTP sidebar immediately.
+        ctx.input.push_shortcut(Shortcut::new('2').ctrl());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.window.tabs.active_tab().unwrap().id, tab_ssh_a);
+        assert!(app.window.tabs.active_tab_sftp_open());
+        assert!(titlebar_sftp_has_accent(target.snapshot()));
+        assert_eq!(
+            app.window.tabs.active_pane().unwrap().terminal.size().cols,
+            sftp_open_cols
+        );
+
+        // Blur inside Tab A's SFTP sidebar, then close via titlebar [SFTP] button -> focus returns.
+        click_at(&mut ctx, &mut target, &mut app, 950.0, 200.0);
+        assert!(!app.window.viewport.terminal_focused);
+        click_at(&mut ctx, &mut target, &mut app, 933.0, 19.0);
+        assert!(!app.window.tabs.tab_sftp_open(tab_ssh_a));
+        assert!(
+            app.window.viewport.terminal_focused,
+            "closing SFTP via titlebar button should restore terminal focus"
+        );
+
+        assert!(app.close_requested(Window::MAIN));
+        assert_eq!(c_local.load(Ordering::SeqCst), 1);
+        assert_eq!(c_ssh_a.load(Ordering::SeqCst), 1);
+        assert_eq!(c_ssh_b.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn offscreen_sftp_per_tab_state_preserved_across_detach_merge_and_cleaned_on_close() {
+        use std::sync::atomic::Ordering;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        // Window 1 (MAIN): Local L, SSH A (SFTP open, /opt/a), SSH B (SFTP closed, /opt/b), SSH C (SFTP open, /opt/c).
+        let (bl, cl, _) = TrackingBackend::new();
+        let (ba, ca, _) = TrackingBackend::new();
+        let (bb, cb, _) = TrackingBackend::new();
+        let (bc, cc, _) = TrackingBackend::new();
+
+        let _tab_l = app.window.tabs.add_tab(
+            shell.clone(),
+            TerminalState::new("Local".to_string(), GridSize::new(80, 24), bl),
+        );
+        let tab_a = app.window.tabs.add_ssh_tab(
+            make_test_ssh_profile("ssh-a", "10.0.1.1"),
+            TerminalState::new("SSH A".to_string(), GridSize::new(80, 24), ba),
+        );
+        let pane_a = app.window.tabs.active_pane().unwrap().id;
+        app.window.sftp_states.insert(
+            pane_a,
+            PaneSftpState {
+                current_dir: "/opt/a".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(app.window.tabs.set_tab_sftp_open(tab_a, true));
+
+        let tab_b = app.window.tabs.add_ssh_tab(
+            make_test_ssh_profile("ssh-b", "10.0.1.2"),
+            TerminalState::new("SSH B".to_string(), GridSize::new(80, 24), bb),
+        );
+        let pane_b = app.window.tabs.active_pane().unwrap().id;
+        app.window.sftp_states.insert(
+            pane_b,
+            PaneSftpState {
+                current_dir: "/opt/b".to_string(),
+                ..Default::default()
+            },
+        );
+        // tab_b stays sftp_open == false.
+
+        let tab_c = app.window.tabs.add_ssh_tab(
+            make_test_ssh_profile("ssh-c", "10.0.1.3"),
+            TerminalState::new("SSH C".to_string(), GridSize::new(80, 24), bc),
+        );
+        let pane_c = app.window.tabs.active_pane().unwrap().id;
+        app.window.sftp_states.insert(
+            pane_c,
+            PaneSftpState {
+                current_dir: "/opt/c".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(app.window.tabs.set_tab_sftp_open(tab_c, true));
+
+        // Window 2: SSH D (SFTP closed, /opt/d).
+        let win2 = Window::named(("termc-window", 2u64));
+        let mut state2 = WindowState::new(2);
+        state2.initialized = true;
+        let (bd, cd, _) = TrackingBackend::new();
+        let tab_d = state2.tabs.add_ssh_tab(
+            make_test_ssh_profile("ssh-d", "10.0.1.4"),
+            TerminalState::new("SSH D".to_string(), GridSize::new(80, 24), bd),
+        );
+        let pane_d = state2.tabs.active_pane().unwrap().id;
+        state2.sftp_states.insert(
+            pane_d,
+            PaneSftpState {
+                current_dir: "/opt/d".to_string(),
+                ..Default::default()
+            },
+        );
+        app.inactive_windows.insert(win2, state2);
+        app.next_window_id = 3;
+
+        let all_wins = [Window::MAIN, win2];
+        let mut target_main = Offscreen::new(900.0, 600.0, 1.0).expect("main");
+        let mut ctx_main = Context::new(Theme::dark());
+        ctx_main.set_windows(Window::MAIN, &all_wins);
+
+        let mut target_win2 = Offscreen::new(900.0, 600.0, 1.0).expect("win2");
+        let mut ctx_win2 = Context::new(Theme::dark());
+        ctx_win2.set_windows(win2, &all_wins);
+
+        // Select tab_b (SFTP closed) in MAIN, then drag tab_c (index 3, right-most pill in MAIN,
+        // sftp_open=true) past vertical detach threshold -> opens win3 without affecting tab_b!
+        assert!(app.window.tabs.select_tab(tab_b));
+        ctx_win2.frame(&mut target_win2, &mut app);
+        ctx_main.frame(&mut target_main, &mut app);
+
+        let rect_c = app
+            .window
+            .tab_strip_rects
+            .iter()
+            .find(|(id, _)| *id == tab_c)
+            .map(|(_, r)| *r)
+            .expect("tab_c rect");
+        ctx_main.input.pointer = Some((rect_c.x + rect_c.w * 0.5, rect_c.y + rect_c.h * 0.5));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((rect_c.x + rect_c.w * 0.5, 160.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        let detach_out = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+        assert_eq!(detach_out.open_windows.len(), 1);
+        let (win3, _) = detach_out.open_windows[0].clone();
+
+        // MAIN retains tab_b (still SFTP closed), and pane_c's sftp_state moved out.
+        assert!(!app.window.tabs.tab_sftp_open(tab_b));
+        assert!(!app.window.sftp_states.contains_key(&pane_c));
+        assert!(app.window.sftp_states.contains_key(&pane_a));
+        assert!(app.window.sftp_states.contains_key(&pane_b));
+
+        // Render win3: tab_c arrived with sftp_open == true and /opt/c intact!
+        let mut target_win3 = Offscreen::new(900.0, 600.0, 1.0).expect("win3");
+        let mut ctx_win3 = Context::new(Theme::dark());
+        ctx_win3.set_windows(win3, &[Window::MAIN, win2, win3]);
+        ctx_win3.frame(&mut target_win3, &mut app);
+        assert_eq!(app.active_window, win3);
+        assert!(app.window.tabs.active_tab_sftp_open());
+        let win3_pane_c = app.window.tabs.active_pane().unwrap().id;
+        assert_eq!(
+            app.window
+                .sftp_states
+                .get(&win3_pane_c)
+                .map(|s| s.current_dir.as_str()),
+            Some("/opt/c")
+        );
+
+        // Switch back to MAIN, drag tab_a (sftp_open == true) onto win2's titlebar -> merges into win2!
+        ctx_main.set_windows(Window::MAIN, &[Window::MAIN, win2, win3]);
+        ctx_main.set_window_position(Some((0.0, 0.0)));
+        ctx_win2.set_windows(win2, &[Window::MAIN, win2, win3]);
+        ctx_win2.set_window_position(Some((950.0, 0.0)));
+        ctx_win2.frame(&mut target_win2, &mut app);
+        ctx_main.frame(&mut target_main, &mut app);
+
+        let rect_a = app
+            .window
+            .tab_strip_rects
+            .iter()
+            .find(|(id, _)| *id == tab_a)
+            .map(|(_, r)| *r)
+            .expect("tab_a rect");
+        ctx_main.input.pointer = Some((rect_a.x + rect_a.w * 0.5, rect_a.y + rect_a.h * 0.5));
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.pressed = false;
+        ctx_main.input.pointer = Some((1050.0, 18.0));
+        ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.down = false;
+        ctx_main.input.released = true;
+        ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+
+        // Render win2: merged tab_a is active with sftp_open == true and /opt/a,
+        // while existing tab_d in win2 STILL has sftp_open == false and /opt/d!
+        ctx_win2.frame(&mut target_win2, &mut app);
+        assert_eq!(app.active_window, win2);
+        assert_eq!(app.window.tabs.len(), 2);
+        assert!(app.window.tabs.active_tab_sftp_open());
+        let win2_merged_a_id = app.window.tabs.active_tab().unwrap().id;
+        let win2_pane_a = app.window.tabs.active_pane().unwrap().id;
+        assert_eq!(
+            app.window
+                .sftp_states
+                .get(&win2_pane_a)
+                .map(|s| s.current_dir.as_str()),
+            Some("/opt/a")
+        );
+        assert!(!app.window.tabs.tab_sftp_open(tab_d));
+        assert!(app.window.tabs.select_tab(tab_d));
+        assert!(!app.window.tabs.active_tab_sftp_open());
+        assert_eq!(
+            app.window
+                .sftp_states
+                .get(&pane_d)
+                .map(|s| s.current_dir.as_str()),
+            Some("/opt/d")
+        );
+
+        // Close win2's merged tab_a via Ctrl+Shift+W -> cleans up pane_a's sftp_state!
+        assert!(app.window.tabs.select_tab(win2_merged_a_id));
+        ctx_win2.input.push_shortcut(Shortcut::command('w').shift());
+        ctx_win2.frame(&mut target_win2, &mut app);
+        assert_eq!(ca.load(Ordering::SeqCst), 1);
+        assert!(!app.window.sftp_states.contains_key(&win2_pane_a));
+        assert!(app.window.sftp_states.contains_key(&pane_d));
+
+        // Add another SSH tab into a group in MAIN, open its SFTP, then close the group -> cleans up!
+        ctx_main.frame(&mut target_main, &mut app);
+        let (be, ce, _) = TrackingBackend::new();
+        let tab_e = app.window.tabs.add_ssh_tab(
+            make_test_ssh_profile("ssh-e", "10.0.1.5"),
+            TerminalState::new("SSH E".to_string(), GridSize::new(80, 24), be),
+        );
+        let pane_e = app.window.tabs.active_pane().unwrap().id;
+        app.window.sftp_states.insert(
+            pane_e,
+            PaneSftpState {
+                current_dir: "/opt/e".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(app.window.tabs.set_tab_sftp_open(tab_e, true));
+        let gid = app
+            .window
+            .tabs
+            .create_group_with_tab(tab_e, "SftpGrp", None)
+            .unwrap();
+        let closed_group = app.window.tabs.close_group(gid);
+        assert_eq!(closed_group.len(), 1);
+        for tab in closed_group {
+            for pid in tab.root.pane_ids() {
+                app.close_pane_sftp(pid);
+            }
+        }
+        assert_eq!(ce.load(Ordering::SeqCst), 1);
+        assert!(!app.window.sftp_states.contains_key(&pane_e));
+        assert!(app.window.sftp_states.contains_key(&pane_b));
+
+        // Closing remaining windows cleans up all remaining SFTP states and sessions.
+        assert!(app.close_requested(Window::MAIN));
+        assert!(app.close_requested(win2));
+        assert!(app.close_requested(win3));
+        assert_eq!(cl.load(Ordering::SeqCst), 1);
+        assert_eq!(cb.load(Ordering::SeqCst), 1);
+        assert_eq!(cc.load(Ordering::SeqCst), 1);
+        assert_eq!(cd.load(Ordering::SeqCst), 1);
     }
 }

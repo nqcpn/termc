@@ -213,6 +213,8 @@ pub struct Tab {
     pub color: Option<TabColor>,
     /// Tab group this tab belongs to in the vertical-tab strip, if any.
     pub group_id: Option<TabGroupId>,
+    /// Whether the right-docked SFTP sidebar is open for this tab (SSH tabs only).
+    pub sftp_open: bool,
 }
 
 /// An Edge-style group of tabs that occupy a contiguous run in the tab order
@@ -320,6 +322,7 @@ impl TabManager {
             custom_title: None,
             color: None,
             group_id: None,
+            sftp_open: false,
         });
         self.active_index = self.tabs.len() - 1;
         tab_id
@@ -498,12 +501,85 @@ impl TabManager {
             return false;
         };
         let pane_id = tab.active_pane;
+        let is_ssh = target.is_ssh();
         let Some(pane) = self.panes.get_mut(&pane_id) else {
             return false;
         };
         pane.terminal.close();
         pane.target = target;
         pane.terminal = terminal;
+        if !is_ssh {
+            let index = self.active_index();
+            self.tabs[index].sftp_open = false;
+        }
+        true
+    }
+
+    /// Whether `id` exists, is backed by an SSH active pane, and has its SFTP sidebar open.
+    pub fn tab_sftp_open(&self, id: TabId) -> bool {
+        self.tab(id).is_some_and(|tab| {
+            tab.sftp_open
+                && self
+                    .panes
+                    .get(&tab.active_pane)
+                    .is_some_and(|pane| pane.target.is_ssh())
+        })
+    }
+
+    /// Whether the currently active tab is an SSH tab with its SFTP sidebar open.
+    pub fn active_tab_sftp_open(&self) -> bool {
+        self.active_tab()
+            .is_some_and(|tab| self.tab_sftp_open(tab.id))
+    }
+
+    /// Explicitly set whether `id`'s SFTP sidebar is open.
+    ///
+    /// Opening SFTP on a non-SSH tab is a no-op and returns `false`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_tab_sftp_open(&mut self, id: TabId, open: bool) -> bool {
+        let Some(index) = self.tab_index(id) else {
+            return false;
+        };
+        let is_ssh = self
+            .panes
+            .get(&self.tabs[index].active_pane)
+            .is_some_and(|pane| pane.target.is_ssh());
+        if open && !is_ssh {
+            return false;
+        }
+        self.tabs[index].sftp_open = open;
+        true
+    }
+
+    /// Toggle the active tab's SFTP sidebar state when its active pane is SSH.
+    ///
+    /// Returns `Some(new_state)` when toggled, or `None` when no tab is active
+    /// or the active tab is not an SSH session.
+    pub fn toggle_active_tab_sftp(&mut self) -> Option<bool> {
+        let tab = self.active_tab()?;
+        let is_ssh = self
+            .panes
+            .get(&tab.active_pane)
+            .is_some_and(|pane| pane.target.is_ssh());
+        if !is_ssh {
+            return None;
+        }
+        let index = self.active_index();
+        let next = !self.tabs[index].sftp_open;
+        self.tabs[index].sftp_open = next;
+        Some(next)
+    }
+
+    /// Close the active tab's SFTP sidebar if open. Returns `true` if it was open.
+    pub fn close_active_tab_sftp(&mut self) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        if !tab.sftp_open {
+            return false;
+        }
+        let index = self.active_index();
+        self.tabs[index].sftp_open = false;
         true
     }
 
@@ -3170,5 +3246,91 @@ mod tests {
         fn register_pane_for_test(&mut self, pane: Pane) {
             self.panes.insert(pane.id, pane);
         }
+    }
+
+    fn ssh_profile(id: &str) -> SshProfile {
+        use crate::profile::SshAuthMethod;
+        SshProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            group: None,
+            host: "10.0.0.1".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth: SshAuthMethod::Password,
+            keepalive_secs: 30,
+        }
+    }
+
+    #[test]
+    fn per_tab_sftp_open_defaults_false_toggles_independently_and_travels_with_detach_attach() {
+        let mut mgr = TabManager::new();
+        let (local_id, _) = add_plain_tab(&mut mgr, "local");
+        let (t1, _c1) = mock_terminal("ssh-1");
+        let ssh1 = mgr.add_ssh_tab(ssh_profile("ssh-1"), t1);
+        let (t2, _c2) = mock_terminal("ssh-2");
+        let ssh2 = mgr.add_ssh_tab(ssh_profile("ssh-2"), t2);
+
+        // New tabs default to false.
+        assert!(!mgr.tab_sftp_open(local_id));
+        assert!(!mgr.tab_sftp_open(ssh1));
+        assert!(!mgr.tab_sftp_open(ssh2));
+        assert!(!mgr.active_tab_sftp_open());
+
+        // Local tab toggle / set_tab_sftp_open(true) are no-ops.
+        assert!(mgr.select_tab(local_id));
+        assert_eq!(mgr.toggle_active_tab_sftp(), None);
+        assert!(!mgr.set_tab_sftp_open(local_id, true));
+        assert!(!mgr.tab_sftp_open(local_id));
+
+        // Opening SFTP on ssh1 does not affect ssh2 or local.
+        assert!(mgr.select_tab(ssh1));
+        assert_eq!(mgr.toggle_active_tab_sftp(), Some(true));
+        assert!(mgr.active_tab_sftp_open());
+        assert!(mgr.tab_sftp_open(ssh1));
+        assert!(!mgr.tab_sftp_open(ssh2));
+        assert!(!mgr.tab_sftp_open(local_id));
+
+        // Switching to ssh2 keeps ssh2 closed and leaves ssh1 open.
+        assert!(mgr.select_tab(ssh2));
+        assert!(!mgr.active_tab_sftp_open());
+        assert!(mgr.tab_sftp_open(ssh1));
+
+        // Switching ssh1 -> local -> ssh1 preserves ssh1's open flag.
+        assert!(mgr.select_tab(local_id));
+        assert!(!mgr.active_tab_sftp_open());
+        assert_eq!(mgr.toggle_active_tab_sftp(), None);
+        assert!(mgr.select_tab(ssh1));
+        assert!(mgr.active_tab_sftp_open());
+
+        // Reconnecting SSH preserves sftp_open; replacing with Local clears it.
+        let (t1_reconn, _) = mock_terminal("ssh-1-reconn");
+        assert!(
+            mgr.replace_active_pane_target(SessionTarget::Ssh(ssh_profile("ssh-1")), t1_reconn)
+        );
+        assert!(mgr.tab_sftp_open(ssh1));
+
+        // Detaching ssh1 preserves sftp_open=true on DetachedTab and into destination TabManager,
+        // without changing ssh2's sftp_open=false.
+        let detached_ssh1 = mgr.detach_tab(ssh1).expect("detach ssh1");
+        assert!(detached_ssh1.tab.sftp_open);
+        assert!(!mgr.tab_sftp_open(ssh2));
+
+        let mut dst = TabManager::new();
+        let (dst_t, _) = mock_terminal("dst-ssh");
+        let dst_ssh = dst.add_ssh_tab(ssh_profile("dst-ssh"), dst_t);
+        assert!(!dst.tab_sftp_open(dst_ssh));
+        let (attached_ssh1, _) = dst.attach_tab(detached_ssh1);
+        assert!(dst.tab_sftp_open(attached_ssh1));
+        assert!(dst.active_tab_sftp_open());
+        assert!(!dst.tab_sftp_open(dst_ssh));
+
+        // Replacing active pane with Local clears sftp_open.
+        let (t_local_replace, _) = mock_terminal("local-replace");
+        assert!(
+            dst.replace_active_pane_target(SessionTarget::Local(shell("pwsh")), t_local_replace)
+        );
+        assert!(!dst.tab_sftp_open(attached_ssh1));
+        assert!(!dst.active_tab_sftp_open());
     }
 }

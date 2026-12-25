@@ -404,12 +404,13 @@ impl TermcApp {
             outgoing_merge_target,
         };
 
+        let active_sftp_open = self.window.tabs.active_tab_sftp_open();
         let out = render_titlebar(
             ui,
             &tab_views,
             &group_views,
             self.window.vertical_tabs,
-            self.window.sftp_open,
+            active_sftp_open,
             active_is_ssh,
             &drag_ctx,
             &self.services.available_shells,
@@ -497,17 +498,7 @@ impl TermcApp {
                     self.window.viewport.request_focus();
                 }
                 TitlebarAction::ToggleSftp => {
-                    if self
-                        .window
-                        .tabs
-                        .active_pane()
-                        .is_some_and(|p| p.target.is_ssh())
-                    {
-                        self.window.sftp_open = !self.window.sftp_open;
-                        if !self.window.sftp_open {
-                            self.window.viewport.request_focus();
-                        }
-                    }
+                    self.toggle_active_tab_sftp();
                 }
                 TitlebarAction::SelectTab(id) => {
                     if self.window.tabs.select_tab(id) {
@@ -631,7 +622,7 @@ impl TermcApp {
     }
 
     pub(super) fn render_active_sftp_sidebar(&mut self, ui: &mut Ui<'_>) {
-        if !self.window.sftp_open {
+        if !self.window.tabs.active_tab_sftp_open() {
             return;
         }
         let Some((pane_id, is_ssh, ssh_connected, ssh_handle)) =
@@ -669,7 +660,7 @@ impl TermcApp {
         if let Some(act) = action {
             match act {
                 SftpSidebarAction::Close => {
-                    self.window.sftp_open = false;
+                    self.window.tabs.close_active_tab_sftp();
                     self.window.viewport.request_focus();
                 }
                 SftpSidebarAction::TerminalCd(dir) => {
@@ -729,7 +720,7 @@ impl TermcApp {
             let view = StatusbarView {
                 target_label: &target_label,
                 is_ssh: pane.target.is_ssh(),
-                sftp_open: self.window.sftp_open && pane.target.is_ssh(),
+                sftp_open: self.window.tabs.active_tab_sftp_open(),
                 tab_index: self.window.tabs.active_index(),
                 tab_count: self.window.tabs.len(),
                 cols: sz.cols,
@@ -780,10 +771,7 @@ impl TermcApp {
                     self.window.viewport.request_focus();
                 }
                 StatusbarAction::ToggleSftp => {
-                    self.window.sftp_open = !self.window.sftp_open;
-                    if !self.window.sftp_open {
-                        self.window.viewport.request_focus();
-                    }
+                    self.toggle_active_tab_sftp();
                 }
                 StatusbarAction::ToggleNotifications => {
                     let opened = self.window.notifications.toggle_panel();
