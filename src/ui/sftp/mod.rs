@@ -37,7 +37,7 @@ pub enum SftpNotice {
     },
 }
 
-pub const SFTP_SIDEBAR_WIDTH: f32 = 360.0;
+pub const SFTP_SIDEBAR_WIDTH: f32 = 380.0;
 const UPLOAD_FILE_DIALOG_KEY: &str = "sftp-upload-file";
 const DOWNLOAD_FILE_DIALOG_KEY: &str = "sftp-download-file";
 
@@ -444,6 +444,21 @@ pub(super) fn sidebar_icon_button(
 }
 
 #[cfg(test)]
+pub(crate) fn render_connected_preview_for_test(
+    ui: &mut Ui<'_>,
+    state: &mut PaneSftpState,
+    action: &mut Option<SftpSidebarAction>,
+) {
+    browser::render_header(ui, state, true, action);
+    browser::render_path_bar(ui, state);
+    browser::render_breadcrumbs(ui, state);
+    browser::render_banners(ui, state, action);
+    browser::render_sort_bar(ui, state);
+    browser::render_file_list(ui, state, None, action);
+    transfers::render_transfers(ui, state);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::sftp::{SftpEntryKind, TransferDirection, TransferStatus};
@@ -502,13 +517,13 @@ mod tests {
             },
         };
 
-        let mut target = Offscreen::new(360.0, 600.0, 1.0).expect("offscreen");
+        let mut target = Offscreen::new(SFTP_SIDEBAR_WIDTH, 600.0, 1.0).expect("offscreen");
         let mut ctx = Context::new(Theme::dark());
         // Two frames so the canvas receives its laid-out width and draws the progress bar.
         ctx.frame(&mut target, &mut harness);
         ctx.frame(&mut target, &mut harness);
         let snap = target.snapshot();
-        assert_eq!((snap.width, snap.height), (360, 600));
+        assert_eq!((snap.width, snap.height), (SFTP_SIDEBAR_WIDTH as u32, 600));
 
         // Verify the accent progress bar (#61afef -> R~0x61, G~0xaf, B~0xef) is actually painted
         // in the bottom transfer strip (non-zero height!).
@@ -573,7 +588,7 @@ mod tests {
             hover: None,
         };
 
-        let mut target = Offscreen::new(360.0, 400.0, 1.0).expect("offscreen");
+        let mut target = Offscreen::new(SFTP_SIDEBAR_WIDTH, 400.0, 1.0).expect("offscreen");
         let mut ctx = Context::new(Theme::dark());
         ctx.frame(&mut target, &mut harness);
         ctx.frame(&mut target, &mut harness);

@@ -20,9 +20,9 @@ pub(super) fn render_transfers(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
 
     // Explicit scroll height so `ui.scroll()` inside this fit-height footer never
     // collapses to 0px (a `Fill`-height scroll inside a `Fit` column gets 0px).
-    const ROW_HEIGHT: f32 = 42.0;
+    const ROW_HEIGHT: f32 = 46.0;
     const ROW_GAP: f32 = 6.0;
-    const MAX_LIST_HEIGHT: f32 = 144.0;
+    const MAX_LIST_HEIGHT: f32 = 156.0;
     let count = state.transfers.len();
     let list_h =
         (count as f32 * ROW_HEIGHT + count.saturating_sub(1) as f32 * ROW_GAP).min(MAX_LIST_HEIGHT);
@@ -33,7 +33,7 @@ pub(super) fn render_transfers(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
         .p(8)
         .gap(6)
         .children(|ui| {
-            ui.row().w_fill().h(20).items_center().children(|ui| {
+            ui.row().w_fill().h(28).items_center().children(|ui| {
                 ui.text(t!("sftp.transfers.header", count = count))
                     .text_size(11)
                     .font_semibold()
@@ -129,15 +129,15 @@ fn render_transfer_row(ui: &mut Ui<'_>, item: &TransferItem, row_height: f32) ->
         .children(|ui| {
             ui.row()
                 .w_fill()
-                .h(20)
+                .h(24)
                 .gap(6)
                 .items_center()
                 .children(|ui| {
                     ui.text(format_args!("{arrow} {}", item.file_name))
                         .text_size(11)
                         .text_color(ChromeColors::TEXT_PRIMARY)
-                        .truncate();
-                    ui.spacer();
+                        .truncate()
+                        .w_fill();
                     ui.text(&status_text).text_size(10).text_color(bar_color);
                     let cancel_label = t!("sftp.transfers.cancel");
                     if item.status == TransferStatus::Running

@@ -73,7 +73,7 @@ pub(crate) fn group_tooltip(group: &TabGroupView) -> String {
 const GROUP_PILL_HEIGHT: f32 = 24.0;
 const GROUP_PILL_PAD_X: f32 = 8.0;
 const GROUP_PILL_MIN_WIDTH: f32 = 24.0;
-const GROUP_PILL_MAX_WIDTH: f32 = 132.0;
+const GROUP_PILL_MAX_WIDTH: f32 = 164.0;
 const GROUP_EMPTY_DOT_SIZE: f32 = 8.0;
 const GROUP_COLLAPSED_FONT_SIZES: [f32; 3] = [11.0, 9.5, 8.5];
 

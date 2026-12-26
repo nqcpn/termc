@@ -264,10 +264,14 @@ impl SshSession {
         let client_handle: Arc<ParkMutex<Option<Arc<Handle<SshClientHandler>>>>> =
             Arc::new(ParkMutex::new(None));
 
-        let _ = event_tx.send(SessionEvent::Status(format!(
-            "Connecting to {}:{}…",
-            params.host, params.port
-        )));
+        let _ = event_tx.send(SessionEvent::Status(
+            crate::i18n::t!(
+                "app.terminal.connecting_to",
+                host = params.host,
+                port = params.port
+            )
+            .into_owned(),
+        ));
         on_event();
 
         let task = SshSessionTask {
@@ -444,10 +448,13 @@ impl SshSessionTask {
             return Ok(());
         }
 
-        self.emit(SessionEvent::Status(format!(
-            "Authenticating as {}…",
-            self.params.username
-        )));
+        self.emit(SessionEvent::Status(
+            crate::i18n::t!(
+                "app.terminal.authenticating_as",
+                user = self.params.username
+            )
+            .into_owned(),
+        ));
         self.authenticate(&mut session).await?;
 
         if !self.is_still_alive() {

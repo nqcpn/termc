@@ -179,7 +179,7 @@ pub(crate) fn render_profile_form(
                     .placeholder(t!("profiles.form.host_placeholder"))
                     .w_fill();
             });
-            ui.column().w(84).gap(4).children(|ui| {
+            ui.column().w(96).gap(4).children(|ui| {
                 ui.text(t!("profiles.form.port")).text_size(12).muted();
                 ui.text_input(&mut form.port).placeholder("22").w_fill();
             });

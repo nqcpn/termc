@@ -166,6 +166,8 @@ settings_pages:
     show_hidden: "默认显示隐藏文件"
     show_hidden_desc: "在新打开的 SFTP 文件浏览器侧边栏中显示以点号开头的隐藏文件。你仍可在每个标签页的 SFTP 标题栏中单独切换。"
   hotkeys:
+    keys:
+      local_select: "Shift+点击 / 拖动"
     sections:
       settings_nav: "设置与导航"
       tabs_layout: "标签页与布局"
@@ -339,6 +341,36 @@ sftp:
       title_file: "删除文件？"
       title_folder: "删除文件夹？"
       confirm_message: "确定要在远程服务器上永久删除“%{path}”吗？"
+  notices:
+    created_folder: "已创建文件夹 %{name}"
+    renamed: "已重命名为 %{name}"
+    deleted: "已删除 %{name}"
+    uploaded_file: "已上传 %{name}"
+    uploaded_folder: "已上传文件夹 %{name}"
+  errors:
+    session_closed: "SFTP 会话已关闭"
+    list_timeout: "列出远程目录超时"
+    stat_timeout: "解析远程路径超时"
+    connect_failed: "SFTP 连接失败：%{err}"
+    create_folder_failed: "创建文件夹 %{name} 失败：%{err}"
+    rename_failed: "重命名为 %{name} 失败：%{err}"
+    delete_failed: "删除 %{name} 失败：%{err}"
+    channel_open_failed: "打开通道失败：%{err}"
+    subsystem_failed: "请求子系统失败：%{err}"
+    handshake_failed: "握手失败：%{err}"
+    subsystem_timeout: "等待 SFTP 子系统超时"
+    load_dir_failed: "加载 %{path} 失败：%{err}"
+    create_local_dir_failed: "无法创建本地目录：%{err}"
+    remote_open_failed: "打开远程文件失败：%{err}"
+    local_open_failed: "打开本地文件失败：%{err}"
+    local_create_failed: "创建本地文件失败：%{err}"
+    read_failed: "读取失败：%{err}"
+    write_failed: "写入失败：%{err}"
+    flush_failed: "刷新写入失败：%{err}"
+    close_failed: "关闭文件失败：%{err}"
+    scan_local_folder_failed: "扫描本地文件夹失败：%{err}"
+    scan_local_folder_task_failed: "本地文件夹扫描任务失败：%{err}"
+    create_remote_folder_failed: "创建远程文件夹 %{path} 失败：%{err}"
 
 statusbar:
   status:
@@ -430,8 +462,13 @@ app:
   terminal:
     password_required: "需要密码…"
     connecting_to: "正在连接到 %{host}:%{port}…"
+    authenticating_as: "正在以 %{user} 身份验证…"
+    verify_host_key: "正在验证 %{host}:%{port} 的主机密钥…"
     session_restored_password_required: "会话已恢复：需要密码。请按 Enter 或点击“重新连接”以登录。"
   viewport:
     no_active_session: "当前没有活动终端会话。"
     shell_start_failed: "无法启动本地 Shell"
     launch_default_shell: "启动默认 Shell"
+
+shells:
+  cmd: "命令提示符"

@@ -25,10 +25,10 @@ pub const WARNING_TOAST_DURATION: Duration = Duration::from_secs(12);
 pub const DEDUP_WINDOW: Duration = Duration::from_secs(5);
 
 /// Width of the expanded Notification Center panel in logical pixels.
-pub const NOTIFICATION_PANEL_WIDTH: f32 = 400.0;
+pub const NOTIFICATION_PANEL_WIDTH: f32 = 420.0;
 
 /// Width of floating toast cards in logical pixels.
-pub const NOTIFICATION_TOAST_WIDTH: f32 = 380.0;
+pub const NOTIFICATION_TOAST_WIDTH: f32 = 400.0;
 
 /// Maximum scrollable list height inside the expanded Notification Center panel.
 pub const NOTIFICATION_LIST_MAX_HEIGHT: f32 = 340.0;

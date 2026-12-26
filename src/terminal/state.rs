@@ -414,10 +414,14 @@ impl TerminalState {
                     changed = true;
                 }
                 SessionEvent::HostKeyPrompt(prompt) => {
-                    self.status_message = Some(format!(
-                        "Verify host key for {}:{}…",
-                        prompt.host, prompt.port
-                    ));
+                    self.status_message = Some(
+                        crate::i18n::t!(
+                            "app.terminal.verify_host_key",
+                            host = prompt.host,
+                            port = prompt.port
+                        )
+                        .into_owned(),
+                    );
                     self.pending_host_key = Some(prompt);
                     changed = true;
                 }

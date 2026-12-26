@@ -312,7 +312,12 @@ impl TermcApp {
                     .tabs
                     .pane(tab.active_pane)
                     .map(|p| (p.target.detail_label(), p.target.is_ssh()))
-                    .unwrap_or_else(|| (self.services.default_shell.name.clone(), false));
+                    .unwrap_or_else(|| {
+                        (
+                            self.services.default_shell.display_name().into_owned(),
+                            false,
+                        )
+                    });
                 TabItemView {
                     id: tab.id,
                     title: self.window.tabs.tab_title(tab),
@@ -817,8 +822,9 @@ impl TermcApp {
             };
             render_statusbar(ui, &view)
         } else {
+            let default_shell_name = self.services.default_shell.display_name();
             let view = StatusbarView {
-                target_label: &self.services.default_shell.name,
+                target_label: &default_shell_name,
                 is_ssh: false,
                 sftp_open: false,
                 tab_index: 0,

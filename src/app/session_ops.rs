@@ -304,7 +304,7 @@ fn spawn_local_tab_into(
         window.spawn_error = None;
         let scrollback = services.settings_store.settings().scrollback_lines;
         let term = TerminalState::with_scrollback(
-            shell.name.clone(),
+            shell.display_name().into_owned(),
             size,
             Box::new(MockLocalSessionBackend::new()),
             scrollback,
@@ -322,7 +322,7 @@ fn spawn_local_tab_into(
             window.spawn_error = None;
             let scrollback = services.settings_store.settings().scrollback_lines;
             let term = TerminalState::with_scrollback(
-                shell.name.clone(),
+                shell.display_name().into_owned(),
                 size,
                 Box::new(session),
                 scrollback,
@@ -337,7 +337,7 @@ fn spawn_local_tab_into(
             window.notifications.error(
                 t!("app.notifications.shell_launch_failed"),
                 err.clone(),
-                Some(shell.name.clone()),
+                Some(shell.display_name().into_owned()),
             );
             window.spawn_error = Some(err);
             None
@@ -850,7 +850,7 @@ impl TermcApp {
                         self.window.spawn_error = None;
                         let scrollback = self.services.settings_store.settings().scrollback_lines;
                         let term = TerminalState::with_scrollback(
-                            shell.name.clone(),
+                            shell.display_name().into_owned(),
                             size,
                             Box::new(session),
                             scrollback,
@@ -868,7 +868,7 @@ impl TermcApp {
                         self.window.notifications.error(
                             t!("app.notifications.shell_launch_failed"),
                             err.clone(),
-                            Some(shell.name.clone()),
+                            Some(shell.display_name().into_owned()),
                         );
                         self.window.spawn_error = Some(err);
                     }

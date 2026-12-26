@@ -427,7 +427,8 @@ pub fn render_titlebar(
                                     .text_color(ChromeColors::TEXT_MUTED);
                                 ui.text(&tab.detail)
                                     .text_size(11.5)
-                                    .text_color(ChromeColors::TEXT_MUTED);
+                                    .text_color(ChromeColors::TEXT_MUTED)
+                                    .truncate();
                             }
                         } else {
                             ui.text("Termc")
@@ -680,7 +681,7 @@ pub fn render_titlebar(
                             &plus_resp,
                             t!(
                                 "titlebar.new_shell_tooltip",
-                                shell = default_shell.name.as_str()
+                                shell = default_shell.display_name().as_ref()
                             ),
                         );
                         if plus_resp.clicked() {
@@ -1006,7 +1007,9 @@ fn titlebar_compact_button(
     enabled: bool,
     aria: impl std::fmt::Display,
 ) -> cpui::Response {
-    let width = (text.chars().count() as u32 * 7 + 30).clamp(56, 88);
+    let font = Font::ui(11.5);
+    let text_w = ui.font_system().measure(font, text);
+    let width = (24.0 + text_w + 10.0).ceil().max(58.0) as u32;
     let label = text.to_string();
     ui.canvas(width, 26).aria_label(aria).paint(|p| {
         let (w, h) = p.size();
@@ -1035,7 +1038,7 @@ fn titlebar_compact_button(
             ChromeColors::TEXT_MUTED
         };
         p.icon(icon, Rect::new(8.0, (h - 12.0) * 0.5, 12.0, 12.0), fg);
-        p.text(Font::ui(11.5), (24.0, (h - 14.0) * 0.5), &label, fg);
+        p.text(font, (24.0, (h - 14.0) * 0.5), &label, fg);
     })
 }
 

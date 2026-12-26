@@ -402,6 +402,32 @@ mod tests {
     }
 
     #[test]
+    fn zh_cn_preserves_sftp_term_untranslated_everywhere() {
+        let en = parse_scheme_b_yaml(include_str!("../../locales/en.yml"), "locales/en.yml");
+        let zh = parse_scheme_b_yaml(include_str!("../../locales/zh-CN.yml"), "locales/zh-CN.yml");
+
+        let mut sftp_key_count = 0usize;
+        for (key, en_val) in &en {
+            let zh_val = &zh[key];
+            assert!(
+                !zh_val.contains("文件传输") && !zh_val.contains("安全文件传输"),
+                "zh-CN key '{key}' must not translate SFTP into Chinese: {zh_val:?}"
+            );
+            if en_val.to_ascii_uppercase().contains("SFTP") {
+                sftp_key_count += 1;
+                assert!(
+                    zh_val.contains("SFTP"),
+                    "zh-CN key '{key}' must keep 'SFTP' untranslated (en={en_val:?}, zh-CN={zh_val:?})"
+                );
+            }
+        }
+        assert!(
+            sftp_key_count >= 18,
+            "expected at least 18 SFTP keys in en.yml, found {sftp_key_count}"
+        );
+    }
+
+    #[test]
     fn resolve_lang_id_maps_chinese_and_english_correctly() {
         assert_eq!(resolve_lang_id(0x0804), ResolvedLocale::ZhCn); // zh-CN
         assert_eq!(resolve_lang_id(0x0404), ResolvedLocale::ZhCn); // zh-TW

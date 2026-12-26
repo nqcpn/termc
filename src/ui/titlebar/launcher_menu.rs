@@ -136,14 +136,11 @@ pub(crate) fn render_launcher_dropdown(
     ui.menu_label(t!("titlebar.launcher.local_shells"));
     for shell in available_shells {
         let is_default = shell.id == default_shell.id;
+        let display = shell.display_name();
         let label = if is_default {
-            t!(
-                "titlebar.launcher.shell_default",
-                name = shell.name.as_str()
-            )
-            .into_owned()
+            t!("titlebar.launcher.shell_default", name = display.as_ref()).into_owned()
         } else {
-            shell.name.clone()
+            display.into_owned()
         };
         if ui.menu_item(&label).icon(IconName::Terminal).clicked() {
             actions.push(TitlebarAction::NewShellTab(shell.clone()));

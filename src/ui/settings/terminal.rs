@@ -1,6 +1,6 @@
 //! Terminal settings category: default shell, font size, cursor blink, and scrollback.
 
-use cpui::{Color, IconName, Ui};
+use cpui::{Color, Font, IconName, Ui};
 
 use crate::i18n::t;
 use crate::settings::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
@@ -21,16 +21,20 @@ pub(super) fn render_terminal_category(
     let auto_name = ctx
         .available_shells
         .first()
-        .map(|s| s.name.as_str())
-        .unwrap_or(ctx.default_shell.name.as_str());
+        .map(|s| s.display_name())
+        .unwrap_or_else(|| ctx.default_shell.display_name());
     let mut options: Vec<(Option<String>, String)> =
         Vec::with_capacity(1 + ctx.available_shells.len());
     options.push((
         None,
-        t!("settings_pages.terminal.auto_shell", name = auto_name).into_owned(),
+        t!(
+            "settings_pages.terminal.auto_shell",
+            name = auto_name.as_ref()
+        )
+        .into_owned(),
     ));
     for shell in ctx.available_shells {
-        options.push((Some(shell.id.clone()), shell.name.clone()));
+        options.push((Some(shell.id.clone()), shell.display_name().into_owned()));
     }
     let mut selected_shell: Option<String> = settings
         .default_shell_id
@@ -38,12 +42,25 @@ pub(super) fn render_terminal_category(
         .filter(|id| ctx.available_shells.iter().any(|s| s.id == *id))
         .map(str::to_owned);
 
+    let select_w = {
+        let fs = ui.font_system();
+        let font = Font::ui(14.0);
+        let widest = options
+            .iter()
+            .map(|(_, label)| fs.measure(font, label))
+            .fold(0.0_f32, f32::max);
+        (widest + 58.0).ceil().max(260.0)
+    };
+
     setting_row(
         ui,
         t!("settings_pages.terminal.default_shell"),
         t!("settings_pages.terminal.default_shell_desc"),
         |ui| {
-            let resp = ui.select(&mut selected_shell, &options).w(230).response();
+            let resp = ui
+                .select(&mut selected_shell, &options)
+                .w(select_w)
+                .response();
             #[cfg(test)]
             {
                 state.content_rects.default_shell_select = Some(resp.rect());
@@ -81,7 +98,7 @@ pub(super) fn render_terminal_category(
             }
 
             ui.row()
-                .w(58)
+                .w(64)
                 .h(26)
                 .rounded(5)
                 .bg(Color::hex(0x10141c))

@@ -1274,7 +1274,10 @@ fn render_rail_launcher_rows(
                     );
                     if expanded_display {
                         let font = Font::ui(12.0);
-                        p.text(font, (LABEL_X, (h - 15.0) * 0.5), &new_tab_label, fg);
+                        let avail = (w - LABEL_X - 8.0).max(12.0);
+                        let label =
+                            truncate_for_width(&new_tab_label, avail, |s| p.measure(font, s));
+                        p.text(font, (LABEL_X, (h - 15.0) * 0.5), &label, fg);
                     }
                 });
             new_tab_rect = new_tab.rect();
@@ -1282,7 +1285,7 @@ fn render_rail_launcher_rows(
                 &new_tab,
                 t!(
                     "titlebar.new_shell_tooltip",
-                    shell = default_shell.name.as_str()
+                    shell = default_shell.display_name().as_ref()
                 ),
             );
             if new_tab.clicked() {
@@ -1317,7 +1320,10 @@ fn render_rail_launcher_rows(
                     );
                     if expanded_display {
                         let font = Font::ui(12.0);
-                        p.text(font, (LABEL_X, (h - 15.0) * 0.5), &session_label, fg);
+                        let avail = (w - LABEL_X - 8.0).max(12.0);
+                        let label =
+                            truncate_for_width(&session_label, avail, |s| p.measure(font, s));
+                        p.text(font, (LABEL_X, (h - 15.0) * 0.5), &label, fg);
                     }
                 });
             picker_rect = picker.rect();

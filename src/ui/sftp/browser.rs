@@ -166,8 +166,8 @@ pub(super) fn render_banners(
                 ui.text(&err)
                     .text_size(11)
                     .text_color(ChromeColors::STATUS_EXITED)
-                    .truncate();
-                ui.spacer();
+                    .truncate()
+                    .w_fill();
                 if ui.button(t!("sftp.status.retry")).small().ghost().clicked() {
                     *action = Some(SftpSidebarAction::ReconnectSftp);
                 }
@@ -184,8 +184,8 @@ pub(super) fn render_banners(
                 ui.text(&notice)
                     .text_size(11)
                     .text_color(ChromeColors::TEXT_PRIMARY)
-                    .truncate();
-                ui.spacer();
+                    .truncate()
+                    .w_fill();
                 let dismiss_label = t!("sftp.status.dismiss");
                 if sidebar_icon_button(ui, IconName::Close, &dismiss_label, false) {
                     state.notice = None;
@@ -197,7 +197,7 @@ pub(super) fn render_banners(
 pub(super) fn render_sort_bar(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
     ui.row()
         .w_fill()
-        .h(24)
+        .h(30)
         .px(10)
         .gap(6)
         .bg(Color::hex(0x0f131b))

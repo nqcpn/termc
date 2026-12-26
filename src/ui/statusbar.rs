@@ -191,22 +191,15 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
                 .text_color(ChromeColors::TEXT_MUTED);
 
             if view.scroll_offset > 0 {
-                let jump = ui
-                    .button(t!("statusbar.scrollback", lines = view.scroll_offset))
-                    .small()
-                    .ghost();
-                if jump.clicked() {
+                let jump_label = t!("statusbar.scrollback", lines = view.scroll_offset);
+                if statusbar_pill_button(ui, None, &jump_label, false) {
                     output.action = Some(StatusbarAction::ScrollToBottom);
                 }
             }
 
             if !view.alive {
-                let reconnect = ui
-                    .button(t!("statusbar.reconnect"))
-                    .icon(IconName::Refresh)
-                    .small()
-                    .ghost();
-                if reconnect.clicked() {
+                let reconnect_label = t!("statusbar.reconnect");
+                if statusbar_pill_button(ui, Some(IconName::Refresh), &reconnect_label, false) {
                     output.action = Some(StatusbarAction::Reconnect);
                 }
             }
@@ -219,18 +212,8 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
                 } else {
                     IconName::PanelRightCollapsed
                 };
-                let sftp_btn = if view.sftp_open {
-                    ui.button(t!("statusbar.sftp"))
-                        .icon(sftp_icon)
-                        .small()
-                        .primary()
-                } else {
-                    ui.button(t!("statusbar.sftp"))
-                        .icon(sftp_icon)
-                        .small()
-                        .ghost()
-                };
-                if sftp_btn.clicked() {
+                let sftp_label = t!("statusbar.sftp");
+                if statusbar_pill_button(ui, Some(sftp_icon), &sftp_label, view.sftp_open) {
                     output.action = Some(StatusbarAction::ToggleSftp);
                 }
             }
@@ -252,7 +235,8 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
             let bell_w: u32 = if unread == 0 {
                 24
             } else {
-                26 + (count_text.len() as u32) * 6
+                let count_w = ui.font_system().measure(Font::ui(10.5), &count_text);
+                (22.0 + count_w + 6.0).ceil().max(32.0) as u32
             };
             let accent = view
                 .highest_unread_level
@@ -314,6 +298,55 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
         });
 
     output
+}
+
+/// Compact 20px-tall pill button sized to the measured width of `label` so
+/// statusbar actions never clip vertically or horizontally inside the 24px bar.
+fn statusbar_pill_button(
+    ui: &mut Ui<'_>,
+    icon: Option<IconName>,
+    label: &str,
+    primary: bool,
+) -> bool {
+    let font = Font::ui(11.0);
+    let text_w = ui.font_system().measure(font, label);
+    let icon_space = if icon.is_some() { 16.0 } else { 0.0 };
+    let pad_x = 7.0;
+    let width = (pad_x * 2.0 + icon_space + text_w).ceil().max(24.0) as u32;
+    let label_owned = label.to_string();
+
+    let resp = ui.canvas(width, 20).aria_label(&label_owned).paint(|p| {
+        let (w, h) = p.size();
+        let hovered = p.response().hovered();
+        let bg = if primary {
+            if hovered {
+                ChromeColors::TAB_ACCENT.alpha(0.32)
+            } else {
+                ChromeColors::TAB_ACCENT.alpha(0.22)
+            }
+        } else if hovered {
+            ChromeColors::WINDOW_BTN_HOVER
+        } else {
+            ChromeColors::STATUSBAR_BG
+        };
+        if primary || hovered {
+            p.rounded(Rect::new(0.0, 0.0, w, h), 4.0, bg);
+        }
+        let fg = if primary {
+            ChromeColors::TAB_ACCENT
+        } else if hovered {
+            ChromeColors::TEXT_PRIMARY
+        } else {
+            ChromeColors::TEXT_MUTED
+        };
+        let mut x = pad_x;
+        if let Some(icon_name) = icon {
+            p.icon(icon_name, Rect::new(x, (h - 12.0) * 0.5, 12.0, 12.0), fg);
+            x += 16.0;
+        }
+        p.text(font, (x, (h - 13.5) * 0.5), &label_owned, fg);
+    });
+    resp.clicked()
 }
 
 #[cfg(test)]

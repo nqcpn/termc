@@ -18,11 +18,11 @@ use crate::i18n::{LanguagePreference, t};
 use crate::profile::SshProfile;
 use crate::session::ShellProfile;
 use crate::settings::AppSettings;
-use crate::ui::ChromeColors;
 use crate::ui::profiles::{ProfilePanelAction, ProfilePanelState};
+use crate::ui::{ChromeColors, truncate_for_width};
 
 /// Width of the left category navigation sidebar in logical pixels.
-pub const SETTINGS_SIDEBAR_WIDTH: f32 = 210.0;
+pub const SETTINGS_SIDEBAR_WIDTH: f32 = 236.0;
 
 /// Preset scrollback history capacities exposed in Terminal settings.
 pub const SCROLLBACK_PRESETS: &[usize] = &[2_000, 5_000, 10_000, 50_000];
@@ -347,15 +347,24 @@ fn render_sidebar(
                             icon_color,
                         );
                         let font = Font::ui(12.0);
-                        p.text(font, (32.0, (h - 15.0) * 0.5), &label, text_color);
-
-                        if let Some(count) = count_badge {
+                        let badge_layout = count_badge.map(|count| {
                             let count_str = count.to_string();
                             let badge_font = Font::ui(10.5);
                             let cw = p.measure(badge_font, &count_str);
                             let bw = (cw + 8.0).max(18.0);
-                            let bh = 16.0;
                             let bx = w - bw - 8.0;
+                            (count_str, badge_font, cw, bw, bx)
+                        });
+                        let label_right = badge_layout
+                            .as_ref()
+                            .map_or(w - 10.0, |(_, _, _, _, bx)| bx - 6.0);
+                        let avail = (label_right - 32.0).max(24.0);
+                        let display_label =
+                            truncate_for_width(&label, avail, |s| p.measure(font, s));
+                        p.text(font, (32.0, (h - 15.0) * 0.5), &display_label, text_color);
+
+                        if let Some((count_str, badge_font, cw, bw, bx)) = badge_layout {
+                            let bh = 16.0;
                             let by = (h - bh) * 0.5;
                             p.rounded(
                                 Rect::new(bx, by, bw, bh),

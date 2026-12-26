@@ -8,7 +8,7 @@ use crate::i18n::t;
 use crate::ui::ChromeColors;
 
 struct HotkeyEntry {
-    keys: &'static str,
+    keys: Cow<'static, str>,
     description: Cow<'static, str>,
 }
 
@@ -23,15 +23,15 @@ fn hotkey_sections() -> Vec<HotkeySection> {
             title: t!("settings_pages.hotkeys.sections.settings_nav"),
             entries: vec![
                 HotkeyEntry {
-                    keys: "Ctrl+,",
+                    keys: Cow::Borrowed("Ctrl+,"),
                     description: t!("settings_pages.hotkeys.open_close_settings"),
                 },
                 HotkeyEntry {
-                    keys: "Ctrl+Shift+P",
+                    keys: Cow::Borrowed("Ctrl+Shift+P"),
                     description: t!("settings_pages.hotkeys.open_profiles"),
                 },
                 HotkeyEntry {
-                    keys: "Esc",
+                    keys: Cow::Borrowed("Esc"),
                     description: t!("settings_pages.hotkeys.close_overlay"),
                 },
             ],
@@ -40,27 +40,27 @@ fn hotkey_sections() -> Vec<HotkeySection> {
             title: t!("settings_pages.hotkeys.sections.tabs_layout"),
             entries: vec![
                 HotkeyEntry {
-                    keys: "Ctrl+Shift+T",
+                    keys: Cow::Borrowed("Ctrl+Shift+T"),
                     description: t!("settings_pages.hotkeys.new_tab"),
                 },
                 HotkeyEntry {
-                    keys: "Ctrl+Shift+W",
+                    keys: Cow::Borrowed("Ctrl+Shift+W"),
                     description: t!("settings_pages.hotkeys.close_tab"),
                 },
                 HotkeyEntry {
-                    keys: "Ctrl+Tab",
+                    keys: Cow::Borrowed("Ctrl+Tab"),
                     description: t!("settings_pages.hotkeys.next_tab"),
                 },
                 HotkeyEntry {
-                    keys: "Ctrl+Shift+Tab",
+                    keys: Cow::Borrowed("Ctrl+Shift+Tab"),
                     description: t!("settings_pages.hotkeys.prev_tab"),
                 },
                 HotkeyEntry {
-                    keys: "Ctrl+1..9",
+                    keys: Cow::Borrowed("Ctrl+1..9"),
                     description: t!("settings_pages.hotkeys.jump_tab"),
                 },
                 HotkeyEntry {
-                    keys: "Ctrl+Shift+,",
+                    keys: Cow::Borrowed("Ctrl+Shift+,"),
                     description: t!("settings_pages.hotkeys.toggle_tab_layout"),
                 },
             ],
@@ -69,27 +69,27 @@ fn hotkey_sections() -> Vec<HotkeySection> {
             title: t!("settings_pages.hotkeys.sections.terminal_zoom"),
             entries: vec![
                 HotkeyEntry {
-                    keys: "Ctrl++ / Ctrl+=",
+                    keys: Cow::Borrowed("Ctrl++ / Ctrl+="),
                     description: t!("settings_pages.hotkeys.zoom_in"),
                 },
                 HotkeyEntry {
-                    keys: "Ctrl+-",
+                    keys: Cow::Borrowed("Ctrl+-"),
                     description: t!("settings_pages.hotkeys.zoom_out"),
                 },
                 HotkeyEntry {
-                    keys: "Ctrl+0",
+                    keys: Cow::Borrowed("Ctrl+0"),
                     description: t!("settings_pages.hotkeys.zoom_reset"),
                 },
                 HotkeyEntry {
-                    keys: "Ctrl+C / Ctrl+Shift+C",
+                    keys: Cow::Borrowed("Ctrl+C / Ctrl+Shift+C"),
                     description: t!("settings_pages.hotkeys.copy"),
                 },
                 HotkeyEntry {
-                    keys: "Ctrl+Shift+V / Shift+Insert",
+                    keys: Cow::Borrowed("Ctrl+Shift+V / Shift+Insert"),
                     description: t!("settings_pages.hotkeys.paste"),
                 },
                 HotkeyEntry {
-                    keys: "Enter",
+                    keys: Cow::Borrowed("Enter"),
                     description: t!("settings_pages.hotkeys.reconnect"),
                 },
             ],
@@ -98,15 +98,15 @@ fn hotkey_sections() -> Vec<HotkeySection> {
             title: t!("settings_pages.hotkeys.sections.mouse_scrollback"),
             entries: vec![
                 HotkeyEntry {
-                    keys: "Shift+Click / Drag",
+                    keys: t!("settings_pages.hotkeys.keys.local_select"),
                     description: t!("settings_pages.hotkeys.local_select"),
                 },
                 HotkeyEntry {
-                    keys: "Shift+PageUp / PageDown",
+                    keys: Cow::Borrowed("Shift+PageUp / PageDown"),
                     description: t!("settings_pages.hotkeys.scroll_page"),
                 },
                 HotkeyEntry {
-                    keys: "Shift+Home / End",
+                    keys: Cow::Borrowed("Shift+Home / End"),
                     description: t!("settings_pages.hotkeys.scroll_extremes"),
                 },
             ],
@@ -114,7 +114,7 @@ fn hotkey_sections() -> Vec<HotkeySection> {
         HotkeySection {
             title: t!("settings_pages.hotkeys.sections.sftp"),
             entries: vec![HotkeyEntry {
-                keys: "Ctrl+Shift+E",
+                keys: Cow::Borrowed("Ctrl+Shift+E"),
                 description: t!("settings_pages.hotkeys.toggle_sftp"),
             }],
         },
@@ -128,12 +128,12 @@ pub(super) fn render_hotkeys_category(ui: &mut Ui<'_>) {
             .rounded(8)
             .bg(Color::hex(0x161b26))
             .border(1, ChromeColors::BORDER)
-            .overflow_hidden()
             .children(|ui| {
                 ui.row()
                     .w_fill()
                     .px(16)
                     .py(10)
+                    .rounded_t(7)
                     .bg(ChromeColors::TAB_INACTIVE_BG)
                     .items_center()
                     .children(|ui| {
@@ -160,7 +160,7 @@ pub(super) fn render_hotkeys_category(ui: &mut Ui<'_>) {
                                 .text_size(12)
                                 .text_color(ChromeColors::TEXT_MUTED)
                                 .w_fill();
-                            ui.kbd(entry.keys);
+                            ui.kbd(&entry.keys);
                         });
                 }
             });

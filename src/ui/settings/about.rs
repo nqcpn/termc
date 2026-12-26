@@ -57,7 +57,6 @@ pub(super) fn render_about_category(
         .rounded(8)
         .bg(Color::hex(0x161b26))
         .border(1, ChromeColors::BORDER)
-        .overflow_hidden()
         .children(|ui| {
             section_header(ui, t!("settings_pages.about.stack_title"));
             info_kv_row(
@@ -93,7 +92,6 @@ pub(super) fn render_about_category(
         .rounded(8)
         .bg(Color::hex(0x161b26))
         .border(1, ChromeColors::BORDER)
-        .overflow_hidden()
         .children(|ui| {
             section_header(ui, t!("settings_pages.about.config_files_title"));
             path_row(
@@ -122,6 +120,7 @@ fn section_header(ui: &mut Ui<'_>, title: impl Display) {
         .w_fill()
         .px(16)
         .py(10)
+        .rounded_t(7)
         .bg(ChromeColors::TAB_INACTIVE_BG)
         .items_center()
         .children(|ui| {
@@ -148,7 +147,7 @@ fn info_kv_row(ui: &mut Ui<'_>, label: impl Display, value: &str) {
             ui.text(label)
                 .text_size(12)
                 .text_color(ChromeColors::TEXT_MUTED)
-                .w(150);
+                .w(170);
             ui.text(value)
                 .mono()
                 .text_size(12)
