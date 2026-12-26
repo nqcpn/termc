@@ -2,6 +2,7 @@
 
 use cpui::Ui;
 
+use crate::i18n::t;
 use crate::settings::AppSettings;
 use crate::ui::settings::{SettingsAction, SettingsViewState, setting_row};
 
@@ -12,14 +13,15 @@ pub(super) fn render_sftp_category(
     actions: &mut Vec<SettingsAction>,
 ) {
     let mut show_hidden = settings.sftp_show_hidden;
+    let show_hidden_title = t!("settings_pages.sftp.show_hidden");
     setting_row(
         ui,
-        "Show hidden files by default",
-        "Display dotfiles in newly opened SFTP file browser sidebars. You can still toggle visibility per tab from the SFTP header.",
+        &show_hidden_title,
+        t!("settings_pages.sftp.show_hidden_desc"),
         |ui| {
             let resp = ui
                 .switch(&mut show_hidden, "")
-                .aria_label("Show hidden files by default")
+                .aria_label(&show_hidden_title)
                 .response();
             #[cfg(test)]
             {

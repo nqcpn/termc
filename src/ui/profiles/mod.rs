@@ -182,4 +182,172 @@ mod tests {
         assert_eq!(state.selected_group, None);
         assert!(!state.search_select_all_pending);
     }
+
+    struct LocaleGuard;
+
+    impl Drop for LocaleGuard {
+        fn drop(&mut self) {
+            let _ = crate::i18n::apply_locale(crate::i18n::LanguagePreference::Auto);
+        }
+    }
+
+    #[test]
+    fn profiles_i18n_validation_forms_and_dialogs_render_in_en_and_zh_cn() {
+        use crate::i18n::{LanguagePreference, ResolvedLocale, apply_locale, t};
+        use crate::session::HostKeyPrompt;
+        use cpui::{App, Context, Offscreen, Theme, Ui};
+
+        let _guard = LocaleGuard;
+
+        struct DialogsHarness {
+            form_pw: ProfileFormState,
+            form_key: ProfileFormState,
+            host_unknown: HostKeyPrompt,
+            host_mismatch: HostKeyPrompt,
+            secret_pw: SecretPromptState,
+            secret_key: SecretPromptState,
+            opened: bool,
+        }
+
+        impl App for DialogsHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if !self.opened {
+                    ui.open_dialog(HOST_KEY_DIALOG_KEY);
+                    ui.open_dialog(SECRET_PROMPT_DIALOG_KEY);
+                    self.opened = true;
+                }
+                let mut actions = Vec::new();
+                let _ = form::render_profile_form(ui, &mut self.form_pw, &mut actions);
+                let _ = form::render_profile_form(ui, &mut self.form_key, &mut actions);
+                let _ = render_host_key_dialog(ui, &self.host_unknown);
+                let _ = render_host_key_dialog(ui, &self.host_mismatch);
+                let _ = render_secret_prompt_dialog(ui, &mut self.secret_pw);
+                let _ = render_secret_prompt_dialog(ui, &mut self.secret_key);
+            }
+        }
+
+        let base_profile = test_profile("p1", "Prod API", Some("Production"), "10.0.0.1");
+
+        for (pref, expected_locale) in [
+            (LanguagePreference::En, ResolvedLocale::En),
+            (LanguagePreference::ZhCn, ResolvedLocale::ZhCn),
+        ] {
+            assert_eq!(apply_locale(pref), expected_locale);
+
+            // Verify validation messages localize per active locale.
+            let empty_host = ProfileFormState::default();
+            assert_eq!(
+                empty_host.validate().unwrap_err(),
+                t!("profiles.validation.host_empty").as_ref()
+            );
+
+            let empty_user = ProfileFormState {
+                host: "example.com".to_string(),
+                username: String::new(),
+                ..Default::default()
+            };
+            assert_eq!(
+                empty_user.validate().unwrap_err(),
+                t!("profiles.validation.username_empty").as_ref()
+            );
+
+            let bad_port = ProfileFormState {
+                host: "example.com".to_string(),
+                username: "alice".to_string(),
+                port: "0".to_string(),
+                ..Default::default()
+            };
+            assert_eq!(
+                bad_port.validate().unwrap_err(),
+                t!("profiles.validation.port_invalid").as_ref()
+            );
+
+            let bad_keepalive = ProfileFormState {
+                host: "example.com".to_string(),
+                username: "alice".to_string(),
+                keepalive_secs: "abc".to_string(),
+                ..Default::default()
+            };
+            assert_eq!(
+                bad_keepalive.validate().unwrap_err(),
+                t!("profiles.validation.keepalive_invalid").as_ref()
+            );
+
+            let empty_key = ProfileFormState {
+                host: "example.com".to_string(),
+                username: "alice".to_string(),
+                use_private_key: true,
+                key_path: String::new(),
+                ..Default::default()
+            };
+            assert_eq!(
+                empty_key.validate().unwrap_err(),
+                t!("profiles.validation.key_path_empty").as_ref()
+            );
+
+            if expected_locale == ResolvedLocale::En {
+                assert_eq!(t!("profiles.list.new_profile"), "New Profile");
+                assert_eq!(t!("profiles.host_key.verify_title"), "Verify SSH Host Key");
+                assert_eq!(
+                    t!("profiles.secret_prompt.password_title", name = "Prod API"),
+                    "Password for Prod API"
+                );
+            } else {
+                assert_eq!(t!("profiles.list.new_profile"), "新建配置");
+                assert_eq!(t!("profiles.host_key.verify_title"), "验证 SSH 主机密钥");
+                assert_eq!(
+                    t!("profiles.secret_prompt.password_title", name = "Prod API"),
+                    "输入 Prod API 的密码"
+                );
+            }
+
+            let mut form_key = ProfileFormState::from_profile(&base_profile);
+            form_key.use_private_key = true;
+            let mut app = DialogsHarness {
+                form_pw: ProfileFormState {
+                    error: Some(t!("profiles.validation.host_empty").into_owned()),
+                    ..Default::default()
+                },
+                form_key,
+                host_unknown: HostKeyPrompt::new(
+                    "prod.example.com".to_string(),
+                    22,
+                    "ssh-ed25519".to_string(),
+                    "SHA256:abc".to_string(),
+                    false,
+                    None,
+                    |_| {},
+                ),
+                host_mismatch: HostKeyPrompt::new(
+                    "prod.example.com".to_string(),
+                    22,
+                    "ssh-ed25519".to_string(),
+                    "SHA256:new".to_string(),
+                    true,
+                    Some("SHA256:old".to_string()),
+                    |_| {},
+                ),
+                secret_pw: SecretPromptState {
+                    profile: base_profile.clone(),
+                    is_passphrase: false,
+                    reconnect_active_tab: false,
+                    secret: String::new(),
+                    save_to_keyring: true,
+                },
+                secret_key: SecretPromptState {
+                    profile: base_profile.clone(),
+                    is_passphrase: true,
+                    reconnect_active_tab: false,
+                    secret: String::new(),
+                    save_to_keyring: false,
+                },
+                opened: false,
+            };
+
+            let mut target = Offscreen::new(960.0, 720.0, 1.0).expect("offscreen");
+            let mut ctx = Context::new(Theme::dark());
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+        }
+    }
 }

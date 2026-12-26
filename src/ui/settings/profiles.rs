@@ -2,6 +2,7 @@
 
 use cpui::{Color, IconName, Rect, Scrollbar, Ui};
 
+use crate::i18n::t;
 use crate::profile::{SshAuthMethod, filter_profiles};
 use crate::ui::ChromeColors;
 use crate::ui::profiles::{
@@ -30,9 +31,9 @@ pub(super) fn render_profiles_category(
         profile_panel.focus_search_pending = false;
 
         let heading = if form_state.editing_id.is_some() {
-            "Edit SSH Profile"
+            t!("profiles.form.edit_title")
         } else {
-            "New SSH Profile"
+            t!("profiles.form.new_title")
         };
         let mut back_clicked = false;
         let mut close_form = false;
@@ -41,7 +42,7 @@ pub(super) fn render_profiles_category(
             ui.column().fill().max_w(680).gap(12).children(|ui| {
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
                     if ui
-                        .button("Back to Profiles")
+                        .button(t!("profiles.form.back_to_profiles"))
                         .icon(IconName::ArrowLeft)
                         .small()
                         .ghost()
@@ -100,7 +101,7 @@ fn render_profile_list(
             .items_center()
             .children(|ui| {
                 let new_resp = ui
-                    .button("New Profile")
+                    .button(t!("profiles.list.new_profile"))
                     .icon(IconName::Plus)
                     .primary()
                     .response();
@@ -114,7 +115,7 @@ fn render_profile_list(
                 }
 
                 let import_resp = ui
-                    .button("Import ~/.ssh/config")
+                    .button(t!("profiles.list.import_ssh_config"))
                     .icon(IconName::Download)
                     .outline()
                     .response();
@@ -128,9 +129,9 @@ fn render_profile_list(
 
                 ui.spacer();
                 let label = if profiles.len() == 1 {
-                    "1 profile".to_string()
+                    t!("profiles.list.count_one")
                 } else {
-                    format!("{} profiles", profiles.len())
+                    t!("profiles.list.count_many", count = profiles.len())
                 };
                 ui.text(label)
                     .text_size(11.5)
@@ -142,7 +143,7 @@ fn render_profile_list(
         ui.row().w_fill().max_w(760).children(|ui| {
             let search_resp = ui
                 .text_input(&mut profile_panel.search_query)
-                .placeholder("Filter by name, host, user, or group…")
+                .placeholder(t!("profiles.list.search_placeholder"))
                 .icon(IconName::Search)
                 .clearable()
                 .w_fill()
@@ -186,10 +187,11 @@ fn render_profile_list(
         if !groups.is_empty() {
             ui.flow().w_fill().max_w(760).gap(6).children(|ui| {
                 let all_active = profile_panel.selected_group.is_none();
+                let all_label = t!("profiles.list.filter_all");
                 let all_btn = if all_active {
-                    ui.button("All").small().primary()
+                    ui.button(all_label).small().primary()
                 } else {
-                    ui.button("All").small().outline()
+                    ui.button(all_label).small().outline()
                 };
                 if all_btn.clicked() {
                     profile_panel.selected_group = None;
@@ -271,12 +273,17 @@ fn render_profile_list(
                 .items_center()
                 .children(|ui| {
                     let msg = if profiles.is_empty() {
-                        "No SSH profiles yet. Create one or import ~/.ssh/config."
+                        t!("profiles.list.empty_no_profiles")
                     } else {
-                        "No SSH profiles match the current filter."
+                        t!("profiles.list.empty_no_match")
                     };
                     ui.text(msg).muted();
-                    if !profiles.is_empty() && ui.button("Clear Filter").small().outline().clicked()
+                    if !profiles.is_empty()
+                        && ui
+                            .button(t!("profiles.list.clear_filter"))
+                            .small()
+                            .outline()
+                            .clicked()
                     {
                         profile_panel.clear_filters();
                     }
@@ -294,8 +301,10 @@ fn render_profile_list(
                     for profile in filtered {
                         ui.key(&profile.id, |ui| {
                             let auth_badge = match &profile.auth {
-                                SshAuthMethod::Password => "Password",
-                                SshAuthMethod::PrivateKey { .. } => "Private Key",
+                                SshAuthMethod::Password => t!("profiles.auth.password"),
+                                SshAuthMethod::PrivateKey { .. } => {
+                                    t!("profiles.auth.private_key")
+                                }
                             };
 
                             ui.row()
@@ -335,8 +344,11 @@ fn render_profile_list(
                                     });
 
                                     ui.row().gap(6).items_center().children(|ui| {
-                                        let connect_resp =
-                                            ui.button("Connect").small().primary().response();
+                                        let connect_resp = ui
+                                            .button(t!("profiles.list.connect"))
+                                            .small()
+                                            .primary()
+                                            .response();
                                         #[cfg(test)]
                                         state
                                             .content_rects
@@ -347,7 +359,7 @@ fn render_profile_list(
                                                 .push(ProfilePanelAction::Connect(profile.clone()));
                                         }
                                         if ui
-                                            .button("Edit")
+                                            .button(t!("common.edit"))
                                             .icon(IconName::Edit)
                                             .small()
                                             .ghost()
@@ -358,7 +370,7 @@ fn render_profile_list(
                                                 Some(ProfileFormState::from_profile(profile));
                                         }
                                         if ui
-                                            .button("Delete")
+                                            .button(t!("common.delete"))
                                             .icon(IconName::Trash)
                                             .small()
                                             .ghost()
@@ -381,7 +393,8 @@ fn render_profile_list(
 }
 
 fn notice_dismiss_button(ui: &mut Ui<'_>) -> bool {
-    let resp = ui.canvas(20, 20).aria_label("Dismiss notice").paint(|p| {
+    let dismiss_label = t!("profiles.list.dismiss_notice");
+    let resp = ui.canvas(20, 20).aria_label(&dismiss_label).paint(|p| {
         let hovered = p.response().hovered();
         if hovered {
             p.rounded(
@@ -397,6 +410,6 @@ fn notice_dismiss_button(ui: &mut Ui<'_>) -> bool {
         };
         p.icon(IconName::Close, Rect::new(4.0, 4.0, 12.0, 12.0), color);
     });
-    ui.tooltip(&resp, "Dismiss");
+    ui.tooltip(&resp, t!("profiles.list.dismiss_tooltip"));
     resp.clicked()
 }
