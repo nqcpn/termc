@@ -50,7 +50,7 @@ settings:
     horizontal: "Horizontal"
     vertical: "Vertical"
     collapse_vertical_rail: "Collapse vertical tab rail by default"
-    collapse_vertical_rail_desc: "Start vertical tabs in the compact 48px icon rail with hover-peek expansion. Applies immediately and saves to settings.toml."
+    collapse_vertical_rail_desc: "Start vertical tabs in the compact 40px icon rail with hover-peek expansion. Applies immediately and saves to settings.toml."
     restore_session: "Restore previous session on startup"
     restore_session_desc: "Save open windows, tabs, groups, and layout when closing Termc and restore them on next launch."
 

@@ -50,7 +50,7 @@ settings:
     horizontal: "水平"
     vertical: "垂直"
     collapse_vertical_rail: "默认折叠垂直标签栏"
-    collapse_vertical_rail_desc: "垂直标签页默认以紧凑的 48px 图标栏启动，悬停时自动展开预览。更改会立即生效并保存到 settings.toml。"
+    collapse_vertical_rail_desc: "垂直标签页默认以紧凑的 40px 图标栏启动，悬停时自动展开预览。更改会立即生效并保存到 settings.toml。"
     restore_session: "启动时恢复上次会话"
     restore_session_desc: "关闭 Termc 时保存打开的窗口、标签页、分组和布局，并在下次启动时自动恢复。"
 
