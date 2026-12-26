@@ -1,7 +1,7 @@
 //! Modal overlays & full-workspace Settings view, Host Key verification,
 //! runtime Password/Passphrase prompt, Rename Tab dialog, and Edit Group dialog.
 
-use cpui::{Key, KeyCode, Shortcut, Ui};
+use cpui::Ui;
 
 use crate::i18n::t;
 use crate::profile::{SshImportReport, SshProfile, load_default_ssh_config};
@@ -324,16 +324,12 @@ impl TermcApp {
                 SettingsAction::SetDefaultVerticalTabs(vertical) => {
                     self.update_settings(|s| s.default_vertical_tabs = vertical);
                     self.window.vertical_tabs = vertical;
-                    self.window.vertical_rail_hover_peek = false;
-                    self.window.vertical_rail_expanded_menu_open = false;
-                    self.window.vertical_rail_peek_suppressed = false;
+                    self.window.reset_vertical_rail_peek();
                 }
                 SettingsAction::SetDefaultVerticalRailCollapsed(collapsed) => {
                     self.update_settings(|s| s.default_vertical_rail_collapsed = collapsed);
                     self.window.vertical_rail_collapsed = collapsed;
-                    self.window.vertical_rail_hover_peek = false;
-                    self.window.vertical_rail_expanded_menu_open = false;
-                    self.window.vertical_rail_peek_suppressed = false;
+                    self.window.reset_vertical_rail_peek();
                 }
                 SettingsAction::SetRestorePreviousSession(enabled) => {
                     self.update_settings(|s| s.restore_previous_session = enabled);
@@ -389,21 +385,9 @@ impl TermcApp {
             && self.window.overlays.profile_panel.form.is_none()
             && !self.has_modal_input_capture()
             && !self.window.notifications.is_panel_open()
+            && super::shortcuts::take_plain_escape(ui)
         {
-            let esc_shortcut = Shortcut::new(Key::Escape);
-            let esc_shortcut_pressed = ui.shortcut_pressed(esc_shortcut);
-            let has_any_esc_shortcut = ui.input().shortcuts.iter().any(|s| {
-                !s.mods.ctrl
-                    && !s.mods.alt
-                    && !s.mods.shift
-                    && !s.mods.cmd
-                    && s.key == KeyCode::Named(Key::Escape)
-            });
-            let raw_esc = !has_any_esc_shortcut && ui.take_key(Key::Escape);
-            if esc_shortcut_pressed || raw_esc {
-                let _ = ui.take_key(Key::Escape);
-                close_requested = true;
-            }
+            close_requested = true;
         }
 
         if close_requested {

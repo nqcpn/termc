@@ -34,6 +34,29 @@ pub(super) const TERMINAL_CLAIMED_KEYS: &[Key] = &[
     Key::F12,
 ];
 
+/// Consume a plain `Esc` press (no modifiers) via `ui.shortcut_pressed(...)` +
+/// `ui.take_key(Key::Escape)` so it is never left unconsumed in `shortcuts` or
+/// `keys` for downstream handlers in the same frame, while respecting popups or
+/// widgets that already claimed `Shortcut::new(Key::Escape)`.
+pub(super) fn take_plain_escape(ui: &mut Ui<'_>) -> bool {
+    let esc_shortcut = Shortcut::new(Key::Escape);
+    let esc_shortcut_pressed = ui.shortcut_pressed(esc_shortcut);
+    let has_any_esc_shortcut = ui.input().shortcuts.iter().any(|s| {
+        !s.mods.ctrl
+            && !s.mods.alt
+            && !s.mods.shift
+            && !s.mods.cmd
+            && s.key == KeyCode::Named(Key::Escape)
+    });
+    let raw_esc = !has_any_esc_shortcut && ui.take_key(Key::Escape);
+    if esc_shortcut_pressed || raw_esc {
+        let _ = ui.take_key(Key::Escape);
+        true
+    } else {
+        false
+    }
+}
+
 impl TermcApp {
     /// Process global multi-tab & SSH manager keyboard shortcuts before forwarding keys to the PTY.
     pub(super) fn handle_global_shortcuts(&mut self, ui: &mut Ui<'_>) -> Option<Shortcut> {
@@ -42,23 +65,15 @@ impl TermcApp {
             return None;
         }
 
-        // Let Esc close the Notification Center panel without leaking `\x1b` to the PTY.
-        if !self.has_modal_input_capture() && self.window.notifications.is_panel_open() {
-            let esc_shortcut = ui.input().shortcuts.iter().any(|s| {
-                !s.mods.ctrl
-                    && !s.mods.alt
-                    && !s.mods.shift
-                    && !s.mods.cmd
-                    && s.key == KeyCode::Named(Key::Escape)
-            });
-            if ui.take_key(Key::Escape) || esc_shortcut {
-                self.window.notifications.close_panel();
-                self.window.notification_panel_rect = None;
-                if !self.has_blocking_modal(ui) {
-                    self.window.viewport.request_focus();
-                }
-                return Some(Shortcut::new(Key::Escape));
+        // Let Esc close the Notification Center panel without leaking `\x1b` to the PTY
+        // or falling through to Settings in the same frame.
+        if self.window.notifications.is_panel_open() && take_plain_escape(ui) {
+            self.window.notifications.close_panel();
+            self.window.notification_panel_rect = None;
+            if !self.has_blocking_modal(ui) {
+                self.window.viewport.request_focus();
             }
+            return Some(Shortcut::new(Key::Escape));
         }
 
         let shortcuts: Vec<Shortcut> = ui.input().shortcuts.clone();
@@ -83,9 +98,7 @@ impl TermcApp {
                 && matches!(shortcut.key, KeyCode::Char(',' | '<'))
             {
                 self.window.vertical_tabs = !self.window.vertical_tabs;
-                self.window.vertical_rail_hover_peek = false;
-                self.window.vertical_rail_expanded_menu_open = false;
-                self.window.vertical_rail_peek_suppressed = false;
+                self.window.reset_vertical_rail_peek();
                 if !self.has_blocking_modal(ui) {
                     self.window.viewport.request_focus();
                 }

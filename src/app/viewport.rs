@@ -3,7 +3,7 @@
 //!
 //! Pointer handling (`handle_pointer_input`) is intentionally isolated from
 //! keyboard/IME dispatch (`handle_keyboard_and_ime_input`) and grid/blink
-//! management so terminal mouse-event reporting can plug cleanly into the
+//! management so terminal mouse-event reporting integrates cleanly at the
 //! pointer seam.
 
 use std::time::{Duration, Instant};
