@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use cpui::{IconName, Shortcut, Ui};
 
+use crate::i18n::t;
 use crate::profile::SshProfile;
 use crate::session::ShellProfile;
 use crate::ui::titlebar::TitlebarAction;
@@ -19,7 +20,7 @@ enum SshMenuLayout<'a> {
     /// Single top-level `SSH Profiles (N) ▸` submenu (when `> 5` profiles and none have a group).
     SingleSubmenu(Vec<&'a SshProfile>),
     /// Top-level per-group submenus (`<Group> (N) ▸`, plus optional `No Group (N) ▸`), max 2 levels.
-    GroupedSubmenus(Vec<(String, Vec<&'a SshProfile>)>),
+    GroupedSubmenus(Vec<(SshGroupBucket, Vec<&'a SshProfile>)>),
 }
 
 /// Organize SSH profiles for the New Tab dropdown (always at most 2 levels):
@@ -60,11 +61,32 @@ fn organize_ssh_menu_groups(profiles: &[SshProfile]) -> SshMenuLayout<'_> {
         return SshMenuLayout::SingleSubmenu(ungrouped);
     }
 
-    let mut buckets: Vec<(String, Vec<&SshProfile>)> = grouped.into_values().collect();
+    let mut buckets: Vec<(SshGroupBucket, Vec<&SshProfile>)> = grouped
+        .into_values()
+        .map(|(name, items)| (SshGroupBucket::Named(name), items))
+        .collect();
     if !ungrouped.is_empty() {
-        buckets.push(("No Group".to_string(), ungrouped));
+        buckets.push((SshGroupBucket::NoGroup, ungrouped));
     }
     SshMenuLayout::GroupedSubmenus(buckets)
+}
+
+/// Display name of a bucket in the grouped SSH profile submenu layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SshGroupBucket {
+    /// User-defined profile group name.
+    Named(String),
+    /// Fallback bucket for profiles without a group (`"No Group"`).
+    NoGroup,
+}
+
+impl SshGroupBucket {
+    fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Named(name) => std::borrow::Cow::Borrowed(name.as_str()),
+            Self::NoGroup => t!("titlebar.launcher.no_group"),
+        }
+    }
 }
 
 fn format_ssh_menu_label(profile: &SshProfile) -> String {
@@ -94,7 +116,7 @@ fn render_ssh_profile_menu_items(
     if overflow > 0 {
         ui.menu_separator();
         if ui
-            .menu_item(format!("More… (+{overflow} in SSH Profiles)"))
+            .menu_item(t!("titlebar.launcher.more_profiles", count = overflow))
             .icon(IconName::Settings)
             .clicked()
         {
@@ -111,11 +133,15 @@ pub(crate) fn render_launcher_dropdown(
     ssh_profiles: &[SshProfile],
     actions: &mut Vec<TitlebarAction>,
 ) {
-    ui.menu_label("Local Shells");
+    ui.menu_label(t!("titlebar.launcher.local_shells"));
     for shell in available_shells {
         let is_default = shell.id == default_shell.id;
         let label = if is_default {
-            format!("{} (Default)", shell.name)
+            t!(
+                "titlebar.launcher.shell_default",
+                name = shell.name.as_str()
+            )
+            .into_owned()
         } else {
             shell.name.clone()
         };
@@ -128,33 +154,40 @@ pub(crate) fn render_launcher_dropdown(
         SshMenuLayout::Empty => {}
         SshMenuLayout::Inline(items) => {
             ui.menu_separator();
-            ui.menu_label("SSH Profiles");
+            ui.menu_label(t!("titlebar.launcher.ssh_profiles"));
             render_ssh_profile_menu_items(ui, &items, actions);
         }
         SshMenuLayout::SingleSubmenu(items) => {
             ui.menu_separator();
-            ui.submenu(format!("SSH Profiles ({})", items.len()))
-                .icon(IconName::Lock)
-                .children(|ui| {
-                    render_ssh_profile_menu_items(ui, &items, actions);
-                });
+            ui.submenu(t!(
+                "titlebar.launcher.ssh_profiles_count",
+                count = items.len()
+            ))
+            .icon(IconName::Lock)
+            .children(|ui| {
+                render_ssh_profile_menu_items(ui, &items, actions);
+            });
         }
         SshMenuLayout::GroupedSubmenus(buckets) => {
             ui.menu_separator();
-            ui.menu_label("SSH Profiles");
+            ui.menu_label(t!("titlebar.launcher.ssh_profiles"));
             for (group_name, members) in &buckets {
-                ui.submenu(format!("{group_name} ({})", members.len()))
-                    .icon(IconName::Folder)
-                    .children(|ui| {
-                        render_ssh_profile_menu_items(ui, members, actions);
-                    });
+                ui.submenu(t!(
+                    "titlebar.launcher.group_count",
+                    name = group_name.display_name().as_ref(),
+                    count = members.len()
+                ))
+                .icon(IconName::Folder)
+                .children(|ui| {
+                    render_ssh_profile_menu_items(ui, members, actions);
+                });
             }
         }
     }
 
     ui.menu_separator();
     if ui
-        .menu_item("Manage SSH Profiles…")
+        .menu_item(t!("titlebar.launcher.manage_ssh_profiles"))
         .icon(IconName::Settings)
         .shortcut(Shortcut::new('p').ctrl().shift())
         .clicked()
@@ -216,11 +249,11 @@ mod tests {
         match organize_ssh_menu_groups(&large_grouped) {
             SshMenuLayout::GroupedSubmenus(buckets) => {
                 assert_eq!(buckets.len(), 3);
-                assert_eq!(buckets[0].0, "dev");
+                assert_eq!(buckets[0].0, SshGroupBucket::Named("dev".to_string()));
                 assert_eq!(buckets[0].1.len(), 2);
-                assert_eq!(buckets[1].0, "Prod");
+                assert_eq!(buckets[1].0, SshGroupBucket::Named("Prod".to_string()));
                 assert_eq!(buckets[1].1.len(), 2);
-                assert_eq!(buckets[2].0, "No Group");
+                assert_eq!(buckets[2].0, SshGroupBucket::NoGroup);
                 assert_eq!(buckets[2].1.len(), 2);
             }
             other => panic!("expected GroupedSubmenus, got {other:?}"),
