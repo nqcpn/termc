@@ -22,6 +22,11 @@ use crate::ui::titlebar::compute_detached_window_position;
 
 use super::{AppServices, TermcApp, WindowState};
 
+/// Outcome of merging a tab into another window.
+pub(super) struct MergeTabOutcome {
+    pub(super) source_empty: bool,
+}
+
 /// Placeholder session backend used when restoring a password-auth SSH profile
 /// that has no stored password in the OS credential store. Keeps the tab open
 /// without prompting modally during startup so pressing Enter or clicking
@@ -297,6 +302,7 @@ fn spawn_local_tab_into(
             scrollback,
         );
         let id = window.tabs.add_tab(shell.clone(), term);
+        window.note_tab_added();
         window.viewport.on_session_started();
         return Some(id);
     }
@@ -314,6 +320,7 @@ fn spawn_local_tab_into(
                 scrollback,
             );
             let id = window.tabs.add_tab(shell.clone(), term);
+            window.note_tab_added();
             window.viewport.on_session_started();
             Some(id)
         }
@@ -356,6 +363,7 @@ fn spawn_restored_ssh_tab_into(
         term.poll_session();
         let _ = term.drain_notices();
         let id = window.tabs.add_ssh_tab(profile, term);
+        window.note_tab_added();
         window.spawn_error = None;
         window.viewport.on_session_started();
         return id;
@@ -376,6 +384,7 @@ fn spawn_restored_ssh_tab_into(
         TerminalState::with_scrollback(profile.name.clone(), size, Box::new(session), scrollback);
     term.set_connecting(format!("Connecting to {}:{}…", profile.host, profile.port));
     let id = window.tabs.add_ssh_tab(profile, term);
+    window.note_tab_added();
     window.spawn_error = None;
     window.viewport.on_session_started();
     id
@@ -602,22 +611,26 @@ impl TermcApp {
         }
     }
 
+    /// True when some other (non-active) window is open with tabs and is not
+    /// already closing (neither transferred away nor explicitly emptied).
     pub(super) fn has_other_live_windows(&self) -> bool {
         self.inactive_windows
             .values()
-            .any(|state| !state.closing_after_transfer && !state.tabs.is_empty())
+            .any(|state| !state.is_closing() && !state.tabs.is_empty())
     }
 
+    /// True when any window other than `excluded` is open with tabs and is not
+    /// already closing.
     fn has_live_window_other_than(&self, excluded: Window) -> bool {
         if self.active_window != excluded
-            && !self.window.closing_after_transfer
+            && !self.window.is_closing()
             && !self.window.tabs.is_empty()
         {
             return true;
         }
-        self.inactive_windows.iter().any(|(&win, state)| {
-            win != excluded && !state.closing_after_transfer && !state.tabs.is_empty()
-        })
+        self.inactive_windows
+            .iter()
+            .any(|(&win, state)| win != excluded && !state.is_closing() && !state.tabs.is_empty())
     }
 
     pub(super) fn close_pane_sftp(&mut self, pane_id: PaneId) {
@@ -700,6 +713,7 @@ impl TermcApp {
         } else {
             self.window.tabs.add_ssh_tab(profile, term);
         }
+        self.window.note_tab_added();
 
         self.window.spawn_error = None;
         self.window.viewport.on_session_started();
@@ -874,12 +888,15 @@ impl TermcApp {
     /// Explicitly closing the last remaining tab(s) of the final live window
     /// must not snapshot those just-closed tabs as zombies. Delete any existing
     /// `session.toml` (including a stale earlier snapshot) so the next launch
-    /// opens one fresh default local shell. When other live windows still
-    /// exist, leave persistence to the normal window-close path, which
-    /// snapshots those remaining windows as the emptied window closes.
+    /// opens one fresh default local shell. When another non-closing window
+    /// still has tabs at this moment, only mark this window as closing: it must
+    /// never clear `session.toml` later (another window such as a surviving
+    /// Window 1 may save its snapshot before this window's teardown runs).
     fn finish_explicit_tab_close(&mut self, ui: &mut Ui<'_>) {
+        let final_window = !self.has_other_live_windows();
         self.window.explicitly_closed_last_tab = true;
-        if !self.has_other_live_windows() {
+        self.window.explicitly_closed_final_window = final_window;
+        if final_window {
             self.clear_saved_session();
         }
         ui.request_close();
@@ -960,14 +977,20 @@ impl TermcApp {
     /// Close only `window`'s tabs/sessions without affecting other open windows.
     pub(super) fn close_window_state(&mut self, window: Window) {
         let closing_last_live_window = !self.has_live_window_other_than(window);
-        let closing_explicit_tab_window = self.inactive_windows.get(&window).map_or_else(
-            || window == self.active_window && self.window.explicitly_closed_last_tab,
-            |state| state.explicitly_closed_last_tab,
-        );
+        let explicitly_closed_final_window = if window == self.active_window {
+            self.window.explicitly_closed_final_window
+        } else {
+            self.inactive_windows
+                .get(&window)
+                .is_some_and(|state| state.explicitly_closed_final_window)
+        };
         if closing_last_live_window {
-            if closing_explicit_tab_window {
-                // Window was emptied by an explicit last-tab close: never
-                // persist the closed tabs; ensure any stale snapshot is gone.
+            if explicitly_closed_final_window {
+                // Window was the final live window when its last tab(s) were
+                // explicitly closed: never persist the closed tabs; ensure any
+                // stale snapshot is gone. A non-final emptied window never
+                // clears here, so it cannot wipe a snapshot saved by another
+                // window during teardown.
                 self.clear_saved_session();
             } else {
                 self.save_session_snapshot_if_enabled();
@@ -1011,19 +1034,36 @@ impl TermcApp {
         insert_index: usize,
         ui: &mut Ui<'_>,
     ) -> bool {
+        let Some(outcome) = self.merge_tab_into_window_core(tab_id, target_window, insert_index)
+        else {
+            return false;
+        };
+        ui.waker().wake();
+        if outcome.source_empty {
+            ui.request_close();
+        }
+        true
+    }
+
+    /// Core of [`Self::merge_tab_into_window`] without UI side effects.
+    /// Returns `None` if the merge is invalid, otherwise whether the source
+    /// window became empty (so the caller should request its close).
+    pub(super) fn merge_tab_into_window_core(
+        &mut self,
+        tab_id: TabId,
+        target_window: Window,
+        insert_index: usize,
+    ) -> Option<MergeTabOutcome> {
         if target_window == self.active_window
             || !self.inactive_windows.contains_key(&target_window)
         {
-            return false;
+            return None;
         }
-        let Some(detached) = self.window.tabs.detach_tab_allow_empty(tab_id) else {
-            return false;
-        };
+        let detached = self.window.tabs.detach_tab_allow_empty(tab_id)?;
 
-        let Some(target_state) = self.inactive_windows.get_mut(&target_window) else {
-            return false;
-        };
+        let target_state = self.inactive_windows.get_mut(&target_window)?;
         let (_new_tab_id, pane_remap) = target_state.tabs.attach_tab_at(detached, insert_index);
+        target_state.note_tab_added();
         for (old_pid, new_pid) in pane_remap {
             if let Some(mut sftp) = self.window.sftp_states.remove(&old_pid) {
                 sftp.clear_cached_hit_rects();
@@ -1033,16 +1073,15 @@ impl TermcApp {
         target_state.viewport.on_tab_switched();
 
         self.pending_focus_window = Some(target_window);
-        ui.waker().wake();
 
-        if self.window.tabs.is_empty() {
+        let source_empty = self.window.tabs.is_empty();
+        if source_empty {
             self.window.closing_after_transfer = true;
             self.window.viewport.clear_selection_drag();
-            ui.request_close();
         } else {
             self.window.viewport.on_tab_switched();
         }
-        true
+        Some(MergeTabOutcome { source_empty })
     }
 
     /// Detach `tab_id` from the currently active window into a brand-new
@@ -1073,6 +1112,7 @@ impl TermcApp {
         new_state.vertical_rail_collapsed = self.window.vertical_rail_collapsed;
 
         let (_new_tab_id, pane_remap) = new_state.tabs.attach_tab(detached);
+        new_state.note_tab_added();
         for (old_pid, new_pid) in pane_remap {
             if let Some(mut sftp) = self.window.sftp_states.remove(&old_pid) {
                 sftp.clear_cached_hit_rects();

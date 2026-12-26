@@ -250,11 +250,18 @@ struct WindowState {
     /// True once this window donated its final tab to another window and is
     /// waiting for CPUI to finish closing it.
     closing_after_transfer: bool,
-    /// True once the user explicitly closed every remaining tab of this window
-    /// (tab X, middle-click, Ctrl+Shift+W, Close Group, Close All) and the
-    /// window is waiting for CPUI to finish closing it. Explicit last-tab close
-    /// clears the saved session snapshot instead of preserving closed tabs.
+    /// True while the user has explicitly closed every remaining tab of this
+    /// window (tab X, middle-click, Ctrl+Shift+W, Close Group, Close All) and
+    /// the window is waiting for CPUI to finish closing it. Explicit last-tab
+    /// close clears the saved session snapshot instead of preserving closed
+    /// tabs. Cleared whenever a tab is spawned, reconnected, or merged into
+    /// this window so a stale flag never survives and later wipes a snapshot.
     explicitly_closed_last_tab: bool,
+    /// True only when this window was the final live window at the moment its
+    /// last tab(s) were explicitly closed. Only such a window may clear
+    /// `session.toml` in `close_window_state`; a non-final emptied window must
+    /// never wipe a snapshot saved by another window that closes later.
+    explicitly_closed_final_window: bool,
     /// Edge-style Vertical Tabs layout preference (false = Horizontal, true = Vertical).
     vertical_tabs: bool,
     /// When `vertical_tabs` is true, whether the left rail is collapsed to compact icon mode.
@@ -319,6 +326,7 @@ impl WindowState {
             initialized: false,
             closing_after_transfer: false,
             explicitly_closed_last_tab: false,
+            explicitly_closed_final_window: false,
             vertical_tabs: settings.default_vertical_tabs,
             vertical_rail_collapsed: settings.default_vertical_rail_collapsed,
             vertical_rail_hover_peek: false,
@@ -354,6 +362,21 @@ impl WindowState {
             notification_error_status_rect: None,
             notification_panel_rect: None,
         }
+    }
+
+    /// True when this window has been emptied by an explicit last-tab close
+    /// and is waiting for CPUI to finish closing it. Treated like
+    /// `closing_after_transfer` so a closing window never accepts drops.
+    pub(super) fn is_closing(&self) -> bool {
+        self.closing_after_transfer || self.explicitly_closed_last_tab
+    }
+
+    /// Record that a tab is now present in this window. Any pending explicit
+    /// last-tab close state is stale and must not exclude this window from
+    /// snapshots or clear `session.toml` when it later closes.
+    pub(super) fn note_tab_added(&mut self) {
+        self.explicitly_closed_last_tab = false;
+        self.explicitly_closed_final_window = false;
     }
 
     pub(super) fn apply_font_size(&mut self, font_size: f32) {
@@ -633,7 +656,7 @@ impl App for TermcApp {
 
         self.sync_window_geometry(ui);
 
-        if self.window.closing_after_transfer {
+        if self.window.is_closing() {
             ui.column()
                 .fill()
                 .bg(self.window.palette.background)
@@ -6160,6 +6183,281 @@ mod tests {
         );
         assert_eq!(final_saved.windows[0].groups.len(), 1);
         assert_eq!(final_saved.windows[0].groups[0].name, "Win1 Group");
+    }
+
+    #[test]
+    fn offscreen_session_window2_teardown_after_window1_request_close_preserves_snapshot() {
+        use crate::profile::ProfileStore;
+
+        let dir = ScopedTempDir::new("win2_teardown_order");
+        let settings_path = dir.path.join("settings.toml");
+        let session_path = dir.path.join("session.toml");
+        let profiles_path = dir.path.join("profiles.toml");
+
+        let mut settings_store = SettingsStore::load_from(settings_path);
+        settings_store
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app = TermcApp::new_with_test_stores(
+            settings_store,
+            SessionStore::at_path(session_path.clone()),
+            ProfileStore::load(profiles_path),
+        );
+        app.window.initialized = true;
+        let (b1, _, _) = TrackingBackend::new();
+        let t1 = app.window.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("W1".to_string(), GridSize::new(80, 24), b1),
+        );
+        app.window
+            .tabs
+            .set_tab_title(t1, Some("Win1 Saved Tab".to_string()));
+
+        let win2_key = Window::named(("termc-window", 2u64));
+        let mut state2 = WindowState::new(2, app.services.settings_store.settings());
+        state2.initialized = true;
+        let (b2, _, _) = TrackingBackend::new();
+        let t2 = state2.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("W2".to_string(), GridSize::new(80, 24), b2),
+        );
+        state2
+            .tabs
+            .set_tab_title(t2, Some("Win2 Emptying".to_string()));
+        app.inactive_windows.insert(win2_key, state2);
+        app.next_window_id = 3;
+
+        // Frame Window 2 to activate it, then explicitly close its only tab.
+        let mut target_win2 = Offscreen::new(1100.0, 700.0, 1.0).expect("win2 offscreen");
+        let mut ctx_win2 = Context::new(Theme::dark());
+        ctx_win2.set_windows(win2_key, &[Window::MAIN, win2_key]);
+        ctx_win2.frame(&mut target_win2, &mut app);
+        assert_eq!(app.active_window, win2_key);
+
+        ctx_win2.input.push_shortcut(Shortcut::command('w').shift());
+        let out_win2 = ctx_win2.frame(&mut target_win2, &mut app);
+        assert!(out_win2.request_close);
+        assert!(app.window.tabs.is_empty());
+        assert!(app.window.explicitly_closed_last_tab);
+        assert!(
+            !app.window.explicitly_closed_final_window,
+            "Window 2 was not the final live window when it emptied"
+        );
+
+        // Before Window 2's teardown runs, Window 1 closes via RequestClose (frame
+        // on MAIN then click titlebar X), saving Window 1's snapshot.
+        let mut target_main = Offscreen::new(1100.0, 700.0, 1.0).expect("main offscreen");
+        let mut ctx_main = Context::new(Theme::dark());
+        ctx_main.set_windows(Window::MAIN, &[Window::MAIN, win2_key]);
+        ctx_main.frame(&mut target_main, &mut app);
+        assert_eq!(app.active_window, Window::MAIN);
+        let close_btn = app.window.titlebar_close_button_rect;
+        assert!(close_btn.w > 0.0 && close_btn.h > 0.0);
+        let center = (
+            close_btn.x + close_btn.w * 0.5,
+            close_btn.y + close_btn.h * 0.5,
+        );
+        ctx_main.input.pointer = Some(center);
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.pressed = false;
+        ctx_main.input.released = true;
+        ctx_main.input.down = false;
+        let out_main = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+        assert!(
+            out_main.request_close,
+            "RequestClose on Window 1 must request close"
+        );
+        assert!(
+            session_path.exists(),
+            "RequestClose on Window 1 must save its snapshot"
+        );
+        let after_main_close = SessionStore::at_path(session_path.clone())
+            .load()
+            .expect("Window 1 snapshot exists after RequestClose");
+        assert_eq!(
+            after_main_close.windows[0].tabs[0].custom_title.as_deref(),
+            Some("Win1 Saved Tab")
+        );
+
+        // Now Window 2's close_window_state runs (CPUI close_requested for the
+        // previously emptied non-active window). It must NOT wipe Window 1's snapshot.
+        assert!(app.close_requested(win2_key));
+        let after_win2_teardown = SessionStore::at_path(session_path.clone())
+            .load()
+            .expect("Window 1 snapshot must survive Window 2 teardown");
+        assert_eq!(after_win2_teardown.windows.len(), 1);
+        assert_eq!(
+            after_win2_teardown.windows[0].tabs[0]
+                .custom_title
+                .as_deref(),
+            Some("Win1 Saved Tab")
+        );
+        drop(app);
+        assert!(
+            session_path.exists(),
+            "session.toml must remain after Window 2 teardown + Drop"
+        );
+        let final_saved = SessionStore::at_path(session_path)
+            .load()
+            .expect("session.toml remains readable");
+        assert_eq!(
+            final_saved.windows[0].tabs[0].custom_title.as_deref(),
+            Some("Win1 Saved Tab")
+        );
+    }
+
+    #[test]
+    fn offscreen_session_explicit_flag_cleared_when_tab_spawned_or_merged_before_close() {
+        use crate::profile::ProfileStore;
+
+        // Part A: spawning a new tab (Ctrl+Shift+T) after an explicit-empty
+        // state clears the flag so the window is saved instead of cleared.
+        let dir_a = ScopedTempDir::new("flag_clear_spawn");
+        let settings_path_a = dir_a.path.join("settings.toml");
+        let session_path_a = dir_a.path.join("session.toml");
+        let profiles_path_a = dir_a.path.join("profiles.toml");
+
+        let mut settings_a = SettingsStore::load_from(settings_path_a);
+        settings_a
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app_a = TermcApp::new_with_test_stores(
+            settings_a,
+            SessionStore::at_path(session_path_a.clone()),
+            ProfileStore::load(profiles_path_a),
+        );
+        app_a.window.initialized = true;
+        app_a.window.explicitly_closed_last_tab = true;
+        app_a.window.explicitly_closed_final_window = true;
+        // A flagged empty window requests close on every frame and does not
+        // accept UI interaction; the flag is cleared by spawning a tab.
+        let mut target_a = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx_a = Context::new(Theme::dark());
+        let frame_out = ctx_a.frame(&mut target_a, &mut app_a);
+        assert!(frame_out.request_close);
+        let shell_a = app_a.services.default_shell();
+        assert!(app_a.spawn_tab(&shell_a, cpui::Waker::new(|| {})).is_some());
+        assert_eq!(app_a.window.tabs.len(), 1);
+        assert!(
+            !app_a.window.explicitly_closed_last_tab,
+            "spawning a tab must clear explicitly_closed_last_tab"
+        );
+        assert!(!app_a.window.explicitly_closed_final_window);
+        ctx_a.frame(&mut target_a, &mut app_a);
+        ctx_a.input.push_shortcut(Shortcut::command('t').shift());
+        ctx_a.frame(&mut target_a, &mut app_a);
+        assert_eq!(app_a.window.tabs.len(), 2);
+        // The re-spawned window now closes as a normal window and saves its tabs.
+
+        assert!(app_a.close_requested(Window::MAIN));
+        let saved_a = SessionStore::at_path(session_path_a)
+            .load()
+            .expect("window with spawned tab must be saved, not cleared");
+        assert_eq!(saved_a.windows.len(), 1);
+        assert_eq!(saved_a.windows[0].tabs.len(), 2);
+        drop(app_a);
+
+        // Spawning via spawn_tab directly into a flagged window clears the flag
+        // even without going through the UI path.
+        let mut app_c = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(dir_a.path.join("settings_c.toml")),
+            SessionStore::at_path(dir_a.path.join("session_c.toml")),
+            ProfileStore::load(dir_a.path.join("profiles_c.toml")),
+        );
+        app_c.window.initialized = true;
+        app_c.window.explicitly_closed_last_tab = true;
+        app_c.window.explicitly_closed_final_window = true;
+        let shell = app_c.services.default_shell();
+        let waker = cpui::Waker::new(|| {});
+        assert!(app_c.spawn_tab(&shell, waker).is_some());
+        assert!(
+            !app_c.window.explicitly_closed_last_tab,
+            "spawn_tab must clear explicitly_closed_last_tab"
+        );
+        assert!(!app_c.window.explicitly_closed_final_window);
+        drop(app_c);
+
+        // Part B: merging a tab into a target window clears that window's stale
+        // explicit-close flag; when it later closes, its snapshot is saved.
+        // Cross-window merge shares `merge_tab_into_window_core` with the drag
+        // handler, so drive the core directly (no Ui needed).
+        let dir_b = ScopedTempDir::new("flag_clear_merge");
+        let settings_path_b = dir_b.path.join("settings.toml");
+        let session_path_b = dir_b.path.join("session.toml");
+        let profiles_path_b = dir_b.path.join("profiles.toml");
+
+        let mut settings_b = SettingsStore::load_from(settings_path_b.clone());
+        settings_b
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app_b = TermcApp::new_with_test_stores(
+            settings_b,
+            SessionStore::at_path(session_path_b.clone()),
+            ProfileStore::load(profiles_path_b),
+        );
+        app_b.window.initialized = true;
+        let (b1, _, _) = TrackingBackend::new();
+        let t1 = app_b.window.tabs.add_tab(
+            app_b.services.default_shell.clone(),
+            TerminalState::new("Source".to_string(), GridSize::new(80, 24), b1),
+        );
+        app_b
+            .window
+            .tabs
+            .set_tab_title(t1, Some("Merged Tab".to_string()));
+
+        let win2_key = Window::named(("termc-window", 2u64));
+        let (b2c, _, _) = TrackingBackend::new();
+        let mut state2 = WindowState::new(2, app_b.services.settings_store.settings());
+        state2.initialized = true;
+        let host_tab = state2.tabs.add_tab(
+            app_b.services.default_shell.clone(),
+            TerminalState::new("Win2 Host".to_string(), GridSize::new(80, 24), b2c),
+        );
+        state2
+            .tabs
+            .set_tab_title(host_tab, Some("Win2 Host".to_string()));
+        // Stale explicit-close flag on the target window before the merge.
+        state2.explicitly_closed_last_tab = true;
+        state2.explicitly_closed_final_window = true;
+        app_b.inactive_windows.insert(win2_key, state2);
+        app_b.next_window_id = 3;
+
+        let outcome = app_b
+            .merge_tab_into_window_core(t1, win2_key, 1)
+            .expect("merge into Window 2");
+        assert!(outcome.source_empty, "MAIN had only the merged tab");
+
+        let merged_win2 = app_b
+            .inactive_windows
+            .get(&win2_key)
+            .expect("win2 still tracked after merge");
+        assert_eq!(merged_win2.tabs.len(), 2);
+        assert!(
+            !merged_win2.explicitly_closed_last_tab,
+            "merging into a window must clear explicitly_closed_last_tab"
+        );
+        assert!(
+            !merged_win2.explicitly_closed_final_window,
+            "merging into a window must clear explicitly_closed_final_window"
+        );
+
+        // Close MAIN (empty after the transfer) and then Win2: the non-flagged
+        // Win2 close must save the merged tabs rather than clear the snapshot.
+        assert!(app_b.close_requested(Window::MAIN));
+        assert!(app_b.close_requested(win2_key));
+        let saved_b = SessionStore::at_path(session_path_b)
+            .load()
+            .expect("window with merged tab must be saved, not cleared");
+        assert_eq!(saved_b.windows.len(), 1);
+        assert_eq!(saved_b.windows[0].tabs.len(), 2);
+        drop(app_b);
     }
 
     #[test]

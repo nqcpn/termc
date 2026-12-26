@@ -869,7 +869,7 @@ impl TermcApp {
         let mut entries: Vec<(u64, WindowTargetView)> = self
             .inactive_windows
             .iter()
-            .filter(|(_, state)| !state.closing_after_transfer && !state.tabs.is_empty())
+            .filter(|(_, state)| !state.is_closing() && !state.tabs.is_empty())
             .map(|(&window, state)| {
                 let active_title = state
                     .tabs
@@ -895,11 +895,11 @@ impl TermcApp {
     /// Look up the native Win32 HWND (if any) for an open, non-closing Termc window.
     fn window_native_hwnd(&self, target: Window) -> Option<usize> {
         if target == self.active_window {
-            (!self.window.closing_after_transfer).then_some(self.window.geometry.native_hwnd)
+            (!self.window.is_closing()).then_some(self.window.geometry.native_hwnd)
         } else {
             self.inactive_windows
                 .get(&target)
-                .filter(|s| !s.closing_after_transfer)
+                .filter(|s| !s.is_closing())
                 .map(|s| s.geometry.native_hwnd)
         }
     }
@@ -950,15 +950,17 @@ impl TermcApp {
         #[cfg(windows)]
         if self.window.geometry.native_hwnd != 0 {
             let mut entries = Vec::with_capacity(1 + self.inactive_windows.len());
-            entries.push(crate::windows_hit_test::NativeWindowEntry {
-                window: self.active_window,
-                hwnd: self.window.geometry.native_hwnd,
-                fallback_scale: self.window.geometry.scale,
-                tab_rects: &self.window.tab_strip_rects,
-                drop_zone: self.window.active_drop_zone(),
-            });
+            if !self.window.is_closing() {
+                entries.push(crate::windows_hit_test::NativeWindowEntry {
+                    window: self.active_window,
+                    hwnd: self.window.geometry.native_hwnd,
+                    fallback_scale: self.window.geometry.scale,
+                    tab_rects: &self.window.tab_strip_rects,
+                    drop_zone: self.window.active_drop_zone(),
+                });
+            }
             for (&win, state) in &self.inactive_windows {
-                if !state.closing_after_transfer && state.geometry.native_hwnd != 0 {
+                if !state.is_closing() && state.geometry.native_hwnd != 0 {
                     entries.push(crate::windows_hit_test::NativeWindowEntry {
                         window: win,
                         hwnd: state.geometry.native_hwnd,
@@ -985,16 +987,18 @@ impl TermcApp {
         let source_bounds = self.window.geometry.bounds;
         let cursor_screen = (source_bounds.x + px, source_bounds.y + py);
         let mut candidates = Vec::with_capacity(1 + self.inactive_windows.len());
-        candidates.push(WindowDropCandidate {
-            window: self.active_window,
-            bounds: source_bounds,
-            scale: 1.0,
-            tab_rects: self.window.tab_strip_rects.clone(),
-            drop_zone: self.window.active_drop_zone(),
-            z_order: self.window.geometry.z_order,
-        });
+        if !self.window.is_closing() {
+            candidates.push(WindowDropCandidate {
+                window: self.active_window,
+                bounds: source_bounds,
+                scale: 1.0,
+                tab_rects: self.window.tab_strip_rects.clone(),
+                drop_zone: self.window.active_drop_zone(),
+                z_order: self.window.geometry.z_order,
+            });
+        }
         for (&win, state) in &self.inactive_windows {
-            if !state.closing_after_transfer {
+            if !state.is_closing() {
                 candidates.push(WindowDropCandidate {
                     window: win,
                     bounds: state.geometry.bounds,
