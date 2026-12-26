@@ -2,6 +2,7 @@
 
 use cpui::{IconName, Rect, Sizing, Ui};
 
+use crate::i18n::t;
 use crate::sftp::{TransferDirection, TransferItem, TransferStatus, format_bytes};
 use crate::ui::ChromeColors;
 
@@ -33,7 +34,7 @@ pub(super) fn render_transfers(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
         .gap(6)
         .children(|ui| {
             ui.row().w_fill().h(20).items_center().children(|ui| {
-                ui.text(format_args!("Transfers ({count})"))
+                ui.text(t!("sftp.transfers.header", count = count))
                     .text_size(11)
                     .font_semibold()
                     .text_color(ChromeColors::TEXT_MUTED);
@@ -42,7 +43,13 @@ pub(super) fn render_transfers(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
                     .transfers
                     .iter()
                     .any(|t| !matches!(t.status, TransferStatus::Running));
-                if has_finished && ui.button("Clear").small().ghost().clicked() {
+                if has_finished
+                    && ui
+                        .button(t!("sftp.transfers.clear"))
+                        .small()
+                        .ghost()
+                        .clicked()
+                {
                     clear_finished = true;
                 }
             });
@@ -87,19 +94,28 @@ fn render_transfer_row(ui: &mut Ui<'_>, item: &TransferItem, row_height: f32) ->
         TransferStatus::Cancelled => ChromeColors::STATUS_CONNECTING,
         TransferStatus::Failed(_) => ChromeColors::STATUS_EXITED,
     };
-    let status_text = match &item.status {
+    let status_text: String = match &item.status {
         TransferStatus::Running => match item.total_bytes {
-            Some(total) if total > 0 => format!(
-                "{} / {} ({:.0}%)",
-                format_bytes(item.bytes_done),
-                format_bytes(total),
-                fraction * 100.0
-            ),
-            _ => format_bytes(item.bytes_done),
+            Some(total) if total > 0 => t!(
+                "sftp.transfers.running",
+                done = format_bytes(item.bytes_done),
+                total = format_bytes(total),
+                percent = format!("{:.0}", fraction * 100.0)
+            )
+            .into_owned(),
+            _ => t!(
+                "sftp.transfers.running_unknown_total",
+                done = format_bytes(item.bytes_done)
+            )
+            .into_owned(),
         },
-        TransferStatus::Completed => format!("Done · {}", format_bytes(item.bytes_done)),
-        TransferStatus::Cancelled => "Cancelled".to_string(),
-        TransferStatus::Failed(err) => format!("Failed: {err}"),
+        TransferStatus::Completed => {
+            t!("sftp.transfers.done", bytes = format_bytes(item.bytes_done)).into_owned()
+        }
+        TransferStatus::Cancelled => t!("sftp.transfers.cancelled").into_owned(),
+        TransferStatus::Failed(err) => {
+            t!("sftp.transfers.failed", error = err.as_str()).into_owned()
+        }
     };
 
     ui.column()
@@ -123,8 +139,9 @@ fn render_transfer_row(ui: &mut Ui<'_>, item: &TransferItem, row_height: f32) ->
                         .truncate();
                     ui.spacer();
                     ui.text(&status_text).text_size(10).text_color(bar_color);
+                    let cancel_label = t!("sftp.transfers.cancel");
                     if item.status == TransferStatus::Running
-                        && sidebar_icon_button(ui, IconName::Close, "Cancel transfer", false)
+                        && sidebar_icon_button(ui, IconName::Close, &cancel_label, false)
                     {
                         cancelled = true;
                     }

@@ -269,3 +269,73 @@ profiles:
     password_placeholder: "输入 SSH 密码"
     save_to_keyring: "保存到 Windows 凭据管理器"
     connect: "连接"
+
+sftp:
+  title: "SFTP"
+  status:
+    waiting_for_ssh: "正在等待 SSH 连接…"
+    not_connected: "SFTP 通道未连接。"
+    connect: "连接 SFTP"
+    loading: "正在加载目录…"
+    empty: "空目录"
+    empty_hint: "将文件或文件夹拖放到此处即可上传"
+    retry: "重试"
+    dismiss: "关闭"
+  tools:
+    cd_terminal: "在终端中切换到当前 SFTP 目录"
+    upload_file: "上传文件…"
+    new_folder: "新建文件夹"
+    refresh: "刷新"
+    show_hidden: "显示隐藏文件"
+    hide_hidden: "隐藏以点开头的文件"
+    close: "关闭 SFTP (Ctrl+Shift+E)"
+  path:
+    placeholder: "/path/to/dir"
+    parent: "上级文件夹"
+  sort:
+    name: "名称"
+    size: "大小"
+    modified: "修改时间"
+  row:
+    download: "下载…"
+    rename: "重命名"
+    delete: "删除"
+    drop_here: "拖放到此处"
+  drop:
+    into: "拖放到此处以上传到 %{dir}"
+    skipped_unreadable_one: "已跳过 1 个无法读取的项目"
+    skipped_unreadable_other: "已跳过 %{count} 个无法读取的项目"
+    uploading_file_one: "正在上传 1 个文件到 %{dir}"
+    uploading_file_other: "正在上传 %{count} 个文件到 %{dir}"
+    uploading_dir_one: "正在上传 1 个文件夹到 %{dir}"
+    uploading_dir_other: "正在上传 %{count} 个文件夹到 %{dir}"
+    uploading_mixed_one_one: "正在上传 1 个文件和 1 个文件夹到 %{dir}"
+    uploading_mixed_one_other: "正在上传 1 个文件和 %{dirs} 个文件夹到 %{dir}"
+    uploading_mixed_other_one: "正在上传 %{files} 个文件和 1 个文件夹到 %{dir}"
+    uploading_mixed_other_other: "正在上传 %{files} 个文件和 %{dirs} 个文件夹到 %{dir}"
+  transfers:
+    header: "传输 (%{count})"
+    clear: "清除"
+    done: "完成 · %{bytes}"
+    cancelled: "已取消"
+    failed: "失败：%{error}"
+    cancel: "取消传输"
+    running: "%{done} / %{total} (%{percent}%)"
+    running_unknown_total: "%{done}"
+  file_dialog:
+    upload_title: "通过 SFTP 上传文件"
+    download_title: "通过 SFTP 下载文件"
+  dialogs:
+    mkdir:
+      title: "新建远程文件夹"
+      location: "位于 %{dir}"
+      placeholder: "文件夹名称"
+      create: "创建"
+    rename:
+      title: "重命名远程条目"
+      placeholder: "新名称"
+      confirm: "重命名"
+    delete:
+      title_file: "删除文件？"
+      title_folder: "删除文件夹？"
+      confirm_message: "确定要在远程服务器上永久删除“%{path}”吗？"

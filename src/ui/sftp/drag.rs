@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use cpui::Rect;
 
+use crate::i18n::t;
 use crate::sftp::{SftpEntry, SftpEntryKind, UploadBatchPlan, plan_local_upload_batch};
 
 /// Pointer travel in logical pixels before a press on an SFTP row transitions
@@ -47,10 +48,10 @@ impl UploadDropTarget {
     pub fn banner_label(&self) -> String {
         match self {
             UploadDropTarget::Subdir { dir_name, .. } => {
-                format!("Drop to upload into {dir_name}/")
+                t!("sftp.drop.into", dir = format!("{dir_name}/")).into_owned()
             }
             UploadDropTarget::CurrentDir { remote_dir } => {
-                format!("Drop to upload into {remote_dir}")
+                t!("sftp.drop.into", dir = remote_dir.as_str()).into_owned()
             }
         }
     }
@@ -131,28 +132,32 @@ impl QueuedUploadSummary {
         let dest = if self.remote_dir.is_empty() {
             "/"
         } else {
-            &self.remote_dir
+            self.remote_dir.as_str()
         };
-        match (self.file_count, self.dir_count, self.skipped_count) {
-            (0, 0, 0) => None,
-            (0, 0, s) => Some(format!(
-                "Skipped {s} unreadable item{}",
-                if s == 1 { "" } else { "s" }
-            )),
-            (f, 0, _) => Some(format!(
-                "Uploading {f} file{} to {dest}",
-                if f == 1 { "" } else { "s" }
-            )),
-            (0, d, _) => Some(format!(
-                "Uploading {d} folder{} to {dest}",
-                if d == 1 { "" } else { "s" }
-            )),
-            (f, d, _) => Some(format!(
-                "Uploading {f} file{} and {d} folder{} to {dest}",
-                if f == 1 { "" } else { "s" },
-                if d == 1 { "" } else { "s" }
-            )),
-        }
+        let msg = match (self.file_count, self.dir_count, self.skipped_count) {
+            (0, 0, 0) => return None,
+            (0, 0, 1) => t!("sftp.drop.skipped_unreadable_one").into_owned(),
+            (0, 0, s) => t!("sftp.drop.skipped_unreadable_other", count = s).into_owned(),
+            (1, 0, _) => t!("sftp.drop.uploading_file_one", dir = dest).into_owned(),
+            (f, 0, _) => t!("sftp.drop.uploading_file_other", count = f, dir = dest).into_owned(),
+            (0, 1, _) => t!("sftp.drop.uploading_dir_one", dir = dest).into_owned(),
+            (0, d, _) => t!("sftp.drop.uploading_dir_other", count = d, dir = dest).into_owned(),
+            (1, 1, _) => t!("sftp.drop.uploading_mixed_one_one", dir = dest).into_owned(),
+            (1, d, _) => {
+                t!("sftp.drop.uploading_mixed_one_other", dirs = d, dir = dest).into_owned()
+            }
+            (f, 1, _) => {
+                t!("sftp.drop.uploading_mixed_other_one", files = f, dir = dest).into_owned()
+            }
+            (f, d, _) => t!(
+                "sftp.drop.uploading_mixed_other_other",
+                files = f,
+                dirs = d,
+                dir = dest
+            )
+            .into_owned(),
+        };
+        Some(msg)
     }
 }
 

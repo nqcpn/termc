@@ -269,3 +269,73 @@ profiles:
     password_placeholder: "Enter SSH password"
     save_to_keyring: "Save in Windows Credential Manager"
     connect: "Connect"
+
+sftp:
+  title: "SFTP"
+  status:
+    waiting_for_ssh: "Waiting for SSH connection…"
+    not_connected: "SFTP channel is not connected."
+    connect: "Connect SFTP"
+    loading: "Loading directory…"
+    empty: "Empty directory"
+    empty_hint: "Drop files or folders here to upload"
+    retry: "Retry"
+    dismiss: "Dismiss"
+  tools:
+    cd_terminal: "cd terminal to current SFTP folder"
+    upload_file: "Upload file…"
+    new_folder: "New folder"
+    refresh: "Refresh"
+    show_hidden: "Show hidden files"
+    hide_hidden: "Hide dotfiles"
+    close: "Close SFTP (Ctrl+Shift+E)"
+  path:
+    placeholder: "/path/to/dir"
+    parent: "Parent folder"
+  sort:
+    name: "Name"
+    size: "Size"
+    modified: "Modified"
+  row:
+    download: "Download…"
+    rename: "Rename"
+    delete: "Delete"
+    drop_here: "Drop here"
+  drop:
+    into: "Drop to upload into %{dir}"
+    skipped_unreadable_one: "Skipped 1 unreadable item"
+    skipped_unreadable_other: "Skipped %{count} unreadable items"
+    uploading_file_one: "Uploading 1 file to %{dir}"
+    uploading_file_other: "Uploading %{count} files to %{dir}"
+    uploading_dir_one: "Uploading 1 folder to %{dir}"
+    uploading_dir_other: "Uploading %{count} folders to %{dir}"
+    uploading_mixed_one_one: "Uploading 1 file and 1 folder to %{dir}"
+    uploading_mixed_one_other: "Uploading 1 file and %{dirs} folders to %{dir}"
+    uploading_mixed_other_one: "Uploading %{files} files and 1 folder to %{dir}"
+    uploading_mixed_other_other: "Uploading %{files} files and %{dirs} folders to %{dir}"
+  transfers:
+    header: "Transfers (%{count})"
+    clear: "Clear"
+    done: "Done · %{bytes}"
+    cancelled: "Cancelled"
+    failed: "Failed: %{error}"
+    cancel: "Cancel transfer"
+    running: "%{done} / %{total} (%{percent}%)"
+    running_unknown_total: "%{done}"
+  file_dialog:
+    upload_title: "Upload File via SFTP"
+    download_title: "Download File via SFTP"
+  dialogs:
+    mkdir:
+      title: "New Remote Folder"
+      location: "In %{dir}"
+      placeholder: "Folder name"
+      create: "Create"
+    rename:
+      title: "Rename Remote Entry"
+      placeholder: "New name"
+      confirm: "Rename"
+    delete:
+      title_file: "Delete file?"
+      title_folder: "Delete folder?"
+      confirm_message: "Permanently delete '%{path}' on the remote server?"

@@ -3,6 +3,7 @@
 
 use cpui::{Color, CursorIcon, IconName, Rect, Sizing, Ui};
 
+use crate::i18n::t;
 use crate::sftp::{
     SftpEntry, SftpEntryKind, SftpSortKey, format_bytes, format_mtime, format_permissions,
     parent_remote_path, sort_and_filter_entries,
@@ -39,7 +40,7 @@ pub(super) fn render_header(
             ui.icon(IconName::Folder)
                 .size(14)
                 .text_color(ChromeColors::TAB_ACCENT);
-            ui.text("SFTP")
+            ui.text(t!("sftp.title"))
                 .text_size(12)
                 .font_semibold()
                 .text_color(ChromeColors::TEXT_PRIMARY);
@@ -48,24 +49,23 @@ pub(super) fn render_header(
             let ready = ssh_connected && state.client.is_some();
 
             // One-click terminal `cd` into current SFTP directory.
-            if sidebar_icon_button(
-                ui,
-                IconName::Terminal,
-                "cd terminal to current SFTP folder",
-                !ready,
-            ) {
+            let cd_label = t!("sftp.tools.cd_terminal");
+            if sidebar_icon_button(ui, IconName::Terminal, &cd_label, !ready) {
                 *action = Some(SftpSidebarAction::TerminalCd(state.current_dir.clone()));
             }
 
-            if sidebar_icon_button(ui, IconName::Upload, "Upload file…", !ready) {
+            let upload_label = t!("sftp.tools.upload_file");
+            if sidebar_icon_button(ui, IconName::Upload, &upload_label, !ready) {
                 open_upload_dialog(ui);
             }
 
-            if sidebar_icon_button(ui, IconName::FolderPlus, "New folder", !ready) {
+            let new_folder_label = t!("sftp.tools.new_folder");
+            if sidebar_icon_button(ui, IconName::FolderPlus, &new_folder_label, !ready) {
                 dialogs::open_mkdir_dialog(ui, state);
             }
 
-            if sidebar_icon_button(ui, IconName::Refresh, "Refresh", !ready) {
+            let refresh_label = t!("sftp.tools.refresh");
+            if sidebar_icon_button(ui, IconName::Refresh, &refresh_label, !ready) {
                 let dir = state.current_dir.clone();
                 state.navigate_to(dir);
             }
@@ -76,15 +76,16 @@ pub(super) fn render_header(
                 IconName::EyeOff
             };
             let hidden_tip = if state.show_hidden {
-                "Hide dotfiles"
+                t!("sftp.tools.hide_hidden")
             } else {
-                "Show hidden files"
+                t!("sftp.tools.show_hidden")
             };
-            if sidebar_icon_button(ui, hidden_icon, hidden_tip, false) {
+            if sidebar_icon_button(ui, hidden_icon, &hidden_tip, false) {
                 state.show_hidden = !state.show_hidden;
             }
 
-            if sidebar_icon_button(ui, IconName::Close, "Close SFTP (Ctrl+Shift+E)", false) {
+            let close_label = t!("sftp.tools.close");
+            if sidebar_icon_button(ui, IconName::Close, &close_label, false) {
                 *action = Some(SftpSidebarAction::Close);
             }
         });
@@ -102,14 +103,15 @@ pub(super) fn render_path_bar(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
         .items_center()
         .children(|ui| {
             let at_root = state.current_dir == "/";
-            if sidebar_icon_button(ui, IconName::ArrowUp, "Parent folder", at_root) {
+            let parent_label = t!("sftp.path.parent");
+            if sidebar_icon_button(ui, IconName::ArrowUp, &parent_label, at_root) {
                 let parent = parent_remote_path(&state.current_dir);
                 state.navigate_to(parent);
             }
 
             let input = ui
                 .text_input(&mut state.path_input)
-                .placeholder("/path/to/dir")
+                .placeholder(t!("sftp.path.placeholder"))
                 .w_fill()
                 .response();
             if input.submitted() {
@@ -166,7 +168,7 @@ pub(super) fn render_banners(
                     .text_color(ChromeColors::STATUS_EXITED)
                     .truncate();
                 ui.spacer();
-                if ui.button("Retry").small().ghost().clicked() {
+                if ui.button(t!("sftp.status.retry")).small().ghost().clicked() {
                     *action = Some(SftpSidebarAction::ReconnectSftp);
                 }
             });
@@ -184,7 +186,8 @@ pub(super) fn render_banners(
                     .text_color(ChromeColors::TEXT_PRIMARY)
                     .truncate();
                 ui.spacer();
-                if sidebar_icon_button(ui, IconName::Close, "Dismiss", false) {
+                let dismiss_label = t!("sftp.status.dismiss");
+                if sidebar_icon_button(ui, IconName::Close, &dismiss_label, false) {
                     state.notice = None;
                 }
             });
@@ -200,10 +203,13 @@ pub(super) fn render_sort_bar(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
         .bg(Color::hex(0x0f131b))
         .items_center()
         .children(|ui| {
-            sort_button(ui, "Name", SftpSortKey::Name, state);
+            let name = t!("sftp.sort.name");
+            sort_button(ui, &name, SftpSortKey::Name, state);
             ui.spacer();
-            sort_button(ui, "Size", SftpSortKey::Size, state);
-            sort_button(ui, "Modified", SftpSortKey::Modified, state);
+            let size = t!("sftp.sort.size");
+            sort_button(ui, &size, SftpSortKey::Size, state);
+            let modified = t!("sftp.sort.modified");
+            sort_button(ui, &modified, SftpSortKey::Modified, state);
         });
 
     horizontal_divider(ui);
@@ -265,7 +271,7 @@ pub(super) fn render_file_list(
             .items_center()
             .justify_center()
             .children_with_response(|ui| {
-                ui.text("Loading directory…").text_size(12).muted();
+                ui.text(t!("sftp.status.loading")).text_size(12).muted();
             });
         state.last_file_list_rect = Some(resp.rect());
         if let Some(target) = hover_target {
@@ -295,10 +301,8 @@ pub(super) fn render_file_list(
                 .border(1, ChromeColors::TAB_ACCENT);
         }
         let ((), resp) = container.children_with_response(|ui| {
-            ui.text("Empty directory").text_size(12).muted();
-            ui.text("Drop files or folders here to upload")
-                .text_size(11)
-                .muted();
+            ui.text(t!("sftp.status.empty")).text_size(12).muted();
+            ui.text(t!("sftp.status.empty_hint")).text_size(11).muted();
         });
         state.last_file_list_rect = Some(resp.rect());
         if let Some(target) = hover_target {
@@ -472,21 +476,24 @@ fn render_file_row(
         }
 
         if is_drop_folder {
-            ui.text("Drop here")
+            ui.text(t!("sftp.row.drop_here"))
                 .text_size(10)
                 .font_semibold()
                 .text_color(ChromeColors::TAB_ACCENT);
         } else {
             // Inline action buttons: Download (files), Rename, Delete.
+            let download_label = t!("sftp.row.download");
             if entry.kind != SftpEntryKind::Dir
-                && sidebar_icon_button(ui, IconName::Download, "Download…", false)
+                && sidebar_icon_button(ui, IconName::Download, &download_label, false)
             {
                 action = Some(RowAction::Download(entry.clone()));
             }
-            if sidebar_icon_button(ui, IconName::Edit, "Rename", false) {
+            let rename_label = t!("sftp.row.rename");
+            if sidebar_icon_button(ui, IconName::Edit, &rename_label, false) {
                 action = Some(RowAction::Rename(entry.clone()));
             }
-            if sidebar_icon_button(ui, IconName::Trash, "Delete", false) {
+            let delete_label = t!("sftp.row.delete");
+            if sidebar_icon_button(ui, IconName::Trash, &delete_label, false) {
                 action = Some(RowAction::Delete(entry.clone()));
             }
         }
