@@ -396,7 +396,7 @@ fn restore_saved_window_into(
                     .iter()
                     .find(|s| s.id == *shell_id)
                     .cloned()
-                    .unwrap_or_else(|| services.default_shell.clone());
+                    .unwrap_or_else(|| services.default_shell());
                 shell.cwd = cwd.as_ref().filter(|p| p.is_dir()).cloned();
                 spawn_local_tab_into(services, window, &shell, waker.clone())
             }
@@ -602,7 +602,7 @@ impl TermcApp {
         }
     }
 
-    fn has_other_live_windows(&self) -> bool {
+    pub(super) fn has_other_live_windows(&self) -> bool {
         self.inactive_windows
             .values()
             .any(|state| !state.closing_after_transfer && !state.tabs.is_empty())
@@ -796,7 +796,7 @@ impl TermcApp {
             }
         }
 
-        let shell = self.services.default_shell.clone();
+        let shell = self.services.default_shell();
         self.spawn_tab(&shell, ui.waker());
     }
 
@@ -806,7 +806,7 @@ impl TermcApp {
             .tabs
             .active_pane()
             .map(|p| p.target.clone())
-            .unwrap_or_else(|| SessionTarget::Local(self.services.default_shell.clone()));
+            .unwrap_or_else(|| SessionTarget::Local(self.services.default_shell()));
 
         match target {
             SessionTarget::Local(shell) => {

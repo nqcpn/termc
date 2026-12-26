@@ -250,6 +250,23 @@ impl TerminalState {
         }
     }
 
+    pub fn set_scrollback_lines(&mut self, scrollback_lines: usize) {
+        let clamped = scrollback_lines.clamp(
+            crate::settings::MIN_SCROLLBACK_LINES,
+            crate::settings::MAX_SCROLLBACK_LINES,
+        );
+        let config = TermConfig {
+            scrolling_history: clamped,
+            ..Default::default()
+        };
+        self.term.set_options(config);
+        #[cfg(test)]
+        {
+            self.scrollback_lines = clamped;
+        }
+        self.bump_revision();
+    }
+
     #[cfg(test)]
     pub fn scrollback_lines(&self) -> usize {
         self.scrollback_lines

@@ -194,11 +194,15 @@ impl AppServices {
         }
     }
 
-    fn sync_default_shell(&mut self) {
-        self.default_shell = resolve_default_shell(
+    fn default_shell(&self) -> ShellProfile {
+        resolve_default_shell(
             &self.available_shells,
             self.settings_store.settings().default_shell_id.as_deref(),
-        );
+        )
+    }
+
+    fn sync_default_shell(&mut self) {
+        self.default_shell = self.default_shell();
     }
 }
 
@@ -276,6 +280,10 @@ struct WindowState {
     #[cfg(test)]
     settings_button_rect: Rect,
     #[cfg(test)]
+    titlebar_new_tab_button_rect: Option<Rect>,
+    #[cfg(test)]
+    titlebar_close_button_rect: Rect,
+    #[cfg(test)]
     vertical_rail_new_tab_button_rect: Option<Rect>,
     #[cfg(test)]
     vertical_rail_toggle_button_rect: Option<Rect>,
@@ -322,6 +330,10 @@ impl WindowState {
             #[cfg(test)]
             settings_button_rect: Rect::default(),
             #[cfg(test)]
+            titlebar_new_tab_button_rect: None,
+            #[cfg(test)]
+            titlebar_close_button_rect: Rect::default(),
+            #[cfg(test)]
             vertical_rail_new_tab_button_rect: None,
             #[cfg(test)]
             vertical_rail_toggle_button_rect: None,
@@ -336,6 +348,21 @@ impl WindowState {
             notification_error_status_rect: None,
             notification_panel_rect: None,
         }
+    }
+
+    pub(super) fn apply_font_size(&mut self, font_size: f32) {
+        self.font_size = font_size;
+        self.tabs.bump_all_revisions();
+    }
+
+    pub(super) fn apply_cursor_blink(&mut self, blink: bool) {
+        self.cursor_blink = blink;
+        self.viewport.reset_cursor_blink();
+        self.tabs.bump_all_revisions();
+    }
+
+    pub(super) fn apply_scrollback_lines(&mut self, scrollback_lines: usize) {
+        self.tabs.set_scrollback_lines(scrollback_lines);
     }
 
     pub(super) fn effective_vertical_rail_width(&self) -> f32 {
@@ -5401,5 +5428,429 @@ mod tests {
             SessionTarget::Local(s) if s.id == app_b.services.default_shell.id
         ));
         app_b.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_session_save_on_titlebar_close_button_and_last_tab_in_group() {
+        use crate::profile::ProfileStore;
+        use crate::tabs::TabColor;
+
+        // Part A: Clicking the titlebar Close (X) button on the final window saves
+        // session.toml BEFORE tabs are cleared, and close_requested + Drop preserve it.
+        let dir_a = ScopedTempDir::new("titlebar_close_btn");
+        let settings_path_a = dir_a.path.join("settings.toml");
+        let session_path_a = dir_a.path.join("session.toml");
+        let profiles_path_a = dir_a.path.join("profiles.toml");
+
+        let mut settings_a = SettingsStore::load_from(settings_path_a.clone());
+        settings_a
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app_a = TermcApp::new_with_test_stores(
+            settings_a,
+            SessionStore::at_path(session_path_a.clone()),
+            ProfileStore::load(profiles_path_a.clone()),
+        );
+        app_a.window.initialized = true;
+        let (b0, _, _) = TrackingBackend::new();
+        let t0 = app_a.window.tabs.add_tab(
+            app_a.services.default_shell(),
+            TerminalState::new("Tab 0".to_string(), GridSize::new(80, 24), b0),
+        );
+        app_a
+            .window
+            .tabs
+            .set_tab_title(t0, Some("API Server".to_string()));
+        let (b1, _, _) = TrackingBackend::new();
+        let t1 = app_a.window.tabs.add_tab(
+            app_a.services.default_shell(),
+            TerminalState::new("Tab 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        app_a
+            .window
+            .tabs
+            .set_tab_title(t1, Some("Worker".to_string()));
+        let g = app_a
+            .window
+            .tabs
+            .create_group_with_tab(t0, "Backend", Some(TabColor::Cyan))
+            .expect("create group");
+        assert!(app_a.window.tabs.add_tab_to_group(t1, g));
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app_a);
+
+        let close_btn = app_a.window.titlebar_close_button_rect;
+        assert!(close_btn.w > 0.0 && close_btn.h > 0.0);
+        let center = (
+            close_btn.x + close_btn.w * 0.5,
+            close_btn.y + close_btn.h * 0.5,
+        );
+        ctx.input.pointer = Some(center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app_a);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let out = ctx.frame(&mut target, &mut app_a);
+        ctx.input.released = false;
+        assert!(out.request_close, "clicking titlebar X must request close");
+        assert!(
+            session_path_a.exists(),
+            "titlebar X click on final window must persist session.toml immediately"
+        );
+
+        // Simulate cpui close_requested + Drop: must NOT overwrite session.toml with empty.
+        assert!(app_a.close_requested(Window::MAIN));
+        drop(app_a);
+
+        let loaded_a = SessionStore::at_path(session_path_a.clone())
+            .load()
+            .expect("session.toml preserved after titlebar X + close_requested + Drop");
+        assert_eq!(loaded_a.windows.len(), 1);
+        assert_eq!(loaded_a.windows[0].tabs.len(), 2);
+        assert_eq!(loaded_a.windows[0].groups.len(), 1);
+        assert_eq!(loaded_a.windows[0].groups[0].name, "Backend");
+        assert_eq!(loaded_a.windows[0].groups[0].color, TabColor::Cyan);
+        assert_eq!(
+            loaded_a.windows[0].tabs[0].custom_title.as_deref(),
+            Some("API Server")
+        );
+        assert_eq!(
+            loaded_a.windows[0].tabs[1].custom_title.as_deref(),
+            Some("Worker")
+        );
+
+        // Part B: Closing the final tab (inside a group) via Ctrl+Shift+W preserves tab & group.
+        let dir_b = ScopedTempDir::new("ctrl_shift_w_group");
+        let settings_path_b = dir_b.path.join("settings.toml");
+        let session_path_b = dir_b.path.join("session.toml");
+        let profiles_path_b = dir_b.path.join("profiles.toml");
+
+        let mut settings_b = SettingsStore::load_from(settings_path_b.clone());
+        settings_b
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app_b = TermcApp::new_with_test_stores(
+            settings_b,
+            SessionStore::at_path(session_path_b.clone()),
+            ProfileStore::load(profiles_path_b),
+        );
+        app_b.window.initialized = true;
+        let (b2, _, _) = TrackingBackend::new();
+        let last_tab = app_b.window.tabs.add_tab(
+            app_b.services.default_shell(),
+            TerminalState::new("Solo".to_string(), GridSize::new(80, 24), b2),
+        );
+        app_b
+            .window
+            .tabs
+            .set_tab_title(last_tab, Some("Grouped Last".to_string()));
+        app_b
+            .window
+            .tabs
+            .create_group_with_tab(last_tab, "SoloOps", Some(TabColor::Purple));
+
+        ctx.input.push_shortcut(Shortcut::command('w').shift());
+        let out_b = ctx.frame(&mut target, &mut app_b);
+        assert!(app_b.window.tabs.is_empty());
+        assert!(out_b.request_close);
+        assert!(app_b.close_requested(Window::MAIN));
+        drop(app_b);
+
+        let loaded_b = SessionStore::at_path(session_path_b)
+            .load()
+            .expect("session.toml preserved after Ctrl+Shift+W on last grouped tab");
+        assert_eq!(loaded_b.windows.len(), 1);
+        assert_eq!(loaded_b.windows[0].tabs.len(), 1);
+        assert_eq!(loaded_b.windows[0].groups.len(), 1);
+        assert_eq!(loaded_b.windows[0].groups[0].name, "SoloOps");
+        assert_eq!(loaded_b.windows[0].groups[0].color, TabColor::Purple);
+        assert_eq!(
+            loaded_b.windows[0].tabs[0].custom_title.as_deref(),
+            Some("Grouped Last")
+        );
+        assert_eq!(loaded_b.windows[0].tabs[0].group_index, Some(0));
+    }
+
+    #[test]
+    fn offscreen_settings_default_shell_id_drives_startup_ctrl_shift_t_and_plus_button() {
+        use crate::profile::ProfileStore;
+        use crate::tabs::SessionTarget;
+
+        let make_shell = |id: &str, name: &str| ShellProfile {
+            id: id.to_string(),
+            name: name.to_string(),
+            program: id.to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let shell_alpha = make_shell("shell-alpha", "Alpha Shell");
+        let shell_beta = make_shell("shell-beta", "Beta Shell");
+        let synthetic_shells = vec![shell_alpha.clone(), shell_beta.clone()];
+
+        // Unit checks on resolve_default_shell: None / found / missing fallback.
+        assert_eq!(
+            resolve_default_shell(&synthetic_shells, None).id,
+            "shell-alpha"
+        );
+        assert_eq!(
+            resolve_default_shell(&synthetic_shells, Some("shell-beta")).id,
+            "shell-beta"
+        );
+        assert_eq!(
+            resolve_default_shell(&synthetic_shells, Some("nonexistent")).id,
+            "shell-alpha"
+        );
+
+        let dir = ScopedTempDir::new("default_shell");
+        let settings_path = dir.path.join("settings.toml");
+        let session_path = dir.path.join("session.toml");
+        let profiles_path = dir.path.join("profiles.toml");
+
+        let mut app = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path.clone()),
+            SessionStore::at_path(session_path.clone()),
+            ProfileStore::load(profiles_path.clone()),
+        );
+        app.services.available_shells = synthetic_shells.clone();
+        app.services.sync_default_shell();
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+
+        // Frame 1 (default_shell_id == None): startup tab launches available_shells[0] ("shell-alpha").
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.window.tabs.len(), 1);
+        assert!(matches!(
+            &app.window.tabs.active_pane().unwrap().target,
+            SessionTarget::Local(s) if s.id == "shell-alpha"
+        ));
+
+        // Update default_shell_id in Settings -> persists settings.toml & updates AppServices::default_shell().
+        app.update_settings(|s| s.default_shell_id = Some("shell-beta".to_string()));
+        assert_eq!(app.services.default_shell().id, "shell-beta");
+        assert_eq!(app.services.default_shell.id, "shell-beta");
+        let persisted = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(
+            persisted.settings().default_shell_id.as_deref(),
+            Some("shell-beta")
+        );
+
+        // Ctrl+Shift+T must spawn "shell-beta".
+        ctx.input.push_shortcut(Shortcut::command('t').shift());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.window.tabs.len(), 2);
+        assert!(matches!(
+            &app.window.tabs.active_pane().unwrap().target,
+            SessionTarget::Local(s) if s.id == "shell-beta"
+        ));
+
+        // Clicking titlebar "+" New Tab button must also spawn "shell-beta".
+        let plus_rect = app
+            .window
+            .titlebar_new_tab_button_rect
+            .expect("titlebar + button rect");
+        click_rect(&mut ctx, &mut target, &mut app, plus_rect);
+        assert_eq!(app.window.tabs.len(), 3);
+        assert!(matches!(
+            &app.window.tabs.active_pane().unwrap().target,
+            SessionTarget::Local(s) if s.id == "shell-beta"
+        ));
+
+        // Unknown default_shell_id falls back to available_shells[0] ("shell-alpha").
+        app.update_settings(|s| s.default_shell_id = Some("removed-shell".to_string()));
+        assert_eq!(app.services.default_shell().id, "shell-alpha");
+        ctx.input.push_shortcut(Shortcut::command('t').shift());
+        ctx.frame(&mut target, &mut app);
+        assert!(matches!(
+            &app.window.tabs.active_pane().unwrap().target,
+            SessionTarget::Local(s) if s.id == "shell-alpha"
+        ));
+
+        // Restore "shell-beta" in settings.toml and verify a brand-new TermcApp's initial startup tab picks it.
+        app.update_settings(|s| s.default_shell_id = Some("shell-beta".to_string()));
+        app.window.tabs.close_all();
+
+        let mut fresh = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path),
+            SessionStore::at_path(session_path),
+            ProfileStore::load(profiles_path),
+        );
+        fresh.services.available_shells = synthetic_shells;
+        fresh.services.sync_default_shell();
+        ctx.frame(&mut target, &mut fresh);
+        assert_eq!(fresh.window.tabs.len(), 1);
+        assert!(matches!(
+            &fresh.window.tabs.active_pane().unwrap().target,
+            SessionTarget::Local(s) if s.id == "shell-beta"
+        ));
+        fresh.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_settings_syncs_font_size_cursor_blink_and_scrollback_across_all_open_windows() {
+        use crate::ui::settings::SettingsCategory;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        let (b1, _, _) = TrackingBackend::new();
+        app.window.tabs.add_tab(
+            app.services.default_shell(),
+            TerminalState::new("Win1".to_string(), GridSize::new(80, 24), b1),
+        );
+
+        // Create a second open window in inactive_windows with its own live terminal pane.
+        let win2 = Window::named(("termc-window", 2u64));
+        let mut state2 = WindowState::new(2, app.services.settings_store.settings());
+        state2.initialized = true;
+        let (b2, _, _) = TrackingBackend::new();
+        state2.tabs.add_tab(
+            app.services.default_shell(),
+            TerminalState::new("Win2".to_string(), GridSize::new(80, 24), b2),
+        );
+        app.inactive_windows.insert(win2, state2);
+        app.next_window_id = 3;
+
+        let mut target_main = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen main");
+        let mut ctx_main = Context::new(Theme::dark());
+        ctx_main.set_windows(Window::MAIN, &[Window::MAIN, win2]);
+        ctx_main.frame(&mut target_main, &mut app);
+
+        // Open Settings -> Terminal in Window::MAIN.
+        ctx_main.input.push_shortcut(Shortcut::command(','));
+        ctx_main.frame(&mut target_main, &mut app);
+        let term_cat = app
+            .window
+            .overlays
+            .settings
+            .category_rects
+            .iter()
+            .find(|(c, _)| *c == SettingsCategory::Terminal)
+            .map(|(_, r)| *r)
+            .expect("Terminal category rect");
+        click_rect(&mut ctx_main, &mut target_main, &mut app, term_cat);
+
+        // 1. Increase font size in Settings -> updates BOTH active window AND inactive win2 immediately.
+        let rev_before_font = app.inactive_windows[&win2]
+            .tabs
+            .active_pane()
+            .unwrap()
+            .terminal
+            .revision();
+        let plus_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .font_plus_btn
+            .expect("font plus btn");
+        click_rect(&mut ctx_main, &mut target_main, &mut app, plus_btn);
+        assert_eq!(app.window.font_size, 15.0);
+        assert_eq!(app.inactive_windows[&win2].font_size, 15.0);
+        let rev_after_font = app.inactive_windows[&win2]
+            .tabs
+            .active_pane()
+            .unwrap()
+            .terminal
+            .revision();
+        assert!(
+            rev_after_font > rev_before_font,
+            "inactive window terminal revision must bump on font_size change"
+        );
+
+        // 2. Reset font size -> resets BOTH active window AND inactive win2 immediately.
+        let reset_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .font_reset_btn
+            .expect("font reset btn");
+        click_rect(&mut ctx_main, &mut target_main, &mut app, reset_btn);
+        assert_eq!(app.window.font_size, 14.0);
+        assert_eq!(app.inactive_windows[&win2].font_size, 14.0);
+        let rev_after_reset = app.inactive_windows[&win2]
+            .tabs
+            .active_pane()
+            .unwrap()
+            .terminal
+            .revision();
+        assert!(rev_after_reset > rev_after_font);
+
+        // 3. Toggle cursor_blink OFF -> updates BOTH active window AND inactive win2 immediately.
+        let blink_sw = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .cursor_blink_switch
+            .expect("cursor blink switch");
+        click_rect(&mut ctx_main, &mut target_main, &mut app, blink_sw);
+        assert!(!app.window.cursor_blink);
+        assert!(!app.inactive_windows[&win2].cursor_blink);
+        let rev_after_blink = app.inactive_windows[&win2]
+            .tabs
+            .active_pane()
+            .unwrap()
+            .terminal
+            .revision();
+        assert!(
+            rev_after_blink > rev_after_reset,
+            "inactive window terminal revision must bump on cursor_blink change"
+        );
+
+        // 4. Update scrollback lines to 50,000 -> updates live panes in BOTH active AND inactive windows.
+        let scroll_50k = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .scrollback_presets
+            .iter()
+            .find(|(n, _)| *n == 50_000)
+            .map(|(_, r)| *r)
+            .expect("50,000 scrollback preset");
+        click_rect(&mut ctx_main, &mut target_main, &mut app, scroll_50k);
+        assert_eq!(
+            app.window
+                .tabs
+                .active_pane()
+                .unwrap()
+                .terminal
+                .scrollback_lines(),
+            50_000
+        );
+        assert_eq!(
+            app.inactive_windows[&win2]
+                .tabs
+                .active_pane()
+                .unwrap()
+                .terminal
+                .scrollback_lines(),
+            50_000
+        );
+        let rev_after_scrollback = app.inactive_windows[&win2]
+            .tabs
+            .active_pane()
+            .unwrap()
+            .terminal
+            .revision();
+        assert!(rev_after_scrollback > rev_after_blink);
+
+        // Render a frame on win2 to verify it renders cleanly with synced settings.
+        let mut target_win2 = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen win2");
+        let mut ctx_win2 = Context::new(Theme::dark());
+        ctx_win2.set_windows(win2, &[Window::MAIN, win2]);
+        ctx_win2.frame(&mut target_win2, &mut app);
+        assert_eq!(app.active_window, win2);
+        assert_eq!(app.window.font_size, 14.0);
+        assert!(!app.window.cursor_blink);
+
+        app.close_all_windows();
     }
 }

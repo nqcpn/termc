@@ -121,7 +121,7 @@ impl TermcApp {
                 && !shortcut.mods.alt
                 && shortcut.key == KeyCode::Char('t')
             {
-                let shell = self.services.default_shell.clone();
+                let shell = self.services.default_shell();
                 let waker = ui.waker();
                 self.spawn_tab(&shell, waker);
                 consumed = Some(shortcut);

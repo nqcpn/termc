@@ -903,6 +903,21 @@ impl TabManager {
         self.active_index = 0;
     }
 
+    /// Bump every pane's render revision so viewport changes (such as live font
+    /// size or cursor blink updates) repaint immediately across all tabs.
+    pub fn bump_all_revisions(&mut self) {
+        for pane in self.panes.values_mut() {
+            pane.terminal.bump_revision();
+        }
+    }
+
+    /// Apply a new scrollback history limit across every live terminal pane.
+    pub fn set_scrollback_lines(&mut self, scrollback_lines: usize) {
+        for pane in self.panes.values_mut() {
+            pane.terminal.set_scrollback_lines(scrollback_lines);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Tab groups (Edge-style vertical tabs)
     // -----------------------------------------------------------------------

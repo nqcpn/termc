@@ -444,6 +444,8 @@ impl TermcApp {
         {
             self.window.profiles_button_rect = out.profiles_button_rect;
             self.window.settings_button_rect = out.settings_button_rect;
+            self.window.titlebar_new_tab_button_rect = out.new_tab_button_rect;
+            self.window.titlebar_close_button_rect = out.close_button_rect;
         }
         if !self.window.vertical_tabs {
             self.window.tab_strip_rects = out.tab_rects;
@@ -625,7 +627,7 @@ impl TermcApp {
                     if self.window.overlays.settings.open {
                         self.close_settings(ui);
                     }
-                    let shell = self.services.default_shell.clone();
+                    let shell = self.services.default_shell();
                     let waker = ui.waker();
                     if let Some(new_tab_id) = self.spawn_tab(&shell, waker) {
                         self.window.tabs.add_tab_to_group(new_tab_id, group_id);
@@ -645,7 +647,7 @@ impl TermcApp {
                     if self.window.overlays.settings.open {
                         self.close_settings(ui);
                     }
-                    let shell = self.services.default_shell.clone();
+                    let shell = self.services.default_shell();
                     let waker = ui.waker();
                     self.spawn_tab(&shell, waker);
                 }
@@ -676,7 +678,12 @@ impl TermcApp {
                     let max = ui.window_maximized();
                     ui.set_window_maximized(!max);
                 }
-                TitlebarAction::RequestClose => ui.request_close(),
+                TitlebarAction::RequestClose => {
+                    if !self.has_other_live_windows() {
+                        self.save_session_snapshot_if_enabled();
+                    }
+                    ui.request_close();
+                }
             }
         }
     }
@@ -1445,6 +1452,297 @@ mod tests {
         );
         assert_eq!(mgr.tab_group_id(b0), Some(gb));
         assert_eq!(mgr.tab_group_id(b1), Some(gc));
+    }
+
+    #[test]
+    fn edge_drag_end_to_end_live_bar_color_matches_drop_outcome_for_single_and_multi_tab_groups() {
+        use crate::ui::titlebar::drag::{compute_live_drag_feedback, resolve_in_strip_drag_target};
+
+        let run_drag_and_verify = |mgr: &mut TabManager,
+                                   orientation: TabStripOrientation,
+                                   tab_rects: &[(TabId, Rect)],
+                                   group_rects: &[(TabGroupId, Rect)],
+                                   dragged_id: TabId,
+                                   pointer: (f32, f32)| {
+            let views: Vec<TabItemView> = mgr
+                .tabs()
+                .iter()
+                .filter(|t| !mgr.tab_is_hidden(t))
+                .map(|t| TabItemView {
+                    id: t.id,
+                    title: mgr.tab_title(t),
+                    detail: String::new(),
+                    color: t.color,
+                    group_id: t.group_id,
+                    is_ssh: false,
+                    active: false,
+                    alive: true,
+                    connecting: false,
+                    hidden: false,
+                })
+                .collect();
+            let refs: Vec<&TabItemView> = views.iter().collect();
+            let group_views: Vec<TabGroupView> = mgr
+                .groups()
+                .iter()
+                .map(|g| TabGroupView {
+                    id: g.id,
+                    name: g.name.clone(),
+                    color: g.color,
+                    collapsed: g.collapsed,
+                    tab_count: mgr.group_tab_count(g.id),
+                    contains_active_tab: false,
+                })
+                .collect();
+
+            let target = resolve_in_strip_drag_target(
+                dragged_id,
+                pointer,
+                tab_rects,
+                group_rects,
+                |id| mgr.tab_group_id(id),
+                orientation,
+            )
+            .expect("expected active drag target");
+            let (_, _, bar_color) =
+                compute_live_drag_feedback(&refs, &group_views, None, Some(target), orientation);
+            let payload = TabDragPayload {
+                tab_id: dragged_id,
+                title: "Tab".to_string(),
+                color: None,
+                grab_offset: (20.0, 12.0),
+            };
+            let outcome = evaluate_tab_drop_for_mode(
+                &payload,
+                Some(pointer),
+                (1100.0, 700.0),
+                false,
+                tab_rects,
+                group_rects,
+                |id| mgr.tab_group_id(id),
+                mgr.len(),
+                orientation,
+                200.0,
+                None,
+            );
+            match outcome {
+                TabDropOutcome::Reorder {
+                    tab_id,
+                    visual_slot,
+                    target_group,
+                    ..
+                } => {
+                    assert!(apply_in_window_tab_drop_with_group(
+                        mgr,
+                        tab_rects,
+                        tab_id,
+                        visual_slot,
+                        target_group,
+                    ));
+                }
+                other => panic!("expected Reorder outcome, got {other:?}"),
+            }
+
+            let actual_group = mgr.tab_group_id(dragged_id);
+            let expected_color = actual_group
+                .and_then(|gid| mgr.group(gid))
+                .map(|g| cpui::Color::hex(g.color.hex()));
+            assert_eq!(
+                bar_color, expected_color,
+                "live insertion-bar color must match actual post-drop group membership"
+            );
+            actual_group
+        };
+
+        for orientation in [
+            TabStripOrientation::Horizontal,
+            TabStripOrientation::Vertical,
+        ] {
+            let make_rect = |start: f32, len: f32| match orientation {
+                TabStripOrientation::Horizontal => Rect::new(start, 4.0, len, 28.0),
+                TabStripOrientation::Vertical => Rect::new(4.0, start, 190.0, len),
+            };
+            let pt = |pos: f32| match orientation {
+                TabStripOrientation::Horizontal => (pos, 18.0),
+                TabStripOrientation::Vertical => (60.0, pos),
+            };
+
+            // (a1) Join 1-tab group on trailing half from BEFORE: [U0, GA_hdr, A0(GA), U1]
+            let mut mgr = TabManager::new();
+            let u0 = add_dummy(&mut mgr, "U0");
+            let a0 = add_dummy(&mut mgr, "A0");
+            let u1 = add_dummy(&mut mgr, "U1");
+            let ga = mgr
+                .create_group_with_tab(a0, "Solo", Some(TabColor::Green))
+                .unwrap();
+            let tab_rects = vec![
+                (u0, make_rect(0.0, 100.0)),
+                (a0, make_rect(148.0, 100.0)),
+                (u1, make_rect(252.0, 100.0)),
+            ];
+            let group_rects = vec![(ga, make_rect(104.0, 40.0))];
+            assert_eq!(
+                run_drag_and_verify(
+                    &mut mgr,
+                    orientation,
+                    &tab_rects,
+                    &group_rects,
+                    u0,
+                    pt(225.0)
+                ),
+                Some(ga)
+            );
+            assert_eq!(
+                mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![a0, u0, u1]
+            );
+
+            // (a2) Join 1-tab group on trailing half from immediately AFTER: [U0, GA_hdr, A0(GA), U1]
+            let mut mgr = TabManager::new();
+            let u0 = add_dummy(&mut mgr, "U0");
+            let a0 = add_dummy(&mut mgr, "A0");
+            let u1 = add_dummy(&mut mgr, "U1");
+            let ga = mgr
+                .create_group_with_tab(a0, "Solo", Some(TabColor::Green))
+                .unwrap();
+            let tab_rects = vec![
+                (u0, make_rect(0.0, 100.0)),
+                (a0, make_rect(148.0, 100.0)),
+                (u1, make_rect(252.0, 100.0)),
+            ];
+            let group_rects = vec![(ga, make_rect(104.0, 40.0))];
+            assert_eq!(
+                run_drag_and_verify(
+                    &mut mgr,
+                    orientation,
+                    &tab_rects,
+                    &group_rects,
+                    u1,
+                    pt(225.0)
+                ),
+                Some(ga)
+            );
+            assert_eq!(
+                mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![u0, a0, u1]
+            );
+
+            // (a3) Join 1-tab group on trailing half from further AFTER: [U0, GA_hdr, A0(GA), U1, U2]
+            let mut mgr = TabManager::new();
+            let u0 = add_dummy(&mut mgr, "U0");
+            let a0 = add_dummy(&mut mgr, "A0");
+            let u1 = add_dummy(&mut mgr, "U1");
+            let u2 = add_dummy(&mut mgr, "U2");
+            let ga = mgr
+                .create_group_with_tab(a0, "Solo", Some(TabColor::Green))
+                .unwrap();
+            let tab_rects = vec![
+                (u0, make_rect(0.0, 100.0)),
+                (a0, make_rect(148.0, 100.0)),
+                (u1, make_rect(252.0, 100.0)),
+                (u2, make_rect(356.0, 100.0)),
+            ];
+            let group_rects = vec![(ga, make_rect(104.0, 40.0))];
+            assert_eq!(
+                run_drag_and_verify(
+                    &mut mgr,
+                    orientation,
+                    &tab_rects,
+                    &group_rects,
+                    u2,
+                    pt(225.0)
+                ),
+                Some(ga)
+            );
+            assert_eq!(
+                mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![u0, a0, u2, u1]
+            );
+
+            // (b1) Drag sole 1-tab group member past leading edge AND past trailing edge -> ungroups & prunes group.
+            for exit_pos in [100.0, 270.0] {
+                let mut mgr = TabManager::new();
+                let u0 = add_dummy(&mut mgr, "U0");
+                let a0 = add_dummy(&mut mgr, "A0");
+                let u1 = add_dummy(&mut mgr, "U1");
+                let ga = mgr
+                    .create_group_with_tab(a0, "Solo", Some(TabColor::Green))
+                    .unwrap();
+                let tab_rects = vec![
+                    (u0, make_rect(0.0, 100.0)),
+                    (a0, make_rect(148.0, 100.0)),
+                    (u1, make_rect(252.0, 100.0)),
+                ];
+                let group_rects = vec![(ga, make_rect(104.0, 40.0))];
+                assert_eq!(
+                    run_drag_and_verify(
+                        &mut mgr,
+                        orientation,
+                        &tab_rects,
+                        &group_rects,
+                        a0,
+                        pt(exit_pos),
+                    ),
+                    None
+                );
+                assert!(mgr.group(ga).is_none());
+                assert_eq!(
+                    mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+                    vec![u0, a0, u1]
+                );
+            }
+
+            // (b2) Multi-tab group [U0, GA_hdr, A0(GA), A1(GA), A2(GA), U1]:
+            //      Every member (first, middle, last) dragged past leading edge (< 104)
+            //      OR past trailing edge into adjacent ungrouped U1 (> 456, < 510) ungroups cleanly.
+            for (member_idx, exit_pos, expected_order_fn) in [
+                (0usize, 100.0f32, [0, 1, 2, 3, 4]), // [U0, A0(None), A1, A2, U1]
+                (1, 100.0, [0, 2, 1, 3, 4]),         // [U0, A1(None), A0, A2, U1]
+                (2, 100.0, [0, 3, 1, 2, 4]),         // [U0, A2(None), A0, A1, U1]
+                (0, 470.0, [0, 2, 3, 1, 4]),         // [U0, A1, A2, A0(None), U1]
+                (1, 470.0, [0, 1, 3, 2, 4]),         // [U0, A0, A2, A1(None), U1]
+                (2, 470.0, [0, 1, 2, 3, 4]),         // [U0, A0, A1, A2(None), U1]
+            ] {
+                let mut mgr = TabManager::new();
+                let u0 = add_dummy(&mut mgr, "U0");
+                let a0 = add_dummy(&mut mgr, "A0");
+                let a1 = add_dummy(&mut mgr, "A1");
+                let a2 = add_dummy(&mut mgr, "A2");
+                let u1 = add_dummy(&mut mgr, "U1");
+                let all = [u0, a0, a1, a2, u1];
+                let ga = mgr
+                    .create_group_with_tab(a0, "Team", Some(TabColor::Blue))
+                    .unwrap();
+                assert!(mgr.add_tab_to_group(a1, ga));
+                assert!(mgr.add_tab_to_group(a2, ga));
+                let tab_rects = vec![
+                    (u0, make_rect(0.0, 100.0)),
+                    (a0, make_rect(148.0, 100.0)),
+                    (a1, make_rect(252.0, 100.0)),
+                    (a2, make_rect(356.0, 100.0)),
+                    (u1, make_rect(460.0, 100.0)),
+                ];
+                let group_rects = vec![(ga, make_rect(104.0, 40.0))];
+                let dragged = [a0, a1, a2][member_idx];
+                assert_eq!(
+                    run_drag_and_verify(
+                        &mut mgr,
+                        orientation,
+                        &tab_rects,
+                        &group_rects,
+                        dragged,
+                        pt(exit_pos),
+                    ),
+                    None
+                );
+                let expected: Vec<TabId> = expected_order_fn.iter().map(|&i| all[i]).collect();
+                assert_eq!(
+                    mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(mgr.group_tab_count(ga), 2);
+            }
+        }
     }
 
     #[test]

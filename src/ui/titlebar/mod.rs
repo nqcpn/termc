@@ -159,6 +159,10 @@ pub struct TitlebarOutput {
     pub profiles_button_rect: Rect,
     #[cfg(test)]
     pub settings_button_rect: Rect,
+    #[cfg(test)]
+    pub new_tab_button_rect: Option<Rect>,
+    #[cfg(test)]
+    pub close_button_rect: Rect,
     /// Screen-space rect of the top-left vertical/horizontal tabs toggle slot.
     #[allow(dead_code)]
     pub vertical_toggle_slot_rect: Rect,
@@ -215,6 +219,8 @@ pub fn render_titlebar(
     let mut pending_tab_grab = drag_ctx.pending_tab_grab;
     let mut profiles_button_rect = Rect::default();
     let mut settings_button_rect = Rect::default();
+    let mut new_tab_button_rect = None;
+    let mut close_button_rect = Rect::default();
     let mut popup_trigger_hovered = false;
     let mut vertical_toggle_slot_rect = Rect::default();
     let mut vertical_toggle_button_rect = Rect::default();
@@ -631,6 +637,7 @@ pub fn render_titlebar(
                     .children(|ui| {
                         let plus_resp =
                             titlebar_icon_button(ui, IconName::Plus, 26, 26, "New Tab");
+                        new_tab_button_rect = Some(plus_resp.rect());
                         ui.tooltip(
                             &plus_resp,
                             format_args!("New {} (Ctrl+Shift+T)", default_shell.name),
@@ -742,7 +749,9 @@ pub fn render_titlebar(
                                 .pointer_events_none()
                                 .maximize_button();
                         });
-                    if caption_button(ui, IconName::Close, true, "Close") {
+                    let close_resp = caption_button_response(ui, IconName::Close, true, "Close");
+                    close_button_rect = close_resp.rect();
+                    if close_resp.clicked() {
                         actions.push(TitlebarAction::RequestClose);
                     }
                 });
@@ -769,7 +778,12 @@ pub fn render_titlebar(
     }
 
     #[cfg(not(test))]
-    let _ = (profiles_button_rect, settings_button_rect);
+    let _ = (
+        profiles_button_rect,
+        settings_button_rect,
+        new_tab_button_rect,
+        close_button_rect,
+    );
 
     TitlebarOutput {
         actions,
@@ -780,6 +794,10 @@ pub fn render_titlebar(
         profiles_button_rect,
         #[cfg(test)]
         settings_button_rect,
+        #[cfg(test)]
+        new_tab_button_rect,
+        #[cfg(test)]
+        close_button_rect,
         vertical_toggle_slot_rect,
         vertical_toggle_button_rect,
     }
@@ -957,13 +975,21 @@ fn titlebar_compact_button(
 }
 
 fn caption_button(ui: &mut Ui<'_>, icon: IconName, is_close: bool, label: &str) -> bool {
+    caption_button_response(ui, icon, is_close, label).clicked()
+}
+
+fn caption_button_response(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    is_close: bool,
+    label: &str,
+) -> cpui::Response {
     let hover_bg = if is_close {
         ChromeColors::CLOSE_BTN_HOVER
     } else {
         ChromeColors::WINDOW_BTN_HOVER
     };
-    let resp = ui
-        .canvas(44, TITLEBAR_HEIGHT as u32)
+    ui.canvas(44, TITLEBAR_HEIGHT as u32)
         .aria_label(label)
         .paint(|p| {
             let (w, h) = p.size();
@@ -987,8 +1013,7 @@ fn caption_button(ui: &mut Ui<'_>, icon: IconName, is_close: bool, label: &str) 
                 ),
                 icon_color,
             );
-        });
-    resp.clicked()
+        })
 }
 
 #[cfg(test)]

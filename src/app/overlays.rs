@@ -206,6 +206,28 @@ impl TermcApp {
                 Some("Settings".to_string()),
             );
         }
+        self.services.sync_default_shell();
+    }
+
+    fn sync_font_size_across_windows(&mut self, font_size: f32) {
+        self.window.apply_font_size(font_size);
+        for state in self.inactive_windows.values_mut() {
+            state.apply_font_size(font_size);
+        }
+    }
+
+    fn sync_cursor_blink_across_windows(&mut self, blink: bool) {
+        self.window.apply_cursor_blink(blink);
+        for state in self.inactive_windows.values_mut() {
+            state.apply_cursor_blink(blink);
+        }
+    }
+
+    fn sync_scrollback_lines_across_windows(&mut self, scrollback_lines: usize) {
+        self.window.apply_scrollback_lines(scrollback_lines);
+        for state in self.inactive_windows.values_mut() {
+            state.apply_scrollback_lines(scrollback_lines);
+        }
     }
 
     pub(super) fn apply_ssh_import_result(&mut self, result: Result<Vec<SshProfile>, String>) {
@@ -306,40 +328,38 @@ impl TermcApp {
                 }
                 SettingsAction::SetRestorePreviousSession(enabled) => {
                     self.update_settings(|s| s.restore_previous_session = enabled);
-                    if !enabled {
+                    if enabled {
+                        self.save_session_snapshot_if_enabled();
+                    } else {
                         self.clear_saved_session();
                     }
                 }
                 SettingsAction::SetDefaultShellId(shell_id) => {
                     self.update_settings(|s| s.default_shell_id = shell_id);
-                    self.services.sync_default_shell();
+                    ui.waker().wake();
                 }
                 SettingsAction::SetFontSize(font_size) => {
                     self.update_settings(|s| s.font_size = font_size);
                     let clamped = self.services.settings_store.settings().font_size;
-                    self.window.font_size = clamped;
-                    if let Some(pane) = self.window.tabs.active_pane_mut() {
-                        pane.terminal.bump_revision();
-                    }
+                    self.sync_font_size_across_windows(clamped);
+                    ui.waker().wake();
                 }
                 SettingsAction::ResetFontSize => {
                     self.update_settings(|s| s.font_size = crate::settings::DEFAULT_FONT_SIZE);
                     let clamped = self.services.settings_store.settings().font_size;
-                    self.window.font_size = clamped;
-                    if let Some(pane) = self.window.tabs.active_pane_mut() {
-                        pane.terminal.bump_revision();
-                    }
+                    self.sync_font_size_across_windows(clamped);
+                    ui.waker().wake();
                 }
                 SettingsAction::SetCursorBlink(blink) => {
                     self.update_settings(|s| s.cursor_blink = blink);
-                    self.window.cursor_blink = blink;
-                    self.reset_cursor_blink();
-                    if let Some(pane) = self.window.tabs.active_pane_mut() {
-                        pane.terminal.bump_revision();
-                    }
+                    self.sync_cursor_blink_across_windows(blink);
+                    ui.waker().wake();
                 }
                 SettingsAction::SetScrollbackLines(lines) => {
                     self.update_settings(|s| s.scrollback_lines = lines);
+                    let clamped = self.services.settings_store.settings().scrollback_lines;
+                    self.sync_scrollback_lines_across_windows(clamped);
+                    ui.waker().wake();
                 }
                 SettingsAction::SetSftpShowHidden(show_hidden) => {
                     self.update_settings(|s| s.sftp_show_hidden = show_hidden);
