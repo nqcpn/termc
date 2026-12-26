@@ -250,6 +250,11 @@ struct WindowState {
     /// True once this window donated its final tab to another window and is
     /// waiting for CPUI to finish closing it.
     closing_after_transfer: bool,
+    /// True once the user explicitly closed every remaining tab of this window
+    /// (tab X, middle-click, Ctrl+Shift+W, Close Group, Close All) and the
+    /// window is waiting for CPUI to finish closing it. Explicit last-tab close
+    /// clears the saved session snapshot instead of preserving closed tabs.
+    explicitly_closed_last_tab: bool,
     /// Edge-style Vertical Tabs layout preference (false = Horizontal, true = Vertical).
     vertical_tabs: bool,
     /// When `vertical_tabs` is true, whether the left rail is collapsed to compact icon mode.
@@ -313,6 +318,7 @@ impl WindowState {
             cursor_blink: settings.cursor_blink,
             initialized: false,
             closing_after_transfer: false,
+            explicitly_closed_last_tab: false,
             vertical_tabs: settings.default_vertical_tabs,
             vertical_rail_collapsed: settings.default_vertical_rail_collapsed,
             vertical_rail_hover_peek: false,
@@ -711,6 +717,8 @@ impl App for TermcApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
+        // OS window close / Alt+F4 / titlebar RequestClose: preserve open tabs
+        // unless this window was explicitly emptied by closing its last tab(s).
         self.drag_hover_raise.on_window_closed(window);
         self.close_window_state(window);
         true
@@ -719,6 +727,9 @@ impl App for TermcApp {
 
 impl Drop for TermcApp {
     fn drop(&mut self) {
+        // Closing the window or exiting while tabs remain open persists the
+        // session snapshot. Windows emptied by an explicit last-tab close are
+        // excluded (and already cleared) by `capture_window_snapshot`.
         self.save_session_snapshot_if_enabled();
     }
 }
@@ -4821,6 +4832,28 @@ mod tests {
         }
     }
 
+    fn seed_stale_session_snapshot(session_path: &std::path::Path, shell_id: &str, title: &str) {
+        use crate::settings::{SavedTab, SavedTabTarget, SavedWindow, SessionSnapshot};
+        SessionStore::at_path(session_path.to_path_buf())
+            .save(&SessionSnapshot::new(vec![SavedWindow {
+                vertical_tabs: true,
+                vertical_rail_collapsed: true,
+                active_tab_index: 0,
+                groups: Vec::new(),
+                tabs: vec![SavedTab {
+                    target: SavedTabTarget::LocalShell {
+                        shell_id: shell_id.to_string(),
+                        cwd: None,
+                    },
+                    custom_title: Some(title.to_string()),
+                    color: None,
+                    group_index: None,
+                    sftp_open: false,
+                }],
+            }]))
+            .expect("seed stale session snapshot");
+    }
+
     #[test]
     fn offscreen_settings_restore_session_toggle_persists_and_clears_saved_session() {
         use crate::profile::ProfileStore;
@@ -5094,11 +5127,12 @@ mod tests {
     }
 
     #[test]
-    fn offscreen_session_save_on_ctrl_shift_w_last_tab_and_on_drop() {
+    fn offscreen_session_last_tab_ctrl_shift_w_clears_and_drop_saves_open_tabs() {
         use crate::profile::ProfileStore;
-        use crate::tabs::TabColor;
+        use crate::tabs::{SessionTarget, TabColor};
 
-        // Part A: Ctrl+Shift+W on the final tab saves before clearing.
+        // Part A: Ctrl+Shift+W on the final tab must NOT preserve the closed tab.
+        // It clears any existing session.toml so the next launch opens a clean shell.
         let dir_a = ScopedTempDir::new("ctrl_shift_w");
         let settings_path_a = dir_a.path.join("settings.toml");
         let session_path_a = dir_a.path.join("session.toml");
@@ -5116,6 +5150,12 @@ mod tests {
         );
         app_a.window.initialized = true;
         app_a.window.vertical_tabs = true;
+        seed_stale_session_snapshot(
+            &session_path_a,
+            &app_a.services.default_shell.id,
+            "Stale Before Close",
+        );
+        assert!(session_path_a.exists());
         let (b1, _, _) = TrackingBackend::new();
         let tab_id = app_a.window.tabs.add_tab(
             app_a.services.default_shell.clone(),
@@ -5133,12 +5173,25 @@ mod tests {
         let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
         let mut ctx = Context::new(Theme::dark());
         ctx.input.push_shortcut(Shortcut::command('w').shift());
-        ctx.frame(&mut target, &mut app_a);
+        let out_a = ctx.frame(&mut target, &mut app_a);
+        assert!(out_a.request_close);
         assert!(app_a.window.tabs.is_empty());
-        assert!(session_path_a.exists());
+        assert!(app_a.window.explicitly_closed_last_tab);
+        assert!(
+            !session_path_a.exists(),
+            "Ctrl+Shift+W on the final tab must clear session.toml"
+        );
 
         assert!(app_a.close_requested(Window::MAIN));
+        assert!(
+            !session_path_a.exists(),
+            "close_requested must not recreate a snapshot for an explicit last-tab close"
+        );
         drop(app_a);
+        assert!(
+            !session_path_a.exists(),
+            "Drop must not recreate a snapshot for an explicit last-tab close"
+        );
 
         let mut restored_a = TermcApp::new_with_test_stores(
             SettingsStore::load_from(settings_path_a),
@@ -5146,16 +5199,14 @@ mod tests {
             ProfileStore::load(profiles_path_a),
         );
         ctx.frame(&mut target, &mut restored_a);
-        assert!(restored_a.window.vertical_tabs);
+        assert!(!restored_a.window.vertical_tabs);
         assert_eq!(restored_a.window.tabs.len(), 1);
-        assert_eq!(
-            restored_a.window.tabs.tabs()[0].custom_title.as_deref(),
-            Some("Final Tab")
-        );
-        assert_eq!(
-            restored_a.window.tabs.tabs()[0].color,
-            Some(TabColor::Yellow)
-        );
+        assert_eq!(restored_a.window.tabs.tabs()[0].custom_title, None);
+        assert!(restored_a.window.tabs.groups().is_empty());
+        assert!(matches!(
+            &restored_a.window.tabs.active_pane().unwrap().target,
+            SessionTarget::Local(shell) if shell.id == restored_a.services.default_shell.id
+        ));
         restored_a.window.tabs.close_all();
 
         // Part B: Direct Drop while tabs are still open persists session.toml.
@@ -5431,9 +5482,9 @@ mod tests {
     }
 
     #[test]
-    fn offscreen_session_save_on_titlebar_close_button_and_last_tab_in_group() {
+    fn offscreen_session_titlebar_close_saves_and_last_tab_in_group_clears() {
         use crate::profile::ProfileStore;
-        use crate::tabs::TabColor;
+        use crate::tabs::{SessionTarget, TabColor};
 
         // Part A: Clicking the titlebar Close (X) button on the final window saves
         // session.toml BEFORE tabs are cleared, and close_requested + Drop preserve it.
@@ -5524,8 +5575,152 @@ mod tests {
             Some("Worker")
         );
 
-        // Part B: Closing the final tab (inside a group) via Ctrl+Shift+W preserves tab & group.
+        // Part B: Explicitly closing the final tab (inside a group) via Ctrl+Shift+W
+        // clears session.toml instead of resurrecting the closed grouped tab.
         let dir_b = ScopedTempDir::new("ctrl_shift_w_group");
+        let settings_path_b = dir_b.path.join("settings.toml");
+        let session_path_b = dir_b.path.join("session.toml");
+        let profiles_path_b = dir_b.path.join("profiles.toml");
+
+        let mut settings_b = SettingsStore::load_from(settings_path_b.clone());
+        settings_b
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app_b = TermcApp::new_with_test_stores(
+            settings_b,
+            SessionStore::at_path(session_path_b.clone()),
+            ProfileStore::load(profiles_path_b.clone()),
+        );
+        app_b.window.initialized = true;
+        seed_stale_session_snapshot(
+            &session_path_b,
+            &app_b.services.default_shell.id,
+            "Stale Group Snapshot",
+        );
+        assert!(session_path_b.exists());
+        let (b2, _, _) = TrackingBackend::new();
+        let last_tab = app_b.window.tabs.add_tab(
+            app_b.services.default_shell(),
+            TerminalState::new("Solo".to_string(), GridSize::new(80, 24), b2),
+        );
+        app_b
+            .window
+            .tabs
+            .set_tab_title(last_tab, Some("Grouped Last".to_string()));
+        app_b
+            .window
+            .tabs
+            .create_group_with_tab(last_tab, "SoloOps", Some(TabColor::Purple));
+
+        ctx.input.pointer = None;
+        ctx.input.push_shortcut(Shortcut::command('w').shift());
+        let out_b = ctx.frame(&mut target, &mut app_b);
+        assert!(app_b.window.tabs.is_empty());
+        assert!(out_b.request_close);
+        assert!(
+            !session_path_b.exists(),
+            "Ctrl+Shift+W on the last grouped tab must clear session.toml"
+        );
+        assert!(app_b.close_requested(Window::MAIN));
+        assert!(!session_path_b.exists());
+        drop(app_b);
+        assert!(!session_path_b.exists());
+
+        // Next launch opens one fresh default local shell with default layout.
+        let mut restored_b = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path_b),
+            SessionStore::at_path(session_path_b),
+            ProfileStore::load(profiles_path_b),
+        );
+        ctx.frame(&mut target, &mut restored_b);
+        assert!(!restored_b.window.vertical_tabs);
+        assert_eq!(restored_b.window.tabs.len(), 1);
+        assert_eq!(restored_b.window.tabs.tabs()[0].custom_title, None);
+        assert!(restored_b.window.tabs.groups().is_empty());
+        assert!(matches!(
+            &restored_b.window.tabs.active_pane().unwrap().target,
+            SessionTarget::Local(shell) if shell.id == restored_b.services.default_shell.id
+        ));
+        restored_b.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_session_explicit_window_close_paths_save_open_tabs() {
+        use crate::profile::ProfileStore;
+        use crate::tabs::TabColor;
+
+        // Part A: OS close_requested on the final window while tabs remain open
+        // saves the full session snapshot (tabs, groups, layout).
+        let dir_a = ScopedTempDir::new("os_close_requested_save");
+        let settings_path_a = dir_a.path.join("settings.toml");
+        let session_path_a = dir_a.path.join("session.toml");
+        let profiles_path_a = dir_a.path.join("profiles.toml");
+
+        let mut settings_a = SettingsStore::load_from(settings_path_a.clone());
+        settings_a
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app_a = TermcApp::new_with_test_stores(
+            settings_a,
+            SessionStore::at_path(session_path_a.clone()),
+            ProfileStore::load(profiles_path_a.clone()),
+        );
+        app_a.window.initialized = true;
+        app_a.window.vertical_tabs = true;
+        let (b0, _, _) = TrackingBackend::new();
+        let t0 = app_a.window.tabs.add_tab(
+            app_a.services.default_shell(),
+            TerminalState::new("OS 0".to_string(), GridSize::new(80, 24), b0),
+        );
+        app_a
+            .window
+            .tabs
+            .set_tab_title(t0, Some("OS Tab 0".to_string()));
+        let (b1, _, _) = TrackingBackend::new();
+        let t1 = app_a.window.tabs.add_tab(
+            app_a.services.default_shell(),
+            TerminalState::new("OS 1".to_string(), GridSize::new(80, 24), b1),
+        );
+        app_a
+            .window
+            .tabs
+            .set_tab_title(t1, Some("OS Tab 1".to_string()));
+        let g = app_a
+            .window
+            .tabs
+            .create_group_with_tab(t0, "KeepGroup", Some(TabColor::Cyan))
+            .expect("create group");
+        assert!(app_a.window.tabs.add_tab_to_group(t1, g));
+
+        assert!(app_a.close_requested(Window::MAIN));
+        let saved_a = SessionStore::at_path(session_path_a.clone())
+            .load()
+            .expect("OS close_requested while tabs remain open must save session.toml");
+        assert_eq!(saved_a.windows.len(), 1);
+        assert!(saved_a.windows[0].vertical_tabs);
+        assert_eq!(saved_a.windows[0].tabs.len(), 2);
+        assert_eq!(saved_a.windows[0].groups.len(), 1);
+        assert_eq!(saved_a.windows[0].groups[0].name, "KeepGroup");
+        assert_eq!(saved_a.windows[0].groups[0].color, TabColor::Cyan);
+        assert_eq!(
+            saved_a.windows[0].tabs[0].custom_title.as_deref(),
+            Some("OS Tab 0")
+        );
+        assert_eq!(
+            saved_a.windows[0].tabs[1].custom_title.as_deref(),
+            Some("OS Tab 1")
+        );
+        drop(app_a);
+        let persisted_a = SessionStore::at_path(session_path_a)
+            .load()
+            .expect("snapshot preserved after OS close_requested + Drop");
+        assert_eq!(persisted_a.windows[0].tabs.len(), 2);
+
+        // Part B: RequestClose (titlebar X) on the final window while tabs remain
+        // open saves the snapshot before closing and close_requested/Drop keep it.
+        let dir_b = ScopedTempDir::new("request_close_save");
         let settings_path_b = dir_b.path.join("settings.toml");
         let session_path_b = dir_b.path.join("session.toml");
         let profiles_path_b = dir_b.path.join("profiles.toml");
@@ -5542,39 +5737,429 @@ mod tests {
         );
         app_b.window.initialized = true;
         let (b2, _, _) = TrackingBackend::new();
-        let last_tab = app_b.window.tabs.add_tab(
+        let tab = app_b.window.tabs.add_tab(
             app_b.services.default_shell(),
-            TerminalState::new("Solo".to_string(), GridSize::new(80, 24), b2),
+            TerminalState::new("RC".to_string(), GridSize::new(80, 24), b2),
         );
         app_b
             .window
             .tabs
-            .set_tab_title(last_tab, Some("Grouped Last".to_string()));
-        app_b
-            .window
-            .tabs
-            .create_group_with_tab(last_tab, "SoloOps", Some(TabColor::Purple));
+            .set_tab_title(tab, Some("RequestClose Tab".to_string()));
 
-        ctx.input.push_shortcut(Shortcut::command('w').shift());
-        let out_b = ctx.frame(&mut target, &mut app_b);
-        assert!(app_b.window.tabs.is_empty());
-        assert!(out_b.request_close);
+        let mut target_b = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx_b = Context::new(Theme::dark());
+        ctx_b.frame(&mut target_b, &mut app_b);
+        let close_btn = app_b.window.titlebar_close_button_rect;
+        assert!(close_btn.w > 0.0 && close_btn.h > 0.0);
+        let center = (
+            close_btn.x + close_btn.w * 0.5,
+            close_btn.y + close_btn.h * 0.5,
+        );
+        ctx_b.input.pointer = Some(center);
+        ctx_b.input.pressed = true;
+        ctx_b.input.down = true;
+        ctx_b.frame(&mut target_b, &mut app_b);
+        ctx_b.input.pressed = false;
+        ctx_b.input.released = true;
+        ctx_b.input.down = false;
+        let out_b = ctx_b.frame(&mut target_b, &mut app_b);
+        ctx_b.input.released = false;
+        assert!(
+            out_b.request_close,
+            "clicking titlebar X on the final window must request close"
+        );
+        assert_eq!(app_b.window.tabs.len(), 1);
+        assert!(
+            session_path_b.exists(),
+            "RequestClose with open tabs must persist session.toml immediately"
+        );
+        let saved_b = SessionStore::at_path(session_path_b.clone())
+            .load()
+            .expect("snapshot saved by RequestClose");
+        assert_eq!(saved_b.windows.len(), 1);
+        assert_eq!(
+            saved_b.windows[0].tabs[0].custom_title.as_deref(),
+            Some("RequestClose Tab")
+        );
+
         assert!(app_b.close_requested(Window::MAIN));
         drop(app_b);
-
-        let loaded_b = SessionStore::at_path(session_path_b)
+        let persisted_b = SessionStore::at_path(session_path_b)
             .load()
-            .expect("session.toml preserved after Ctrl+Shift+W on last grouped tab");
-        assert_eq!(loaded_b.windows.len(), 1);
-        assert_eq!(loaded_b.windows[0].tabs.len(), 1);
-        assert_eq!(loaded_b.windows[0].groups.len(), 1);
-        assert_eq!(loaded_b.windows[0].groups[0].name, "SoloOps");
-        assert_eq!(loaded_b.windows[0].groups[0].color, TabColor::Purple);
+            .expect("snapshot preserved after RequestClose + close_requested + Drop");
         assert_eq!(
-            loaded_b.windows[0].tabs[0].custom_title.as_deref(),
-            Some("Grouped Last")
+            persisted_b.windows[0].tabs[0].custom_title.as_deref(),
+            Some("RequestClose Tab")
         );
-        assert_eq!(loaded_b.windows[0].tabs[0].group_index, Some(0));
+    }
+
+    #[test]
+    fn offscreen_session_last_tab_close_button_click_clears_and_next_launch_is_clean() {
+        use crate::profile::ProfileStore;
+        use crate::tabs::{SessionTarget, TabColor};
+
+        let dir = ScopedTempDir::new("tab_x_close_clear");
+        let settings_path = dir.path.join("settings.toml");
+        let session_path = dir.path.join("session.toml");
+        let profiles_path = dir.path.join("profiles.toml");
+
+        let mut settings_store = SettingsStore::load_from(settings_path.clone());
+        settings_store
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app = TermcApp::new_with_test_stores(
+            settings_store,
+            SessionStore::at_path(session_path.clone()),
+            ProfileStore::load(profiles_path.clone()),
+        );
+        app.window.initialized = true;
+        seed_stale_session_snapshot(
+            &session_path,
+            &app.services.default_shell.id,
+            "Stale Before CloseTab",
+        );
+        assert!(session_path.exists());
+
+        let (b, _, _) = TrackingBackend::new();
+        let tab_id = app.window.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("Closable".to_string(), GridSize::new(80, 24), b),
+        );
+        app.window
+            .tabs
+            .set_tab_title(tab_id, Some("Close Me".to_string()));
+        app.window.tabs.set_tab_color(tab_id, Some(TabColor::Red));
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        let pill_rect = app
+            .window
+            .tab_strip_rects
+            .iter()
+            .find(|(id, _)| *id == tab_id)
+            .map(|(_, r)| *r)
+            .expect("tab pill rect");
+        // Close canvas is the rightmost 18px child with 6px right padding.
+        let close_pt = (
+            pill_rect.x + pill_rect.w - 6.0 - 9.0,
+            pill_rect.y + pill_rect.h * 0.5,
+        );
+        ctx.input.pointer = Some(close_pt);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let out = ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        assert!(
+            out.request_close,
+            "clicking the tab X on the final tab must request closing the emptied window"
+        );
+        assert!(
+            app.window.tabs.is_empty(),
+            "tab X click (CloseTab) must close the final tab"
+        );
+        assert!(
+            !session_path.exists(),
+            "explicit CloseTab on the final window must clear existing session.toml"
+        );
+        assert!(app.close_requested(Window::MAIN));
+        assert!(!session_path.exists());
+        drop(app);
+        assert!(!session_path.exists());
+
+        // Next launch cleanly opens one fresh default local shell, not the stale snapshot.
+        let mut restored = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path),
+            SessionStore::at_path(session_path),
+            ProfileStore::load(profiles_path),
+        );
+        let mut restored_target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut restored_ctx = Context::new(Theme::dark());
+        restored_ctx.frame(&mut restored_target, &mut restored);
+        assert!(!restored.window.vertical_tabs);
+        assert_eq!(restored.window.tabs.len(), 1);
+        assert_eq!(restored.window.tabs.tabs()[0].custom_title, None);
+        assert!(restored.window.tabs.groups().is_empty());
+        assert!(matches!(
+            &restored.window.tabs.active_pane().unwrap().target,
+            SessionTarget::Local(shell) if shell.id == restored.services.default_shell.id
+        ));
+        restored.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_session_close_group_on_final_tabs_clears_and_next_launch_is_clean() {
+        use crate::profile::ProfileStore;
+        use crate::tabs::{SessionTarget, TabColor};
+
+        let dir = ScopedTempDir::new("close_group_clear");
+        let settings_path = dir.path.join("settings.toml");
+        let session_path = dir.path.join("session.toml");
+        let profiles_path = dir.path.join("profiles.toml");
+
+        let mut settings_store = SettingsStore::load_from(settings_path.clone());
+        settings_store
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app = TermcApp::new_with_test_stores(
+            settings_store,
+            SessionStore::at_path(session_path.clone()),
+            ProfileStore::load(profiles_path.clone()),
+        );
+        app.window.initialized = true;
+        seed_stale_session_snapshot(
+            &session_path,
+            &app.services.default_shell.id,
+            "Stale Before Close Group",
+        );
+        assert!(session_path.exists());
+
+        let (b, _, _) = TrackingBackend::new();
+        let last_tab = app.window.tabs.add_tab(
+            app.services.default_shell(),
+            TerminalState::new("Grouped Solo".to_string(), GridSize::new(80, 24), b),
+        );
+        app.window
+            .tabs
+            .set_tab_title(last_tab, Some("Grouped Last".to_string()));
+        let group_id = app
+            .window
+            .tabs
+            .create_group_with_tab(last_tab, "SoloOps", Some(TabColor::Purple))
+            .expect("create group");
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+
+        let header_rect = app
+            .window
+            .group_header_rects
+            .iter()
+            .find(|(id, _)| *id == group_id)
+            .map(|(_, r)| *r)
+            .expect("horizontal group header rect");
+        let menu_anchor = (
+            header_rect.x + header_rect.w * 0.5,
+            header_rect.y + header_rect.h * 0.5,
+        );
+
+        // Right-click the group pill to open its context menu.
+        ctx.input.pointer = Some(menu_anchor);
+        ctx.input.secondary = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.secondary = false;
+        ctx.frame(&mut target, &mut app);
+
+        // "Close Group" is the last item in the group menu:
+        // top padding 4 + 5 rows (28px each, including the Color submenu row,
+        // Ungroup, and Close Group) + 2 separators (9px each) => center ~148px.
+        let close_group_pt = (menu_anchor.0 + 30.0, menu_anchor.1 + 148.0);
+        ctx.input.pointer = Some(close_group_pt);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let out = ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        assert!(
+            app.window.tabs.is_empty(),
+            "Close Group on the final group must close the final tab(s); remaining tabs: {}",
+            app.window.tabs.len()
+        );
+        assert!(out.request_close);
+        assert!(
+            !session_path.exists(),
+            "Close Group closing the final window's last tab(s) must clear session.toml"
+        );
+        assert!(app.window.explicitly_closed_last_tab);
+        assert!(app.close_requested(Window::MAIN));
+        assert!(!session_path.exists());
+        drop(app);
+        assert!(!session_path.exists());
+
+        let mut restored = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path),
+            SessionStore::at_path(session_path),
+            ProfileStore::load(profiles_path),
+        );
+        let mut restored_target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut restored_ctx = Context::new(Theme::dark());
+        restored_ctx.frame(&mut restored_target, &mut restored);
+        assert!(!restored.window.vertical_tabs);
+        assert_eq!(restored.window.tabs.len(), 1);
+        assert_eq!(restored.window.tabs.tabs()[0].custom_title, None);
+        assert!(restored.window.tabs.groups().is_empty());
+        assert!(matches!(
+            &restored.window.tabs.active_pane().unwrap().target,
+            SessionTarget::Local(shell) if shell.id == restored.services.default_shell.id
+        ));
+        restored.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_session_non_final_window_last_tab_close_keeps_other_window_tabs() {
+        use crate::profile::ProfileStore;
+        use crate::tabs::TabColor;
+
+        let dir = ScopedTempDir::new("non_final_tab_close");
+        let settings_path = dir.path.join("settings.toml");
+        let session_path = dir.path.join("session.toml");
+        let profiles_path = dir.path.join("profiles.toml");
+
+        let mut settings_store = SettingsStore::load_from(settings_path.clone());
+        settings_store
+            .update(|s| s.restore_previous_session = true)
+            .expect("enable restore");
+
+        let mut app = TermcApp::new_with_test_stores(
+            settings_store,
+            SessionStore::at_path(session_path.clone()),
+            ProfileStore::load(profiles_path),
+        );
+        app.window.initialized = true;
+        app.window.vertical_tabs = true;
+        let (b1, _, _) = TrackingBackend::new();
+        let t1 = app.window.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("W1".to_string(), GridSize::new(80, 24), b1),
+        );
+        app.window
+            .tabs
+            .set_tab_title(t1, Some("Win1 Tab".to_string()));
+        app.window
+            .tabs
+            .create_group_with_tab(t1, "Win1 Group", Some(TabColor::Green));
+
+        let win2_key = Window::named(("termc-window", 2u64));
+        let mut state2 = WindowState::new(2, app.services.settings_store.settings());
+        state2.initialized = true;
+        let (b2, _, _) = TrackingBackend::new();
+        let t2 = state2.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("W2".to_string(), GridSize::new(80, 24), b2),
+        );
+        state2.tabs.set_tab_title(t2, Some("Win2 Tab".to_string()));
+        app.inactive_windows.insert(win2_key, state2);
+        app.next_window_id = 3;
+
+        // Seed a previously saved snapshot spanning both windows so we can tell
+        // whether closing Window 2's last tab wrongly deletes/clears it.
+        let seeded = app
+            .capture_session_snapshot()
+            .expect("two-window snapshot before close");
+        app.services
+            .session_store
+            .save(&seeded)
+            .expect("seed two-window session.toml");
+        assert!(session_path.exists());
+
+        // Frame Window 2 so it becomes active, then close its only tab via Ctrl+Shift+W.
+        let mut target_win2 = Offscreen::new(1100.0, 700.0, 1.0).expect("win2 offscreen");
+        let mut ctx_win2 = Context::new(Theme::dark());
+        ctx_win2.set_windows(win2_key, &[Window::MAIN, win2_key]);
+        ctx_win2.frame(&mut target_win2, &mut app);
+        assert_eq!(app.active_window, win2_key);
+        assert_eq!(app.window.tabs.len(), 1);
+        ctx_win2.input.push_shortcut(Shortcut::command('w').shift());
+        let out_win2 = ctx_win2.frame(&mut target_win2, &mut app);
+        assert!(
+            out_win2.request_close,
+            "closing Window 2's last tab must request closing the emptied window"
+        );
+        assert!(app.window.tabs.is_empty());
+        assert!(app.window.explicitly_closed_last_tab);
+        assert!(
+            session_path.exists(),
+            "closing a non-final window's last tab must not clear the snapshot for remaining windows"
+        );
+        assert!(
+            !app.inactive_windows[&Window::MAIN].explicitly_closed_last_tab,
+            "Window 1 must remain a normal window whose tabs are preserved"
+        );
+
+        // CPUI close path for Window 2: closes the emptied window, promotes Window 1,
+        // and saves a snapshot containing only Window 1 (with its group/layout).
+        assert!(app.close_requested(win2_key));
+        assert_eq!(app.active_window, Window::MAIN);
+        assert_eq!(app.window.tabs.len(), 1);
+        assert_eq!(
+            app.window.tabs.tabs()[0].custom_title.as_deref(),
+            Some("Win1 Tab")
+        );
+        let after_win2 = SessionStore::at_path(session_path.clone())
+            .load()
+            .expect("remaining Window 1 snapshot saved after Window 2 closes");
+        assert_eq!(after_win2.windows.len(), 1);
+        assert_eq!(after_win2.windows[0].tabs.len(), 1);
+        assert_eq!(
+            after_win2.windows[0].tabs[0].custom_title.as_deref(),
+            Some("Win1 Tab")
+        );
+        assert_eq!(after_win2.windows[0].groups.len(), 1);
+        assert_eq!(after_win2.windows[0].groups[0].name, "Win1 Group");
+
+        // Window 1 later closes via titlebar X (RequestClose): its tabs must still be saved.
+        let mut target_main = Offscreen::new(1100.0, 700.0, 1.0).expect("main offscreen");
+        let mut ctx_main = Context::new(Theme::dark());
+        ctx_main.set_windows(Window::MAIN, &[Window::MAIN]);
+        ctx_main.frame(&mut target_main, &mut app);
+        let close_btn = app.window.titlebar_close_button_rect;
+        assert!(close_btn.w > 0.0 && close_btn.h > 0.0);
+        let center = (
+            close_btn.x + close_btn.w * 0.5,
+            close_btn.y + close_btn.h * 0.5,
+        );
+        ctx_main.input.pointer = Some(center);
+        ctx_main.input.pressed = true;
+        ctx_main.input.down = true;
+        ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.pressed = false;
+        ctx_main.input.released = true;
+        ctx_main.input.down = false;
+        let out_main = ctx_main.frame(&mut target_main, &mut app);
+        ctx_main.input.released = false;
+        assert!(
+            out_main.request_close,
+            "clicking titlebar X on Window 1 must request close"
+        );
+        assert!(
+            session_path.exists(),
+            "RequestClose on Window 1 must keep its saved snapshot"
+        );
+        let after_request_close = SessionStore::at_path(session_path.clone())
+            .load()
+            .expect("snapshot after Window 1 RequestClose");
+        assert_eq!(after_request_close.windows.len(), 1);
+        assert_eq!(
+            after_request_close.windows[0].tabs[0]
+                .custom_title
+                .as_deref(),
+            Some("Win1 Tab")
+        );
+        assert!(app.close_requested(Window::MAIN));
+        drop(app);
+
+        let final_saved = SessionStore::at_path(session_path.clone())
+            .load()
+            .expect("Window 1 snapshot preserved after close_requested + Drop");
+        assert_eq!(final_saved.windows.len(), 1);
+        assert_eq!(final_saved.windows[0].tabs.len(), 1);
+        assert_eq!(
+            final_saved.windows[0].tabs[0].custom_title.as_deref(),
+            Some("Win1 Tab")
+        );
+        assert_eq!(final_saved.windows[0].groups.len(), 1);
+        assert_eq!(final_saved.windows[0].groups[0].name, "Win1 Group");
     }
 
     #[test]

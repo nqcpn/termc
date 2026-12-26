@@ -480,7 +480,7 @@ fn restore_saved_window_into(
 }
 
 fn capture_window_snapshot(state: &WindowState) -> Option<SavedWindow> {
-    if state.closing_after_transfer || state.tabs.is_empty() {
+    if state.closing_after_transfer || state.explicitly_closed_last_tab || state.tabs.is_empty() {
         return None;
     }
 
@@ -868,13 +868,24 @@ impl TermcApp {
         }
     }
 
-    pub(super) fn handle_tab_close(&mut self, id: TabId, ui: &mut Ui<'_>) {
-        if self.window.tabs.len() == 1
-            && self.window.tabs.tab(id).is_some()
-            && !self.has_other_live_windows()
-        {
-            self.save_session_snapshot_if_enabled();
+    /// Finalize an explicit tab-close action (tab X, middle-click, Ctrl+Shift+W,
+    /// Close Group, Close All) that emptied the active window.
+    ///
+    /// Explicitly closing the last remaining tab(s) of the final live window
+    /// must not snapshot those just-closed tabs as zombies. Delete any existing
+    /// `session.toml` (including a stale earlier snapshot) so the next launch
+    /// opens one fresh default local shell. When other live windows still
+    /// exist, leave persistence to the normal window-close path, which
+    /// snapshots those remaining windows as the emptied window closes.
+    fn finish_explicit_tab_close(&mut self, ui: &mut Ui<'_>) {
+        self.window.explicitly_closed_last_tab = true;
+        if !self.has_other_live_windows() {
+            self.clear_saved_session();
         }
+        ui.request_close();
+    }
+
+    pub(super) fn handle_tab_close(&mut self, id: TabId, ui: &mut Ui<'_>) {
         let pane_ids: Vec<PaneId> = self
             .window
             .tabs
@@ -887,7 +898,7 @@ impl TermcApp {
             }
             self.window.viewport.clear_selection_drag();
             if self.window.tabs.is_empty() {
-                ui.request_close();
+                self.finish_explicit_tab_close(ui);
             } else {
                 self.window.viewport.request_focus();
             }
@@ -895,13 +906,6 @@ impl TermcApp {
     }
 
     pub(super) fn handle_close_group(&mut self, group_id: TabGroupId, ui: &mut Ui<'_>) {
-        let group_count = self.window.tabs.group_tab_count(group_id);
-        if group_count > 0
-            && group_count == self.window.tabs.len()
-            && !self.has_other_live_windows()
-        {
-            self.save_session_snapshot_if_enabled();
-        }
         let closed_tabs = self.window.tabs.close_group(group_id);
         if closed_tabs.is_empty() {
             return;
@@ -913,7 +917,7 @@ impl TermcApp {
         }
         self.window.viewport.clear_selection_drag();
         if self.window.tabs.is_empty() {
-            ui.request_close();
+            self.finish_explicit_tab_close(ui);
         } else {
             self.window.viewport.on_tab_switched();
         }
@@ -931,12 +935,14 @@ impl TermcApp {
     }
 
     pub(super) fn handle_close_all_tabs(&mut self, ui: &mut Ui<'_>) {
-        if !self.window.tabs.is_empty() && !self.has_other_live_windows() {
-            self.save_session_snapshot_if_enabled();
-        }
+        let had_tabs = !self.window.tabs.is_empty();
         self.close_all_sessions();
         self.window.viewport.clear_selection_drag();
-        ui.request_close();
+        if had_tabs {
+            self.finish_explicit_tab_close(ui);
+        } else {
+            ui.request_close();
+        }
     }
 
     pub(super) fn close_all_sessions(&mut self) {
@@ -954,8 +960,18 @@ impl TermcApp {
     /// Close only `window`'s tabs/sessions without affecting other open windows.
     pub(super) fn close_window_state(&mut self, window: Window) {
         let closing_last_live_window = !self.has_live_window_other_than(window);
+        let closing_explicit_tab_window = self.inactive_windows.get(&window).map_or_else(
+            || window == self.active_window && self.window.explicitly_closed_last_tab,
+            |state| state.explicitly_closed_last_tab,
+        );
         if closing_last_live_window {
-            self.save_session_snapshot_if_enabled();
+            if closing_explicit_tab_window {
+                // Window was emptied by an explicit last-tab close: never
+                // persist the closed tabs; ensure any stale snapshot is gone.
+                self.clear_saved_session();
+            } else {
+                self.save_session_snapshot_if_enabled();
+            }
         }
         if self
             .cross_window_hover
