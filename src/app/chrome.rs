@@ -9,6 +9,7 @@ use cpui::{Rect, Response, Ui, Waker, Window};
 
 use russh::client::Handle;
 
+use crate::i18n::t;
 use crate::session::ssh::SshClientHandler;
 use crate::sftp::{SftpClient, shell_quote_single};
 use crate::tabs::{TabGroupId, TabId, TabManager};
@@ -881,15 +882,23 @@ impl TermcApp {
                     .tabs
                     .active_tab()
                     .map(|t| state.tabs.tab_title(t))
-                    .unwrap_or_else(|| "Terminal".to_string());
+                    .unwrap_or_else(|| t!("app.window.default_title").into_owned());
                 let count = state.tabs.len();
                 let label = if count == 1 {
-                    format!("Window {} — {}", state.window_number, active_title)
-                } else {
-                    format!(
-                        "Window {} — {} ({} tabs)",
-                        state.window_number, active_title, count
+                    t!(
+                        "app.window.single_tab",
+                        number = state.window_number,
+                        title = active_title
                     )
+                    .into_owned()
+                } else {
+                    t!(
+                        "app.window.multi_tab",
+                        number = state.window_number,
+                        title = active_title,
+                        count = count
+                    )
+                    .into_owned()
                 };
                 (state.window_number, WindowTargetView { window, label })
             })
@@ -2042,5 +2051,44 @@ mod tests {
             ),
             Some(win_a)
         );
+    }
+
+    #[test]
+    fn other_window_targets_formats_single_and_multi_tab_in_english_and_chinese() {
+        use crate::settings::AppSettings;
+
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = crate::i18n::apply_locale(crate::i18n::LanguagePreference::Auto);
+            }
+        }
+        let _guard = Guard;
+
+        let mut app = TermcApp::new();
+        let win2 = Window::named(("termc-window", 2u64));
+        let mut state2 = super::super::WindowState::new(2, &AppSettings::default());
+        add_dummy(&mut state2.tabs, "Alpha");
+        app.inactive_windows.insert(win2, state2);
+
+        let win3 = Window::named(("termc-window", 3u64));
+        let mut state3 = super::super::WindowState::new(3, &AppSettings::default());
+        add_dummy(&mut state3.tabs, "Beta");
+        add_dummy(&mut state3.tabs, "Gamma");
+        app.inactive_windows.insert(win3, state3);
+
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::En);
+        let targets_en = app.other_window_targets();
+        assert_eq!(targets_en.len(), 2);
+        assert_eq!(targets_en[0].label, "Window 2 — Alpha");
+        assert_eq!(targets_en[1].label, "Window 3 — Gamma (2 tabs)");
+
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::ZhCn);
+        let targets_zh = app.other_window_targets();
+        assert_eq!(targets_zh.len(), 2);
+        assert_eq!(targets_zh[0].label, "窗口 2 — Alpha");
+        assert_eq!(targets_zh[1].label, "窗口 3 — Gamma（2 个标签页）");
+
+        app.close_all_windows();
     }
 }

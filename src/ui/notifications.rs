@@ -1,10 +1,12 @@
 //! VS Code-style Notification Center model, toast stack, and expandable panel.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use cpui::{Align, Color, IconName, Place, Rect, Scrollbar, Side, Ui};
 
+use crate::i18n::t;
 use crate::ui::ChromeColors;
 
 /// Maximum number of notifications retained in history (newest-first).
@@ -72,11 +74,11 @@ impl NotificationLevel {
     }
 
     /// Short human-readable level name.
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Self::Info => "Info",
-            Self::Warning => "Warning",
-            Self::Error => "Error",
+            Self::Info => t!("notifications.level.info"),
+            Self::Warning => t!("notifications.level.warning"),
+            Self::Error => t!("notifications.level.error"),
         }
     }
 }
@@ -107,22 +109,22 @@ impl AppNotification {
 pub fn format_age_label(elapsed: Duration) -> String {
     let secs = elapsed.as_secs();
     if secs < 5 {
-        "Just now".to_string()
+        t!("notifications.age.just_now").into_owned()
     } else if secs < 60 {
-        format!("{secs}s ago")
+        t!("notifications.age.seconds", count = secs).into_owned()
     } else if secs < 3_600 {
-        format!("{}m ago", secs / 60)
+        t!("notifications.age.minutes", count = secs / 60).into_owned()
     } else if secs < 86_400 {
-        format!("{}h ago", secs / 3_600)
+        t!("notifications.age.hours", count = secs / 3_600).into_owned()
     } else {
-        format!("{}d ago", secs / 86_400)
+        t!("notifications.age.days", count = secs / 86_400).into_owned()
     }
 }
 
 /// Classify a session error string into a concise notification title.
-pub fn classify_session_error(is_ssh: bool, err: &str) -> &'static str {
+pub fn classify_session_error(is_ssh: bool, err: &str) -> Cow<'static, str> {
     if !is_ssh {
-        return "Terminal Error";
+        return t!("notifications.session_error.terminal");
     }
     let lower = err.to_ascii_lowercase();
     if lower.contains("unknown key")
@@ -130,18 +132,18 @@ pub fn classify_session_error(is_ssh: bool, err: &str) -> &'static str {
         || lower.contains("host key")
         || lower.contains("fingerprint")
     {
-        "SSH Host Key Error"
+        t!("notifications.session_error.ssh_host_key")
     } else if lower.contains("authentication")
         || lower.contains("private key")
         || lower.contains("passphrase")
         || lower.contains("encrypted")
         || lower.contains("public key")
     {
-        "SSH Authentication Failed"
+        t!("notifications.session_error.ssh_auth")
     } else if lower.contains("channel") || lower.contains("pty") || lower.contains("remote shell") {
-        "SSH Session Error"
+        t!("notifications.session_error.ssh_session")
     } else {
-        "SSH Connection Failed"
+        t!("notifications.session_error.ssh_connection")
     }
 }
 
@@ -465,7 +467,7 @@ pub fn render_notifications_overlay(
                         ui.icon(IconName::Bell)
                             .size(13)
                             .text_color(ChromeColors::TEXT_MUTED);
-                        ui.text("Notifications")
+                        ui.text(t!("notifications.title"))
                             .text_size(12)
                             .font_semibold()
                             .text_color(ChromeColors::TEXT_PRIMARY);
@@ -482,15 +484,21 @@ pub fn render_notifications_overlay(
 
                         ui.spacer();
 
-                        if item_count > 0 && ui.button("Clear All").small().ghost().clicked() {
+                        if item_count > 0
+                            && ui
+                                .button(t!("notifications.clear_all"))
+                                .small()
+                                .ghost()
+                                .clicked()
+                        {
                             clear_all_clicked = true;
                         }
 
                         if small_icon_button(
                             ui,
                             IconName::Close,
-                            "Close Notifications",
-                            "Close (Esc)",
+                            &t!("notifications.close"),
+                            &t!("notifications.close_tooltip"),
                             22,
                         ) {
                             close_clicked = true;
@@ -515,7 +523,7 @@ pub fn render_notifications_overlay(
                             ui.icon(IconName::Bell)
                                 .size(18)
                                 .text_color(ChromeColors::TEXT_MUTED.alpha(0.5));
-                            ui.text("No notifications")
+                            ui.text(t!("notifications.empty"))
                                 .text_size(12)
                                 .text_color(ChromeColors::TEXT_MUTED);
                         });
@@ -606,7 +614,13 @@ fn render_panel_item(ui: &mut Ui<'_>, item: &AppNotification, now: Instant) -> b
                 if item.repeat_count > 1 {
                     render_repeat_pill(ui, item.repeat_count);
                 }
-                if small_icon_button(ui, IconName::Close, "Dismiss notification", "Dismiss", 18) {
+                if small_icon_button(
+                    ui,
+                    IconName::Close,
+                    &t!("notifications.dismiss_notification"),
+                    &t!("notifications.dismiss"),
+                    18,
+                ) {
                     dismissed = true;
                 }
             });
@@ -665,7 +679,13 @@ fn render_toast_card(ui: &mut Ui<'_>, item: &AppNotification, now: Instant) -> (
                 if item.repeat_count > 1 {
                     render_repeat_pill(ui, item.repeat_count);
                 }
-                if small_icon_button(ui, IconName::Close, "Dismiss toast", "Dismiss", 18) {
+                if small_icon_button(
+                    ui,
+                    IconName::Close,
+                    &t!("notifications.dismiss_toast"),
+                    &t!("notifications.dismiss"),
+                    18,
+                ) {
                     dismissed = true;
                 }
             });
@@ -1157,5 +1177,44 @@ mod tests {
         ctx.input.released = false;
         ctx.frame(&mut target, &mut harness);
         assert!(harness.center.is_empty());
+    }
+
+    #[test]
+    fn notifications_translations_render_in_english_and_chinese() {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = crate::i18n::apply_locale(crate::i18n::LanguagePreference::Auto);
+            }
+        }
+        let _guard = Guard;
+
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::En);
+        assert_eq!(t!("notifications.title"), "Notifications");
+        assert_eq!(t!("notifications.clear_all"), "Clear All");
+        assert_eq!(t!("notifications.empty"), "No notifications");
+        assert_eq!(format_age_label(Duration::from_secs(0)), "Just now");
+        assert_eq!(format_age_label(Duration::from_secs(12)), "12s ago");
+        assert_eq!(format_age_label(Duration::from_secs(120)), "2m ago");
+        assert_eq!(format_age_label(Duration::from_secs(7200)), "2h ago");
+        assert_eq!(
+            classify_session_error(true, "Connection refused"),
+            "SSH Connection Failed"
+        );
+        assert_eq!(NotificationLevel::Warning.label(), "Warning");
+
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::ZhCn);
+        assert_eq!(t!("notifications.title"), "通知");
+        assert_eq!(t!("notifications.clear_all"), "全部清除");
+        assert_eq!(t!("notifications.empty"), "暂无通知");
+        assert_eq!(format_age_label(Duration::from_secs(0)), "刚刚");
+        assert_eq!(format_age_label(Duration::from_secs(12)), "12 秒前");
+        assert_eq!(format_age_label(Duration::from_secs(120)), "2 分钟前");
+        assert_eq!(format_age_label(Duration::from_secs(7200)), "2 小时前");
+        assert_eq!(
+            classify_session_error(true, "Connection refused"),
+            "SSH 连接失败"
+        );
+        assert_eq!(NotificationLevel::Warning.label(), "警告");
     }
 }
