@@ -202,17 +202,21 @@ pub fn render_vertical_rail(
         None
     };
 
+    let incoming_drop = drag_ctx
+        .incoming_drop_slot
+        .map(|slot| (slot, drag_ctx.incoming_drop_group));
     let (highlighted_group, insert_anchor, insert_color) = compute_live_drag_feedback(
         &visible_tabs,
         groups,
-        drag_ctx.incoming_drop_slot,
+        incoming_drop,
         in_strip_target,
         TabStripOrientation::Vertical,
     );
 
     let receiving_drop = drag_ctx.incoming_drop_slot.is_some();
+    let drop_accent = insert_color.unwrap_or(ChromeColors::TAB_ACCENT);
     let rail_bg = if receiving_drop {
-        ChromeColors::TITLEBAR_BG.mix(ChromeColors::TAB_ACCENT, 0.12)
+        ChromeColors::TITLEBAR_BG.mix(drop_accent, 0.12)
     } else if is_overlay {
         ChromeColors::TITLEBAR_BG.mix(ChromeColors::TAB_ACTIVE_BG, 0.35)
     } else {
@@ -422,9 +426,9 @@ pub fn render_vertical_rail(
                 tab_list_rect = Some(scroll_resp.rect());
             });
 
-            // Right rail border (highlighted in accent color when receiving a cross-window drop).
+            // Right rail border (highlighted in target group/accent color when receiving a cross-window drop).
             let border_color = if receiving_drop {
-                ChromeColors::TAB_ACCENT
+                drop_accent
             } else if is_overlay {
                 ChromeColors::TAB_BORDER
             } else {

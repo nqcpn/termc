@@ -1023,7 +1023,8 @@ impl TermcApp {
 
     /// Move a live tab (preserving PTY/SSH session, terminal buffer, SFTP state,
     /// custom title, and color tag) from the active window into `target_window`
-    /// at `insert_index`, activating it and bringing `target_window` to front.
+    /// at `insert_index` (optionally joining `target_group`), activating it and
+    /// bringing `target_window` to front.
     ///
     /// If the active source window now has zero tabs, requests closing it cleanly
     /// without terminating the transferred session.
@@ -1032,9 +1033,11 @@ impl TermcApp {
         tab_id: TabId,
         target_window: Window,
         insert_index: usize,
+        target_group: Option<TabGroupId>,
         ui: &mut Ui<'_>,
     ) -> bool {
-        let Some(outcome) = self.merge_tab_into_window_core(tab_id, target_window, insert_index)
+        let Some(outcome) =
+            self.merge_tab_into_window_core(tab_id, target_window, insert_index, target_group)
         else {
             return false;
         };
@@ -1053,6 +1056,7 @@ impl TermcApp {
         tab_id: TabId,
         target_window: Window,
         insert_index: usize,
+        target_group: Option<TabGroupId>,
     ) -> Option<MergeTabOutcome> {
         if target_window == self.active_window
             || !self.inactive_windows.contains_key(&target_window)
@@ -1062,7 +1066,10 @@ impl TermcApp {
         let detached = self.window.tabs.detach_tab_allow_empty(tab_id)?;
 
         let target_state = self.inactive_windows.get_mut(&target_window)?;
-        let (_new_tab_id, pane_remap) = target_state.tabs.attach_tab_at(detached, insert_index);
+        let (_new_tab_id, pane_remap) =
+            target_state
+                .tabs
+                .attach_tab_at_group(detached, insert_index, target_group);
         target_state.note_tab_added();
         for (old_pid, new_pid) in pane_remap {
             if let Some(mut sftp) = self.window.sftp_states.remove(&old_pid) {

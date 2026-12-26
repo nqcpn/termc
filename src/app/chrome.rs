@@ -404,10 +404,12 @@ impl TermcApp {
             .active_pane()
             .is_some_and(|p| p.target.is_ssh());
         let other_windows = self.other_window_targets();
-        let incoming_drop_slot = self
+        let incoming_drop = self
             .cross_window_hover
             .filter(|h| h.target.target_window == self.active_window)
-            .map(|h| h.target.insert_slot);
+            .map(|h| h.target);
+        let incoming_drop_slot = incoming_drop.map(|t| t.insert_slot);
+        let incoming_drop_group = incoming_drop.and_then(|t| t.target_group);
         let outgoing_merge_target = self
             .cross_window_hover
             .is_some_and(|h| h.source_window == self.active_window);
@@ -417,6 +419,7 @@ impl TermcApp {
             other_windows: &other_windows,
             pending_tab_grab: self.window.pending_tab_grab,
             incoming_drop_slot,
+            incoming_drop_group,
             outgoing_merge_target,
         };
 
@@ -464,10 +467,12 @@ impl TermcApp {
     pub(super) fn render_left_vertical_rail(&mut self, ui: &mut Ui<'_>, is_overlay: bool) {
         let (tab_views, group_views) = self.build_tab_and_group_views();
         let other_windows = self.other_window_targets();
-        let incoming_drop_slot = self
+        let incoming_drop = self
             .cross_window_hover
             .filter(|h| h.target.target_window == self.active_window)
-            .map(|h| h.target.insert_slot);
+            .map(|h| h.target);
+        let incoming_drop_slot = incoming_drop.map(|t| t.insert_slot);
+        let incoming_drop_group = incoming_drop.and_then(|t| t.target_group);
         let outgoing_merge_target = self
             .cross_window_hover
             .is_some_and(|h| h.source_window == self.active_window);
@@ -477,6 +482,7 @@ impl TermcApp {
             other_windows: &other_windows,
             pending_tab_grab: self.window.pending_tab_grab,
             incoming_drop_slot,
+            incoming_drop_group,
             outgoing_merge_target,
         };
 
@@ -574,7 +580,7 @@ impl TermcApp {
                         .inactive_windows
                         .get(&target_window)
                         .map_or(0, |w| w.tabs.len());
-                    self.merge_tab_into_window(id, target_window, append_slot, ui);
+                    self.merge_tab_into_window(id, target_window, append_slot, None, ui);
                 }
                 TitlebarAction::RequestRenameTab(id) => {
                     if let Some(tab) = self.window.tabs.tab(id) {
@@ -956,6 +962,8 @@ impl TermcApp {
                     hwnd: self.window.geometry.native_hwnd,
                     fallback_scale: self.window.geometry.scale,
                     tab_rects: &self.window.tab_strip_rects,
+                    group_rects: &self.window.group_header_rects,
+                    tab_groups: self.window.tab_group_memberships(),
                     drop_zone: self.window.active_drop_zone(),
                 });
             }
@@ -966,6 +974,8 @@ impl TermcApp {
                         hwnd: state.geometry.native_hwnd,
                         fallback_scale: state.geometry.scale,
                         tab_rects: &state.tab_strip_rects,
+                        group_rects: &state.group_header_rects,
+                        tab_groups: state.tab_group_memberships(),
                         drop_zone: state.active_drop_zone(),
                     });
                 }
@@ -993,6 +1003,8 @@ impl TermcApp {
                 bounds: source_bounds,
                 scale: 1.0,
                 tab_rects: self.window.tab_strip_rects.clone(),
+                group_rects: self.window.group_header_rects.clone(),
+                tab_groups: self.window.tab_group_memberships(),
                 drop_zone: self.window.active_drop_zone(),
                 z_order: self.window.geometry.z_order,
             });
@@ -1004,6 +1016,8 @@ impl TermcApp {
                     bounds: state.geometry.bounds,
                     scale: 1.0,
                     tab_rects: state.tab_strip_rects.clone(),
+                    group_rects: state.group_header_rects.clone(),
+                    tab_groups: state.tab_group_memberships(),
                     drop_zone: state.active_drop_zone(),
                     z_order: state.geometry.z_order,
                 });
@@ -1068,6 +1082,7 @@ impl TermcApp {
                     tab_id,
                     target_window,
                     insert_slot,
+                    target_group,
                 } => {
                     let full_slot =
                         self.inactive_windows
@@ -1079,7 +1094,7 @@ impl TermcApp {
                                     insert_slot,
                                 )
                             });
-                    self.merge_tab_into_window(tab_id, target_window, full_slot, ui);
+                    self.merge_tab_into_window(tab_id, target_window, full_slot, target_group, ui);
                 }
                 TabDropOutcome::DropOnGroup { tab_id, group_id } => {
                     // Prepend to the group's start (`0` clamps to `g_start`).
@@ -1763,6 +1778,8 @@ mod tests {
                 bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
                 scale: 1.0,
                 tab_rects: Vec::new(),
+                group_rects: Vec::new(),
+                tab_groups: Vec::new(),
                 drop_zone: TabStripDropZone::HorizontalTitlebar,
                 z_order: 3,
             },
@@ -1771,6 +1788,8 @@ mod tests {
                 bounds: Rect::new(500.0, 0.0, 800.0, 600.0),
                 scale: 1.0,
                 tab_rects: Vec::new(),
+                group_rects: Vec::new(),
+                tab_groups: Vec::new(),
                 drop_zone: TabStripDropZone::HorizontalTitlebar,
                 z_order: 2,
             },
@@ -1779,6 +1798,8 @@ mod tests {
                 bounds: Rect::new(1300.0, 0.0, 800.0, 600.0),
                 scale: 1.0,
                 tab_rects: Vec::new(),
+                group_rects: Vec::new(),
+                tab_groups: Vec::new(),
                 drop_zone: TabStripDropZone::HorizontalTitlebar,
                 z_order: 1,
             },
@@ -1788,6 +1809,8 @@ mod tests {
                 bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
                 scale: 1.0,
                 tab_rects: Vec::new(),
+                group_rects: Vec::new(),
+                tab_groups: Vec::new(),
                 drop_zone: TabStripDropZone::HorizontalTitlebar,
                 z_order: 99,
             },

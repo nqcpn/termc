@@ -108,6 +108,10 @@ pub struct TitlebarDragContext<'a> {
     /// If another window is currently dragging a tab over *this* window's active
     /// tab strip, the visual insertion slot (`0..=visible_tab_count`) to highlight.
     pub incoming_drop_slot: Option<usize>,
+    /// Resolved target group in *this* window for an incoming cross-window drag
+    /// (`Some(gid)` when hovering a group pill/header or expanded group span,
+    /// `None` when targeting ungrouped space).
+    pub incoming_drop_group: Option<TabGroupId>,
     /// Whether a tab drag originating in *this* window is currently hovering
     /// over another Termc window's active tab strip.
     pub outgoing_merge_target: bool,
@@ -273,17 +277,21 @@ pub fn render_titlebar(
         None
     };
 
+    let incoming_drop = drag_ctx
+        .incoming_drop_slot
+        .map(|slot| (slot, drag_ctx.incoming_drop_group));
     let (highlighted_group, insert_anchor, insert_color) = drag::compute_live_drag_feedback(
         &visible_tabs,
         groups,
-        drag_ctx.incoming_drop_slot,
+        incoming_drop,
         in_strip_target,
         TabStripOrientation::Horizontal,
     );
 
     let receiving_drop = !vertical_tabs && drag_ctx.incoming_drop_slot.is_some();
+    let drop_accent = insert_color.unwrap_or(ChromeColors::TAB_ACCENT);
     let titlebar_bg = if receiving_drop {
-        ChromeColors::TITLEBAR_BG.mix(ChromeColors::TAB_ACCENT, 0.14)
+        ChromeColors::TITLEBAR_BG.mix(drop_accent, 0.14)
     } else {
         ChromeColors::TITLEBAR_BG
     };
@@ -759,7 +767,7 @@ pub fn render_titlebar(
 
     // Bottom border separating the titlebar from the main area (accented when receiving drop).
     let border_color = if receiving_drop {
-        ChromeColors::TAB_ACCENT
+        drop_accent
     } else {
         ChromeColors::BORDER
     };

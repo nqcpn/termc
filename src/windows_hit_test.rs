@@ -25,18 +25,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SetWindowPos, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
-use crate::tabs::TabId;
+use crate::tabs::{TabGroupId, TabId};
 use crate::ui::titlebar::drag::{
     CrossWindowDropTarget, TabStripDropZone, WindowDropCandidate, hit_test_window_tab_strip_drop,
     rect_contains_half_open,
 };
 
-/// A tracked Termc window with its native Win32 HWND, local tab rects, and active drop zone.
+/// A tracked Termc window with its native Win32 HWND, local tab & group rects,
+/// tab group memberships, and active drop zone.
 pub(crate) struct NativeWindowEntry<'a> {
     pub window: Window,
     pub hwnd: usize,
     pub fallback_scale: f32,
     pub tab_rects: &'a [(TabId, Rect)],
+    pub group_rects: &'a [(TabGroupId, Rect)],
+    pub tab_groups: Vec<(TabId, TabGroupId)>,
     pub drop_zone: TabStripDropZone,
 }
 
@@ -135,6 +138,8 @@ pub(crate) fn hit_test_native_drag(
             bounds: topmost_rect,
             scale,
             tab_rects: entry.tab_rects.to_vec(),
+            group_rects: entry.group_rects.to_vec(),
+            tab_groups: entry.tab_groups.clone(),
             drop_zone: entry.drop_zone,
             z_order: 0,
         };
@@ -353,6 +358,8 @@ mod tests {
             hwnd,
             fallback_scale: 1.0,
             tab_rects: &[],
+            group_rects: &[],
+            tab_groups: Vec::new(),
             drop_zone: TabStripDropZone::HorizontalTitlebar,
         }
     }

@@ -845,11 +845,35 @@ impl TabManager {
     }
 
     /// Adopt a [`DetachedTab`] at `insert_index` (clamped to `0..=self.len()`),
-    /// making the newly attached tab active in this manager.
+    /// inferring group membership only when `insert_index` lies strictly between
+    /// two existing members of the same group, and making the newly attached tab
+    /// active in this manager.
     pub fn attach_tab_at(
+        &mut self,
+        detached: DetachedTab,
+        insert_index: usize,
+    ) -> (TabId, Vec<(PaneId, PaneId)>) {
+        let idx = insert_index.min(self.tabs.len());
+        let inferred_group = (idx > 0 && idx < self.tabs.len())
+            .then(|| {
+                let prev = self.tabs[idx - 1].group_id;
+                let next = self.tabs[idx].group_id;
+                prev.filter(|&g| Some(g) == next)
+            })
+            .flatten();
+        self.attach_tab_at_group(detached, idx, inferred_group)
+    }
+
+    /// Adopt a [`DetachedTab`] at `insert_index` with explicit `target_group`
+    /// membership (`Some(gid)` to join `gid` at the clamped position inside
+    /// `gid`'s contiguous span and expand `gid`; `None` to remain ungrouped
+    /// without splitting any existing group), making the newly attached tab
+    /// active in this manager.
+    pub fn attach_tab_at_group(
         &mut self,
         mut detached: DetachedTab,
         insert_index: usize,
+        target_group: Option<TabGroupId>,
     ) -> (TabId, Vec<(PaneId, PaneId)>) {
         let new_tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
@@ -867,28 +891,47 @@ impl TabManager {
         }
 
         detached.tab.id = new_tab_id;
-        let idx = insert_index.min(self.tabs.len());
-        let inferred_group = (idx > 0 && idx < self.tabs.len())
-            .then(|| {
-                let prev = self.tabs[idx - 1].group_id;
-                let next = self.tabs[idx].group_id;
-                prev.filter(|&g| Some(g) == next)
-            })
-            .flatten();
-        detached.tab.group_id = inferred_group;
         detached.tab.root.remap_pane_ids(&id_map);
         if let Some(&new_active) = id_map.get(&detached.tab.active_pane) {
             detached.tab.active_pane = new_active;
         }
 
+        let (idx, resolved_group) = match target_group {
+            Some(gid) => match self.group_span(gid) {
+                Some((start, end)) => (insert_index.clamp(start, end + 1), Some(gid)),
+                // Target group no longer exists (e.g. pruned mid-drag): attach ungrouped.
+                None => (insert_index.min(self.tabs.len()), None),
+            },
+            None => {
+                let raw = insert_index.min(self.tabs.len());
+                // Explicitly ungrouped inserts never split a multi-tab group span.
+                let safe_idx = match self.groups.iter().find_map(|group| {
+                    let (s, e) = self.group_span(group.id)?;
+                    ((s + 1)..=e).contains(&raw).then_some((s, e))
+                }) {
+                    Some((start, end)) => {
+                        if raw < start + (end + 1 - start) / 2 {
+                            start
+                        } else {
+                            end + 1
+                        }
+                    }
+                    None => raw,
+                };
+                (safe_idx.min(self.tabs.len()), None)
+            }
+        };
+
+        detached.tab.group_id = resolved_group;
         self.tabs.insert(idx, detached.tab);
         self.active_index = idx;
-        if let Some(gid) = inferred_group
+        if let Some(gid) = resolved_group
             && let Some(group) = self.group_mut(gid)
         {
             group.collapsed = false;
         }
         self.normalize_groups();
+        self.restore_active(Some(new_tab_id));
         (new_tab_id, remapping)
     }
 
@@ -3385,5 +3428,75 @@ mod tests {
         );
         assert!(!dst.tab_sftp_open(attached_ssh1));
         assert!(!dst.active_tab_sftp_open());
+    }
+
+    #[test]
+    fn attach_tab_at_group_joins_single_tab_collapsed_and_multi_tab_groups_cleanly() {
+        let mut dst = TabManager::new();
+        let (u0, _) = add_plain_tab(&mut dst, "u0");
+        let (solo, _) = add_plain_tab(&mut dst, "solo");
+        let (u1, _) = add_plain_tab(&mut dst, "u1");
+        let g_solo = dst
+            .create_group_with_tab(solo, "Solo", Some(TabColor::Green))
+            .unwrap();
+
+        let mut src = TabManager::new();
+        let (x1, _) = add_plain_tab(&mut src, "x1");
+        let (x2, _) = add_plain_tab(&mut src, "x2");
+        let (x3, _) = add_plain_tab(&mut src, "x3");
+        let (x4, _) = add_plain_tab(&mut src, "x4");
+        let (x5, _) = add_plain_tab(&mut src, "x5");
+
+        // 1. Join 1-tab group at trailing edge (after `solo`): [u0, solo(G), new1(G), u1].
+        let d1 = src.detach_tab_allow_empty(x1).unwrap();
+        let (new1, _) = dst.attach_tab_at_group(d1, 2, Some(g_solo));
+        assert_eq!(group_of(&dst, new1), Some(g_solo));
+        assert_eq!(dst.active_tab().unwrap().id, new1);
+        assert_eq!(tab_ids(&dst), vec![u0, solo, new1, u1]);
+        assert_group_invariants(&dst);
+
+        // 2. Join group at leading edge (before `solo`, even with out-of-span index 0):
+        //    clamps to g_start -> [u0, new2(G), solo(G), new1(G), u1].
+        let d2 = src.detach_tab_allow_empty(x2).unwrap();
+        let (new2, _) = dst.attach_tab_at_group(d2, 0, Some(g_solo));
+        assert_eq!(group_of(&dst, new2), Some(g_solo));
+        assert_eq!(dst.active_tab().unwrap().id, new2);
+        assert_eq!(tab_ids(&dst), vec![u0, new2, solo, new1, u1]);
+        assert_group_invariants(&dst);
+
+        // 3. Explicit ungrouped insert (target_group = None) before group stays ungrouped
+        //    and never splits a group even if index points inside the group span.
+        let d3 = src.detach_tab_allow_empty(x3).unwrap();
+        let (new3, _) = dst.attach_tab_at_group(d3, 1, None);
+        assert_eq!(group_of(&dst, new3), None);
+        assert_eq!(dst.active_tab().unwrap().id, new3);
+        assert_eq!(tab_ids(&dst), vec![u0, new3, new2, solo, new1, u1]);
+        assert_group_invariants(&dst);
+
+        // 4. Join a COLLAPSED 1-tab group -> joins at clamped span, expands the group,
+        //    and selects the newly attached tab.
+        let g_col = dst
+            .create_group_with_tab(u1, "Col", Some(TabColor::Orange))
+            .unwrap();
+        assert!(dst.set_group_collapsed(g_col, true));
+        assert!(dst.group(g_col).unwrap().collapsed);
+        let d4 = src.detach_tab_allow_empty(x4).unwrap();
+        let (new4, _) = dst.attach_tab_at_group(d4, 0, Some(g_col));
+        assert_eq!(group_of(&dst, new4), Some(g_col));
+        assert!(!dst.group(g_col).unwrap().collapsed);
+        assert_eq!(dst.active_tab().unwrap().id, new4);
+        assert_eq!(tab_ids(&dst), vec![u0, new3, new2, solo, new1, new4, u1]);
+        assert_group_invariants(&dst);
+
+        // 5. Stale/unknown target_group falls back gracefully to ungrouped at clamped slot.
+        let d5 = src.detach_tab_allow_empty(x5).unwrap();
+        let (new5, _) = dst.attach_tab_at_group(d5, 0, Some(TabGroupId(999)));
+        assert_eq!(group_of(&dst, new5), None);
+        assert_eq!(dst.active_tab().unwrap().id, new5);
+        assert_eq!(
+            tab_ids(&dst),
+            vec![new5, u0, new3, new2, solo, new1, new4, u1]
+        );
+        assert_group_invariants(&dst);
     }
 }

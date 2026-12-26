@@ -402,6 +402,14 @@ impl WindowState {
         }
     }
 
+    pub(super) fn tab_group_memberships(&self) -> Vec<(TabId, TabGroupId)> {
+        self.tabs
+            .tabs()
+            .iter()
+            .filter_map(|t| t.group_id.map(|gid| (t.id, gid)))
+            .collect()
+    }
+
     pub(super) fn active_drop_zone(&self) -> TabStripDropZone {
         if self.vertical_tabs {
             let rail_width = self
@@ -1515,6 +1523,7 @@ mod tests {
                 target: CrossWindowDropTarget {
                     target_window: win2,
                     insert_slot: 1,
+                    target_group: None,
                 },
             })
         );
@@ -1620,6 +1629,7 @@ mod tests {
                 target: CrossWindowDropTarget {
                     target_window: win2,
                     insert_slot: 0,
+                    target_group: None,
                 },
             })
         );
@@ -2735,6 +2745,7 @@ mod tests {
                 target: CrossWindowDropTarget {
                     target_window: win2,
                     insert_slot: 1,
+                    target_group: None,
                 },
             })
         );
@@ -6430,7 +6441,7 @@ mod tests {
         app_b.next_window_id = 3;
 
         let outcome = app_b
-            .merge_tab_into_window_core(t1, win2_key, 1)
+            .merge_tab_into_window_core(t1, win2_key, 1, None)
             .expect("merge into Window 2");
         assert!(outcome.source_empty, "MAIN had only the merged tab");
 
@@ -6735,5 +6746,704 @@ mod tests {
         assert!(!app.window.cursor_blink);
 
         app.close_all_windows();
+    }
+
+    #[test]
+    fn offscreen_cross_window_drag_into_single_tab_group_horizontal_and_vertical_expanded_collapsed_and_before()
+     {
+        use crate::session::SessionEvent;
+        use crate::tabs::TabColor;
+        use crate::ui::ChromeColors;
+        use crate::ui::titlebar::CrossWindowDropTarget;
+        use std::sync::atomic::Ordering;
+
+        let count_near =
+            |snap: &cpui::Snapshot, rect: Rect, color: cpui::Color, tol: i32| -> usize {
+                let tr = (color.r * 255.0).round() as i32;
+                let tg = (color.g * 255.0).round() as i32;
+                let tb = (color.b * 255.0).round() as i32;
+                let x0 = rect.x.floor().max(0.0) as u32;
+                let y0 = rect.y.floor().max(0.0) as u32;
+                let x1 = (rect.x + rect.w).ceil().min(snap.width as f32) as u32;
+                let y1 = (rect.y + rect.h).ceil().min(snap.height as f32) as u32;
+                let mut count = 0;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let px = snap.pixels[(y * snap.width + x) as usize];
+                        let r = ((px >> 16) & 0xff) as i32;
+                        let g = ((px >> 8) & 0xff) as i32;
+                        let b = (px & 0xff) as i32;
+                        if (r - tr).abs() <= tol && (g - tg).abs() <= tol && (b - tb).abs() <= tol {
+                            count += 1;
+                        }
+                    }
+                }
+                count
+            };
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        // Helper to build a fresh 2-window app:
+        // Window A (MAIN at (0,0), 800x600) has 2 tabs (`Src0`, `Src1` with SSH+SFTP).
+        // Window B (win2 at (900,0), 800x600) has 1-tab group `Solo` (Green) optionally collapsed,
+        // plus an optional leading ungrouped tab `Lead` so "before group pill" has clear room.
+        let make_two_windows =
+            |win2_vertical: bool, win2_collapsed: bool, with_leading_tab: bool| {
+                let mut app = TermcApp::new();
+                app.window.initialized = true;
+
+                let (b0, c0, _) = TrackingBackend::new();
+                let t0 = app.window.tabs.add_tab(
+                    shell.clone(),
+                    TerminalState::new("Src0".to_string(), GridSize::new(80, 24), b0),
+                );
+                app.window.tabs.set_tab_title(t0, Some("Src0".to_string()));
+
+                let (b1, c1, in1) = TrackingBackend::new();
+                let ssh_prof = SshProfile {
+                    id: "drag-ssh".to_string(),
+                    name: "drag-ssh".to_string(),
+                    group: None,
+                    host: "10.0.2.9".to_string(),
+                    port: 22,
+                    username: "ops".to_string(),
+                    auth: SshAuthMethod::Password,
+                    keepalive_secs: 30,
+                };
+                let t1 = app.window.tabs.add_ssh_tab(
+                    ssh_prof,
+                    TerminalState::new("SrcSSH".to_string(), GridSize::new(80, 24), b1),
+                );
+                app.window
+                    .tabs
+                    .set_tab_title(t1, Some("SrcSSH".to_string()));
+                let p1 = app.window.tabs.active_pane().unwrap().id;
+                app.window.sftp_states.insert(
+                    p1,
+                    PaneSftpState {
+                        current_dir: "/var/log".to_string(),
+                        ..Default::default()
+                    },
+                );
+                assert!(app.window.tabs.set_tab_sftp_open(t1, true));
+
+                let win2 = Window::named(("termc-window", 2u64));
+                let mut state2 = WindowState::new(2, &AppSettings::default());
+                state2.initialized = true;
+                state2.vertical_tabs = win2_vertical;
+                state2.vertical_rail_collapsed = false;
+                if with_leading_tab {
+                    let (bl, _, _) = TrackingBackend::new();
+                    let tl = state2.tabs.add_tab(
+                        shell.clone(),
+                        TerminalState::new("Lead".to_string(), GridSize::new(80, 24), bl),
+                    );
+                    state2.tabs.set_tab_title(tl, Some("Lead".to_string()));
+                }
+                let (bs, _, _) = TrackingBackend::new();
+                let ts = state2.tabs.add_tab(
+                    shell.clone(),
+                    TerminalState::new("SoloTab".to_string(), GridSize::new(80, 24), bs),
+                );
+                state2.tabs.set_tab_title(ts, Some("SoloTab".to_string()));
+                let gid = state2
+                    .tabs
+                    .create_group_with_tab(ts, "Solo", Some(TabColor::Green))
+                    .expect("1-tab group");
+                if win2_collapsed {
+                    assert!(state2.tabs.set_group_collapsed(gid, true));
+                }
+                // Also add a trailing ungrouped tab when collapsed so win2 has a visible tab too.
+                if win2_collapsed {
+                    let (bu, _, _) = TrackingBackend::new();
+                    let tu = state2.tabs.add_tab(
+                        shell.clone(),
+                        TerminalState::new("Trail".to_string(), GridSize::new(80, 24), bu),
+                    );
+                    state2.tabs.set_tab_title(tu, Some("Trail".to_string()));
+                }
+                app.inactive_windows.insert(win2, state2);
+                app.next_window_id = 3;
+
+                let mut target_a = Offscreen::new(800.0, 600.0, 1.0).expect("target A");
+                let mut ctx_a = Context::new(Theme::dark());
+                ctx_a.set_windows(Window::MAIN, &[Window::MAIN, win2]);
+                ctx_a.set_window_position(Some((0.0, 0.0)));
+
+                let mut target_b = Offscreen::new(800.0, 600.0, 1.0).expect("target B");
+                let mut ctx_b = Context::new(Theme::dark());
+                ctx_b.set_windows(win2, &[Window::MAIN, win2]);
+                ctx_b.set_window_position(Some((900.0, 0.0)));
+
+                // Layout both windows so bounds, tab_strip_rects, and group_header_rects are ready.
+                ctx_a.frame(&mut target_a, &mut app);
+                ctx_b.frame(&mut target_b, &mut app);
+
+                (
+                    app, win2, gid, c0, c1, in1, ctx_a, target_a, ctx_b, target_b,
+                )
+            };
+
+        let green = cpui::Color::hex(TabColor::Green.hex());
+        let pill_highlight_ring = green.mix(ChromeColors::TEXT_PRIMARY, 0.55);
+        let vertical_highlight_ring = green.mix(ChromeColors::TEXT_PRIMARY, 0.45);
+
+        // =====================================================================
+        // Case 1: Horizontal Window B — drag onto 1-tab EXPANDED group pill -> joins group!
+        // =====================================================================
+        {
+            let (
+                mut app,
+                win2,
+                gid,
+                _c0,
+                c1,
+                in1,
+                mut ctx_a,
+                mut target_a,
+                mut ctx_b,
+                mut target_b,
+            ) = make_two_windows(false, false, false);
+            let pill_rect = app.window.group_header_rects[0].1;
+            let solo_rect = app.window.tab_strip_rects[0].1;
+
+            ctx_a.frame(&mut target_a, &mut app);
+            let drag_tab_rect = app.window.tab_strip_rects[1].1; // SrcSSH
+            ctx_a.input.pointer = Some((drag_tab_rect.x + 40.0, drag_tab_rect.y + 14.0));
+            ctx_a.input.pressed = true;
+            ctx_a.input.down = true;
+            ctx_a.frame(&mut target_a, &mut app);
+
+            // Hover directly over Window B's horizontal 1-tab group pill.
+            ctx_a.input.pressed = false;
+            ctx_a.input.pointer = Some((
+                900.0 + pill_rect.x + pill_rect.w * 0.5,
+                pill_rect.y + pill_rect.h * 0.5,
+            ));
+            ctx_a.frame(&mut target_a, &mut app);
+            assert_eq!(
+                app.cross_window_hover,
+                Some(CrossWindowHover {
+                    source_window: Window::MAIN,
+                    target: CrossWindowDropTarget {
+                        target_window: win2,
+                        insert_slot: 0,
+                        target_group: Some(gid),
+                    },
+                })
+            );
+
+            // Render Window B and verify live group pill highlight + green insertion bar on SoloTab's left edge.
+            ctx_b.frame(&mut target_b, &mut app);
+            let snap_b = target_b.snapshot();
+            assert!(
+                count_near(snap_b, pill_rect, pill_highlight_ring, 26) >= 16,
+                "horizontal 1-tab group pill must paint highlight ring on cross-window hover"
+            );
+            let left_bar = Rect::new(solo_rect.x, solo_rect.y + 2.0, 3.0, solo_rect.h - 4.0);
+            assert!(
+                count_near(snap_b, left_bar, green, 26) >= 16,
+                "horizontal cross-window insertion bar must paint in target group's green color"
+            );
+
+            // Release in Window A -> joins Solo group right before SoloTab, preserving live SSH + SFTP.
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.down = false;
+            ctx_a.input.released = true;
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.released = false;
+            assert_eq!(c1.load(Ordering::SeqCst), 0);
+
+            in1.lock()
+                .unwrap()
+                .push_back(SessionEvent::Output(b"joined-1tab-group\r\n".to_vec()));
+            ctx_b.frame(&mut target_b, &mut app);
+            let titles: Vec<String> = app
+                .window
+                .tabs
+                .tabs()
+                .iter()
+                .map(|t| app.window.tabs.tab_title(t))
+                .collect();
+            assert_eq!(titles, vec!["SrcSSH", "SoloTab"]);
+            assert_eq!(app.window.tabs.active_index(), 0);
+            assert_eq!(app.window.tabs.tabs()[0].group_id, Some(gid));
+            assert_eq!(app.window.tabs.tabs()[1].group_id, Some(gid));
+            assert_eq!(app.window.tabs.group_tab_count(gid), 2);
+            assert!(app.window.tabs.active_tab_sftp_open());
+            let pid = app.window.tabs.active_pane().unwrap().id;
+            assert_eq!(
+                app.window
+                    .sftp_states
+                    .get(&pid)
+                    .map(|s| s.current_dir.as_str()),
+                Some("/var/log")
+            );
+            app.close_all_windows();
+        }
+
+        // =====================================================================
+        // Case 2: Horizontal Window B — drag onto 1-tab group's SOLE MEMBER tab trailing half -> joins group!
+        // =====================================================================
+        {
+            let (
+                mut app,
+                win2,
+                gid,
+                _c0,
+                c1,
+                _in1,
+                mut ctx_a,
+                mut target_a,
+                mut ctx_b,
+                mut target_b,
+            ) = make_two_windows(false, false, false);
+            let pill_rect = app.window.group_header_rects[0].1;
+            let solo_rect = app.window.tab_strip_rects[0].1;
+
+            ctx_a.frame(&mut target_a, &mut app);
+            let drag_tab_rect = app.window.tab_strip_rects[1].1;
+            ctx_a.input.pointer = Some((drag_tab_rect.x + 40.0, drag_tab_rect.y + 14.0));
+            ctx_a.input.pressed = true;
+            ctx_a.input.down = true;
+            ctx_a.frame(&mut target_a, &mut app);
+
+            // Hover trailing half of SoloTab (within the 1-tab group's span).
+            ctx_a.input.pressed = false;
+            ctx_a.input.pointer = Some((
+                900.0 + solo_rect.x + solo_rect.w * 0.78,
+                solo_rect.y + solo_rect.h * 0.5,
+            ));
+            ctx_a.frame(&mut target_a, &mut app);
+            assert_eq!(
+                app.cross_window_hover,
+                Some(CrossWindowHover {
+                    source_window: Window::MAIN,
+                    target: CrossWindowDropTarget {
+                        target_window: win2,
+                        insert_slot: 1,
+                        target_group: Some(gid),
+                    },
+                })
+            );
+
+            ctx_b.frame(&mut target_b, &mut app);
+            let snap_b = target_b.snapshot();
+            assert!(
+                count_near(snap_b, pill_rect, pill_highlight_ring, 26) >= 16,
+                "hovering sole member tab must highlight 1-tab group pill"
+            );
+            let right_bar = Rect::new(
+                solo_rect.right() - 3.0,
+                solo_rect.y + 2.0,
+                3.0,
+                solo_rect.h - 4.0,
+            );
+            assert!(
+                count_near(snap_b, right_bar, green, 26) >= 16,
+                "hovering trailing half of sole member tab must paint green insertion bar on right edge"
+            );
+
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.down = false;
+            ctx_a.input.released = true;
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.released = false;
+            assert_eq!(c1.load(Ordering::SeqCst), 0);
+
+            ctx_b.frame(&mut target_b, &mut app);
+            let titles: Vec<String> = app
+                .window
+                .tabs
+                .tabs()
+                .iter()
+                .map(|t| app.window.tabs.tab_title(t))
+                .collect();
+            assert_eq!(titles, vec!["SoloTab", "SrcSSH"]);
+            assert_eq!(app.window.tabs.active_index(), 1);
+            assert_eq!(app.window.tabs.tabs()[0].group_id, Some(gid));
+            assert_eq!(app.window.tabs.tabs()[1].group_id, Some(gid));
+            app.close_all_windows();
+        }
+
+        // =====================================================================
+        // Case 3: Horizontal Window B — drag onto COLLAPSED 1-tab group pill -> joins & expands!
+        // =====================================================================
+        {
+            let (
+                mut app,
+                win2,
+                gid,
+                _c0,
+                _c1,
+                _in1,
+                mut ctx_a,
+                mut target_a,
+                mut ctx_b,
+                mut target_b,
+            ) = make_two_windows(false, true, false);
+            let pill_rect = app.window.group_header_rects[0].1;
+
+            ctx_a.frame(&mut target_a, &mut app);
+            let drag_tab_rect = app.window.tab_strip_rects[1].1;
+            ctx_a.input.pointer = Some((drag_tab_rect.x + 40.0, drag_tab_rect.y + 14.0));
+            ctx_a.input.pressed = true;
+            ctx_a.input.down = true;
+            ctx_a.frame(&mut target_a, &mut app);
+
+            ctx_a.input.pressed = false;
+            ctx_a.input.pointer = Some((
+                900.0 + pill_rect.x + pill_rect.w * 0.5,
+                pill_rect.y + pill_rect.h * 0.5,
+            ));
+            ctx_a.frame(&mut target_a, &mut app);
+            assert_eq!(
+                app.cross_window_hover,
+                Some(CrossWindowHover {
+                    source_window: Window::MAIN,
+                    target: CrossWindowDropTarget {
+                        target_window: win2,
+                        insert_slot: 0,
+                        target_group: Some(gid),
+                    },
+                })
+            );
+
+            ctx_b.frame(&mut target_b, &mut app);
+            let snap_b = target_b.snapshot();
+            assert!(
+                count_near(snap_b, pill_rect, pill_highlight_ring, 26) >= 16,
+                "collapsed horizontal 1-tab group pill must highlight on cross-window hover"
+            );
+
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.down = false;
+            ctx_a.input.released = true;
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.released = false;
+
+            ctx_b.frame(&mut target_b, &mut app);
+            assert!(!app.window.tabs.group(gid).unwrap().collapsed);
+            let titles: Vec<String> = app
+                .window
+                .tabs
+                .tabs()
+                .iter()
+                .map(|t| app.window.tabs.tab_title(t))
+                .collect();
+            assert_eq!(titles, vec!["SrcSSH", "SoloTab", "Trail"]);
+            assert_eq!(app.window.tabs.tabs()[0].group_id, Some(gid));
+            assert_eq!(app.window.tabs.tabs()[1].group_id, Some(gid));
+            assert_eq!(app.window.tabs.tabs()[2].group_id, None);
+            app.close_all_windows();
+        }
+
+        // =====================================================================
+        // Case 4: Horizontal Window B — drag clearly BEFORE 1-tab group pill -> stays ungrouped!
+        // =====================================================================
+        {
+            let (
+                mut app,
+                win2,
+                gid,
+                _c0,
+                _c1,
+                _in1,
+                mut ctx_a,
+                mut target_a,
+                mut ctx_b,
+                mut target_b,
+            ) = make_two_windows(false, false, true);
+            let lead_rect = app.window.tab_strip_rects[0].1;
+            let pill_rect = app.window.group_header_rects[0].1;
+
+            ctx_a.frame(&mut target_a, &mut app);
+            let drag_tab_rect = app.window.tab_strip_rects[1].1;
+            ctx_a.input.pointer = Some((drag_tab_rect.x + 40.0, drag_tab_rect.y + 14.0));
+            ctx_a.input.pressed = true;
+            ctx_a.input.down = true;
+            ctx_a.frame(&mut target_a, &mut app);
+
+            // Hover trailing half of Lead (strictly left of pill_rect.x) -> slot 1, ungrouped!
+            let before_pill_x = (lead_rect.x + lead_rect.w * 0.8).min(pill_rect.x - 4.0);
+            ctx_a.input.pressed = false;
+            ctx_a.input.pointer = Some((900.0 + before_pill_x, pill_rect.y + pill_rect.h * 0.5));
+            ctx_a.frame(&mut target_a, &mut app);
+            assert_eq!(
+                app.cross_window_hover,
+                Some(CrossWindowHover {
+                    source_window: Window::MAIN,
+                    target: CrossWindowDropTarget {
+                        target_window: win2,
+                        insert_slot: 1,
+                        target_group: None,
+                    },
+                })
+            );
+
+            ctx_b.frame(&mut target_b, &mut app);
+            let snap_b = target_b.snapshot();
+            let before_bar = Rect::new(pill_rect.x, pill_rect.y + 2.0, 3.0, pill_rect.h - 4.0);
+            assert!(
+                count_near(snap_b, before_bar, ChromeColors::TAB_ACCENT, 26) >= 12,
+                "hovering clearly before group pill must paint neutral TAB_ACCENT bar before pill"
+            );
+
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.down = false;
+            ctx_a.input.released = true;
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.released = false;
+
+            ctx_b.frame(&mut target_b, &mut app);
+            let titles: Vec<String> = app
+                .window
+                .tabs
+                .tabs()
+                .iter()
+                .map(|t| app.window.tabs.tab_title(t))
+                .collect();
+            assert_eq!(titles, vec!["Lead", "SrcSSH", "SoloTab"]);
+            assert_eq!(app.window.tabs.tabs()[1].group_id, None);
+            assert_eq!(app.window.tabs.tabs()[2].group_id, Some(gid));
+            assert_eq!(app.window.tabs.group_tab_count(gid), 1);
+            app.close_all_windows();
+        }
+
+        // =====================================================================
+        // Case 5: Vertical Window B — drag onto 1-tab group header, sole member bottom half,
+        //         collapsed group header, and above group header!
+        // =====================================================================
+        // 5a: Vertical expanded group header + sole member trailing half.
+        for on_header in [true, false] {
+            let (
+                mut app,
+                win2,
+                gid,
+                _c0,
+                _c1,
+                _in1,
+                mut ctx_a,
+                mut target_a,
+                mut ctx_b,
+                mut target_b,
+            ) = make_two_windows(true, false, false);
+            let header_rect = app.window.group_header_rects[0].1;
+            let solo_rect = app.window.tab_strip_rects[0].1;
+
+            ctx_a.frame(&mut target_a, &mut app);
+            let drag_tab_rect = app.window.tab_strip_rects[1].1;
+            ctx_a.input.pointer = Some((drag_tab_rect.x + 40.0, drag_tab_rect.y + 14.0));
+            ctx_a.input.pressed = true;
+            ctx_a.input.down = true;
+            ctx_a.frame(&mut target_a, &mut app);
+
+            let (hover_y, expected_slot) = if on_header {
+                (header_rect.y + header_rect.h * 0.5, 0usize)
+            } else {
+                (solo_rect.y + solo_rect.h * 0.8, 1usize)
+            };
+            ctx_a.input.pressed = false;
+            ctx_a.input.pointer = Some((900.0 + 80.0, hover_y));
+            ctx_a.frame(&mut target_a, &mut app);
+            assert_eq!(
+                app.cross_window_hover,
+                Some(CrossWindowHover {
+                    source_window: Window::MAIN,
+                    target: CrossWindowDropTarget {
+                        target_window: win2,
+                        insert_slot: expected_slot,
+                        target_group: Some(gid),
+                    },
+                })
+            );
+
+            ctx_b.frame(&mut target_b, &mut app);
+            let snap_b = target_b.snapshot();
+            assert!(
+                count_near(snap_b, header_rect, vertical_highlight_ring, 26) >= 24,
+                "vertical 1-tab group header must paint highlight ring on cross-window hover"
+            );
+            let bar_rect = if on_header {
+                Rect::new(solo_rect.x + 4.0, solo_rect.y, solo_rect.w - 8.0, 3.0)
+            } else {
+                Rect::new(
+                    solo_rect.x + 4.0,
+                    solo_rect.bottom() - 3.0,
+                    solo_rect.w - 8.0,
+                    3.0,
+                )
+            };
+            assert!(
+                count_near(snap_b, bar_rect, green, 26) >= 40,
+                "vertical cross-window insertion bar must paint in target group's green color"
+            );
+
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.down = false;
+            ctx_a.input.released = true;
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.released = false;
+
+            ctx_b.frame(&mut target_b, &mut app);
+            let titles: Vec<String> = app
+                .window
+                .tabs
+                .tabs()
+                .iter()
+                .map(|t| app.window.tabs.tab_title(t))
+                .collect();
+            if on_header {
+                assert_eq!(titles, vec!["SrcSSH", "SoloTab"]);
+            } else {
+                assert_eq!(titles, vec!["SoloTab", "SrcSSH"]);
+            }
+            assert_eq!(app.window.tabs.tabs()[0].group_id, Some(gid));
+            assert_eq!(app.window.tabs.tabs()[1].group_id, Some(gid));
+            app.close_all_windows();
+        }
+
+        // 5b: Vertical collapsed 1-tab group header -> joins & expands!
+        {
+            let (
+                mut app,
+                win2,
+                gid,
+                _c0,
+                _c1,
+                _in1,
+                mut ctx_a,
+                mut target_a,
+                mut ctx_b,
+                mut target_b,
+            ) = make_two_windows(true, true, false);
+            let header_rect = app.window.group_header_rects[0].1;
+
+            ctx_a.frame(&mut target_a, &mut app);
+            let drag_tab_rect = app.window.tab_strip_rects[1].1;
+            ctx_a.input.pointer = Some((drag_tab_rect.x + 40.0, drag_tab_rect.y + 14.0));
+            ctx_a.input.pressed = true;
+            ctx_a.input.down = true;
+            ctx_a.frame(&mut target_a, &mut app);
+
+            ctx_a.input.pressed = false;
+            ctx_a.input.pointer = Some((900.0 + 80.0, header_rect.y + header_rect.h * 0.5));
+            ctx_a.frame(&mut target_a, &mut app);
+            assert_eq!(
+                app.cross_window_hover,
+                Some(CrossWindowHover {
+                    source_window: Window::MAIN,
+                    target: CrossWindowDropTarget {
+                        target_window: win2,
+                        insert_slot: 0,
+                        target_group: Some(gid),
+                    },
+                })
+            );
+
+            ctx_b.frame(&mut target_b, &mut app);
+            let snap_b = target_b.snapshot();
+            assert!(
+                count_near(snap_b, header_rect, vertical_highlight_ring, 26) >= 24,
+                "collapsed vertical 1-tab group header must highlight on cross-window hover"
+            );
+
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.down = false;
+            ctx_a.input.released = true;
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.released = false;
+
+            ctx_b.frame(&mut target_b, &mut app);
+            assert!(!app.window.tabs.group(gid).unwrap().collapsed);
+            let titles: Vec<String> = app
+                .window
+                .tabs
+                .tabs()
+                .iter()
+                .map(|t| app.window.tabs.tab_title(t))
+                .collect();
+            assert_eq!(titles, vec!["SrcSSH", "SoloTab", "Trail"]);
+            assert_eq!(app.window.tabs.tabs()[0].group_id, Some(gid));
+            assert_eq!(app.window.tabs.tabs()[1].group_id, Some(gid));
+            assert_eq!(app.window.tabs.tabs()[2].group_id, None);
+            app.close_all_windows();
+        }
+
+        // 5c: Vertical Window B — drag clearly ABOVE 1-tab group header -> stays ungrouped!
+        {
+            let (
+                mut app,
+                win2,
+                gid,
+                _c0,
+                _c1,
+                _in1,
+                mut ctx_a,
+                mut target_a,
+                mut ctx_b,
+                mut target_b,
+            ) = make_two_windows(true, false, true);
+            let lead_rect = app.window.tab_strip_rects[0].1;
+            let header_rect = app.window.group_header_rects[0].1;
+
+            ctx_a.frame(&mut target_a, &mut app);
+            let drag_tab_rect = app.window.tab_strip_rects[1].1;
+            ctx_a.input.pointer = Some((drag_tab_rect.x + 40.0, drag_tab_rect.y + 14.0));
+            ctx_a.input.pressed = true;
+            ctx_a.input.down = true;
+            ctx_a.frame(&mut target_a, &mut app);
+
+            let above_header_y = (lead_rect.y + lead_rect.h * 0.8).min(header_rect.y - 4.0);
+            ctx_a.input.pressed = false;
+            ctx_a.input.pointer = Some((900.0 + 80.0, above_header_y));
+            ctx_a.frame(&mut target_a, &mut app);
+            assert_eq!(
+                app.cross_window_hover,
+                Some(CrossWindowHover {
+                    source_window: Window::MAIN,
+                    target: CrossWindowDropTarget {
+                        target_window: win2,
+                        insert_slot: 1,
+                        target_group: None,
+                    },
+                })
+            );
+
+            ctx_b.frame(&mut target_b, &mut app);
+            let snap_b = target_b.snapshot();
+            let before_bar =
+                Rect::new(header_rect.x + 4.0, header_rect.y, header_rect.w - 8.0, 3.0);
+            assert!(
+                count_near(snap_b, before_bar, ChromeColors::TAB_ACCENT, 26) >= 40,
+                "hovering above vertical group header must paint neutral TAB_ACCENT bar before header"
+            );
+
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.down = false;
+            ctx_a.input.released = true;
+            ctx_a.frame(&mut target_a, &mut app);
+            ctx_a.input.released = false;
+
+            ctx_b.frame(&mut target_b, &mut app);
+            let titles: Vec<String> = app
+                .window
+                .tabs
+                .tabs()
+                .iter()
+                .map(|t| app.window.tabs.tab_title(t))
+                .collect();
+            assert_eq!(titles, vec!["Lead", "SrcSSH", "SoloTab"]);
+            assert_eq!(app.window.tabs.tabs()[1].group_id, None);
+            assert_eq!(app.window.tabs.tabs()[2].group_id, Some(gid));
+            assert_eq!(app.window.tabs.group_tab_count(gid), 1);
+            app.close_all_windows();
+        }
     }
 }
