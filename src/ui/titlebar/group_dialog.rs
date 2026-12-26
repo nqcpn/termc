@@ -4,6 +4,7 @@ use cpui::{Color, Rect, Ui};
 
 use crate::i18n::t;
 use crate::tabs::{TabColor, TabGroupId};
+use crate::ui::ChromeColors;
 use crate::ui::titlebar::tab_color_label;
 
 pub const EDIT_GROUP_DIALOG_KEY: &str = "edit-tab-group";
@@ -66,12 +67,12 @@ pub fn render_edit_group_dialog(
                                     p.rounded(
                                         Rect::new(1.0, 1.0, 24.0, 24.0),
                                         12.0,
-                                        Color::hex(0xffffff).alpha(0.9),
+                                        ChromeColors::WHITE.alpha(0.9),
                                     );
                                     p.rounded(
                                         Rect::new(3.0, 3.0, 20.0, 20.0),
                                         10.0,
-                                        Color::hex(0x0d1016),
+                                        ChromeColors::TITLEBAR_BG,
                                     );
                                     p.rounded(Rect::new(5.0, 5.0, 16.0, 16.0), 8.0, hex);
                                 } else {
@@ -79,7 +80,7 @@ pub fn render_edit_group_dialog(
                                         p.rounded(
                                             Rect::new(1.0, 1.0, 24.0, 24.0),
                                             12.0,
-                                            Color::hex(0xffffff).alpha(0.32),
+                                            ChromeColors::WHITE.alpha(0.32),
                                         );
                                     }
                                     p.rounded(Rect::new(4.0, 4.0, 18.0, 18.0), 9.0, hex);

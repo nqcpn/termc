@@ -1,14 +1,14 @@
 //! Embedded SSH Profiles & Connections category inside the Tabby-style Settings view.
 
-use cpui::{Color, IconName, Rect, Scrollbar, Ui};
+use cpui::{IconName, Scrollbar, Ui};
 
 use crate::i18n::t;
 use crate::profile::{SshAuthMethod, filter_profiles};
-use crate::ui::ChromeColors;
 use crate::ui::profiles::{
     ProfileFormState, ProfileNoticeTone, ProfilePanelAction, ProfilePanelState, form,
 };
 use crate::ui::settings::{SettingsAction, SettingsViewContext, SettingsViewState};
+use crate::ui::{ChromeColors, ChromeIconButton, chrome_icon_button};
 
 pub(super) fn render_profiles_category(
     ui: &mut Ui<'_>,
@@ -214,23 +214,23 @@ fn render_profile_list(
         if let Some(notice) = profile_panel.notice.clone() {
             let (bg, border, dot) = match notice.tone {
                 ProfileNoticeTone::Success => (
-                    Color::hex(0x13261d),
-                    Color::hex(0x234d37),
+                    ChromeColors::SUCCESS_BG,
+                    ChromeColors::SUCCESS_BORDER,
                     ChromeColors::STATUS_ONLINE,
                 ),
                 ProfileNoticeTone::Info => (
-                    Color::hex(0x1b2434),
+                    ChromeColors::INFO_BG,
                     ChromeColors::TAB_BORDER,
                     ChromeColors::TAB_ACCENT,
                 ),
                 ProfileNoticeTone::Warning => (
-                    Color::hex(0x2d2212),
-                    Color::hex(0x5c421c),
+                    ChromeColors::WARNING_BG,
+                    ChromeColors::WARNING_BORDER,
                     ChromeColors::STATUS_CONNECTING,
                 ),
                 ProfileNoticeTone::Error => (
-                    Color::hex(0x3a181c),
-                    Color::hex(0x6b2830),
+                    ChromeColors::DANGER_BG,
+                    ChromeColors::DANGER_BORDER,
                     ChromeColors::STATUS_EXITED,
                 ),
             };
@@ -312,7 +312,7 @@ fn render_profile_list(
                                 .p(12)
                                 .gap(12)
                                 .rounded(8)
-                                .bg(Color::hex(0x161b26))
+                                .bg(ChromeColors::CARD_BG)
                                 .border(1, ChromeColors::TAB_BORDER)
                                 .items_center()
                                 .children(|ui| {
@@ -394,22 +394,18 @@ fn render_profile_list(
 
 fn notice_dismiss_button(ui: &mut Ui<'_>) -> bool {
     let dismiss_label = t!("profiles.list.dismiss_notice");
-    let resp = ui.canvas(20, 20).aria_label(&dismiss_label).paint(|p| {
-        let hovered = p.response().hovered();
-        if hovered {
-            p.rounded(
-                Rect::new(0.0, 0.0, 20.0, 20.0),
-                4.0,
-                ChromeColors::WINDOW_BTN_HOVER,
-            );
-        }
-        let color = if hovered {
-            ChromeColors::TEXT_PRIMARY
-        } else {
-            ChromeColors::TEXT_MUTED
-        };
-        p.icon(IconName::Close, Rect::new(4.0, 4.0, 12.0, 12.0), color);
-    });
+    let resp = chrome_icon_button(
+        ui,
+        IconName::Close,
+        20,
+        20,
+        &dismiss_label,
+        ChromeIconButton {
+            icon_size: 12.0,
+            radius: 4.0,
+            ..ChromeIconButton::default()
+        },
+    );
     ui.tooltip(&resp, t!("profiles.list.dismiss_tooltip"));
     resp.clicked()
 }

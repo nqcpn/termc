@@ -1,9 +1,9 @@
 //! Connection-time SSH dialogs (Host Key verification and runtime secret prompt).
 //!
-//! Separated from the SSH Profiles drawer so future multi-window views can host
+//! Separated from the SSH Profiles manager so any window can host
 //! connection dialogs independently.
 
-use cpui::{Color, Ui};
+use cpui::Ui;
 
 use crate::i18n::t;
 use crate::profile::SshProfile;
@@ -39,7 +39,7 @@ pub fn render_host_key_dialog(
                     .w_fill()
                     .p(10)
                     .rounded(6)
-                    .bg(Color::hex(0x3a181c))
+                    .bg(ChromeColors::DANGER_BG)
                     .border(1, ChromeColors::STATUS_EXITED)
                     .children(|ui| {
                         ui.text(t!("profiles.host_key.mismatch_warning"))
@@ -60,7 +60,7 @@ pub fn render_host_key_dialog(
                 .p(10)
                 .gap(4)
                 .rounded(6)
-                .bg(Color::hex(0x10141c))
+                .bg(ChromeColors::TAB_INACTIVE_BG)
                 .border(1, ChromeColors::TAB_BORDER)
                 .children(|ui| {
                     ui.text(t!(

@@ -11,9 +11,9 @@ use crate::ui::{ChromeColors, truncate_for_width};
 /// High-contrast foreground color for text/badges painted on a solid group-colored pill.
 pub(crate) fn group_pill_text_color(color: TabColor) -> Color {
     match color {
-        TabColor::Yellow | TabColor::Cyan | TabColor::Green => Color::hex(0x0b0f17),
+        TabColor::Yellow | TabColor::Cyan | TabColor::Green => ChromeColors::DARK_CONTRAST_TEXT,
         TabColor::Blue | TabColor::Orange | TabColor::Red | TabColor::Purple | TabColor::Pink => {
-            Color::hex(0xffffff)
+            ChromeColors::WHITE
         }
     }
 }
@@ -167,9 +167,9 @@ pub(crate) fn render_horizontal_group_pill(
                     let (w, h) = p.size();
                     let hovered = p.response().hovered();
                     let fill = if is_drop_hovered {
-                        group_color.mix(Color::hex(0xffffff), 0.22)
+                        group_color.mix(ChromeColors::WHITE, 0.22)
                     } else if hovered {
-                        group_color.mix(Color::hex(0xffffff), 0.12)
+                        group_color.mix(ChromeColors::WHITE, 0.12)
                     } else {
                         group_color
                     };

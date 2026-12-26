@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use cpui::{Color, Ui};
+use cpui::Ui;
 
 use crate::i18n::t;
 use crate::ui::ChromeColors;
@@ -126,7 +126,7 @@ pub(super) fn render_hotkeys_category(ui: &mut Ui<'_>) {
         ui.column()
             .w_fill()
             .rounded(8)
-            .bg(Color::hex(0x161b26))
+            .bg(ChromeColors::CARD_BG)
             .border(1, ChromeColors::BORDER)
             .children(|ui| {
                 ui.row()

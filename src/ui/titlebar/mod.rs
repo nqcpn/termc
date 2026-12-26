@@ -31,7 +31,7 @@ use crate::i18n::t;
 use crate::profile::SshProfile;
 use crate::session::ShellProfile;
 use crate::tabs::{TabColor, TabGroupId, TabId};
-use crate::ui::ChromeColors;
+use crate::ui::{ChromeColors, ChromeIconButton, chrome_icon_button};
 
 /// Localized display name for one of the eight tab/group palette colors.
 ///
@@ -189,10 +189,10 @@ pub struct TitlebarOutput {
     #[cfg(test)]
     pub close_button_rect: Rect,
     /// Screen-space rect of the top-left vertical/horizontal tabs toggle slot.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub vertical_toggle_slot_rect: Rect,
     /// Screen-space rect of the top-left vertical/horizontal tabs toggle button.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub vertical_toggle_button_rect: Rect,
 }
 
@@ -609,7 +609,7 @@ pub fn render_titlebar(
                                                     {
                                                         ChromeColors::TAB_ACCENT
                                                     } else {
-                                                        Color::hex(0x000000).alpha(0.0)
+                                                        ChromeColors::TRANSPARENT
                                                     };
                                                     ui.row()
                                                         .w_fill()
@@ -838,6 +838,8 @@ pub fn render_titlebar(
         settings_button_rect,
         new_tab_button_rect,
         close_button_rect,
+        vertical_toggle_slot_rect,
+        vertical_toggle_button_rect,
     );
 
     TitlebarOutput {
@@ -853,7 +855,9 @@ pub fn render_titlebar(
         new_tab_button_rect,
         #[cfg(test)]
         close_button_rect,
+        #[cfg(test)]
         vertical_toggle_slot_rect,
+        #[cfg(test)]
         vertical_toggle_button_rect,
     }
 }
@@ -961,42 +965,19 @@ fn titlebar_toggle_icon_button(
     active: bool,
     label: impl std::fmt::Display,
 ) -> cpui::Response {
-    ui.canvas(width, height).aria_label(label).paint(|p| {
-        let (w, h) = p.size();
-        let hovered = p.response().hovered();
-        if active {
-            let bg = if hovered {
-                ChromeColors::TAB_ACCENT.alpha(0.26)
-            } else {
-                ChromeColors::TAB_ACCENT.alpha(0.18)
-            };
-            p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, bg);
-        } else if hovered {
-            p.rounded(
-                Rect::new(0.0, 0.0, w, h),
-                5.0,
-                ChromeColors::WINDOW_BTN_HOVER,
-            );
-        }
-        let icon_color = if active {
-            ChromeColors::TAB_ACCENT
-        } else if hovered {
-            ChromeColors::TEXT_PRIMARY
-        } else {
-            ChromeColors::TEXT_MUTED
-        };
-        let icon_size = 13.0;
-        p.icon(
-            icon,
-            Rect::new(
-                (w - icon_size) * 0.5,
-                (h - icon_size) * 0.5,
-                icon_size,
-                icon_size,
-            ),
-            icon_color,
-        );
-    })
+    chrome_icon_button(
+        ui,
+        icon,
+        width,
+        height,
+        label,
+        ChromeIconButton {
+            icon_size: 13.0,
+            radius: 5.0,
+            active,
+            disabled: false,
+        },
+    )
 }
 
 fn titlebar_compact_button(
@@ -1071,7 +1052,7 @@ fn caption_button_response(
                 p.rect(Rect::new(0.0, 0.0, w, h), hover_bg);
             }
             let icon_color = if hovered && is_close {
-                Color::hex(0xffffff)
+                ChromeColors::WHITE
             } else {
                 ChromeColors::TEXT_PRIMARY
             };

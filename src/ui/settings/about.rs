@@ -2,7 +2,7 @@
 
 use std::fmt::Display;
 
-use cpui::{Color, IconName, Ui};
+use cpui::{IconName, Ui};
 
 use crate::i18n::t;
 use crate::ui::ChromeColors;
@@ -19,7 +19,7 @@ pub(super) fn render_about_category(
         .p(18)
         .gap(14)
         .rounded(8)
-        .bg(Color::hex(0x161b26))
+        .bg(ChromeColors::CARD_BG)
         .border(1, ChromeColors::BORDER)
         .items_center()
         .children(|ui| {
@@ -55,7 +55,7 @@ pub(super) fn render_about_category(
     ui.column()
         .w_fill()
         .rounded(8)
-        .bg(Color::hex(0x161b26))
+        .bg(ChromeColors::CARD_BG)
         .border(1, ChromeColors::BORDER)
         .children(|ui| {
             section_header(ui, t!("settings_pages.about.stack_title"));
@@ -90,7 +90,7 @@ pub(super) fn render_about_category(
     ui.column()
         .w_fill()
         .rounded(8)
-        .bg(Color::hex(0x161b26))
+        .bg(ChromeColors::CARD_BG)
         .border(1, ChromeColors::BORDER)
         .children(|ui| {
             section_header(ui, t!("settings_pages.about.config_files_title"));

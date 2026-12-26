@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use cpui::{Align, Color, IconName, Place, Rect, Scrollbar, Side, Ui};
 
 use crate::i18n::t;
-use crate::ui::ChromeColors;
+use crate::ui::{ChromeColors, ChromeIconButton, chrome_icon_button};
 
 /// Maximum number of notifications retained in history (newest-first).
 pub const MAX_NOTIFICATION_HISTORY: usize = 50;
@@ -32,10 +32,6 @@ pub const NOTIFICATION_TOAST_WIDTH: f32 = 400.0;
 
 /// Maximum scrollable list height inside the expanded Notification Center panel.
 pub const NOTIFICATION_LIST_MAX_HEIGHT: f32 = 340.0;
-
-const PANEL_BG: Color = Color::hex(0x141821);
-const CARD_BG: Color = Color::hex(0x181d27);
-const CARD_HOVER_BG: Color = Color::hex(0x1e2432);
 
 /// Severity level for an [`AppNotification`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -449,10 +445,10 @@ pub fn render_notifications_overlay(
         let (_, panel_resp) = ui
             .overlay(place)
             .w(panel_w)
-            .bg(PANEL_BG)
+            .bg(ChromeColors::PANEL_BG)
             .border(1, ChromeColors::TAB_BORDER)
             .rounded(8)
-            .shadow(20, 6, Color::hex(0x000000).alpha(0.55))
+            .shadow(20, 6, ChromeColors::BLACK.alpha(0.55))
             .children_with_response(|ui| {
                 // Header bar.
                 ui.row()
@@ -599,9 +595,9 @@ fn render_panel_item(ui: &mut Ui<'_>, item: &AppNotification, now: Instant) -> b
         .p(10)
         .gap(4)
         .rounded(6)
-        .bg(CARD_BG)
+        .bg(ChromeColors::ELEVATED_CARD_BG)
         .border(1, ChromeColors::BORDER)
-        .hover(|s| s.bg(CARD_HOVER_BG))
+        .hover(|s| s.bg(ChromeColors::ELEVATED_CARD_HOVER))
         .children(|ui| {
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 ui.icon(item.level.icon()).size(13).text_color(level_color);
@@ -664,9 +660,9 @@ fn render_toast_card(ui: &mut Ui<'_>, item: &AppNotification, now: Instant) -> (
         .p(10)
         .gap(4)
         .rounded(8)
-        .bg(PANEL_BG)
+        .bg(ChromeColors::PANEL_BG)
         .border(1, border_color)
-        .shadow(16, 4, Color::hex(0x000000).alpha(0.5))
+        .shadow(16, 4, ChromeColors::BLACK.alpha(0.5))
         .children_with_response(|ui| {
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 ui.icon(item.level.icon()).size(14).text_color(level_color);
@@ -739,25 +735,19 @@ fn small_icon_button(
     tooltip: &str,
     size: u32,
 ) -> bool {
-    let fsize = size as f32;
-    let icon_size = (fsize - 8.0).clamp(10.0, 14.0);
-    let inset = (fsize - icon_size) * 0.5;
-    let resp = ui.canvas(size, size).aria_label(aria_label).paint(|p| {
-        let hovered = p.response().hovered();
-        if hovered {
-            p.rounded(
-                Rect::new(0.0, 0.0, fsize, fsize),
-                4.0,
-                ChromeColors::WINDOW_BTN_HOVER,
-            );
-        }
-        let color = if hovered {
-            ChromeColors::TEXT_PRIMARY
-        } else {
-            ChromeColors::TEXT_MUTED
-        };
-        p.icon(icon, Rect::new(inset, inset, icon_size, icon_size), color);
-    });
+    let icon_size = (size as f32 - 8.0).clamp(10.0, 14.0);
+    let resp = chrome_icon_button(
+        ui,
+        icon,
+        size,
+        size,
+        aria_label,
+        ChromeIconButton {
+            icon_size,
+            radius: 4.0,
+            ..ChromeIconButton::default()
+        },
+    );
     ui.tooltip(&resp, tooltip);
     resp.clicked()
 }

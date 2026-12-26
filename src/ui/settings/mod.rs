@@ -12,22 +12,20 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::path::Path;
 
-use cpui::{Color, Font, IconName, Rect, Scrollbar, Sizing, Ui};
+use cpui::{Font, IconName, Rect, Scrollbar, Sizing, Ui};
 
 use crate::i18n::{LanguagePreference, t};
 use crate::profile::SshProfile;
 use crate::session::ShellProfile;
 use crate::settings::AppSettings;
 use crate::ui::profiles::{ProfilePanelAction, ProfilePanelState};
-use crate::ui::{ChromeColors, truncate_for_width};
+use crate::ui::{ChromeColors, ChromeIconButton, chrome_icon_button, truncate_for_width};
 
 /// Width of the left category navigation sidebar in logical pixels.
 pub const SETTINGS_SIDEBAR_WIDTH: f32 = 236.0;
 
 /// Preset scrollback history capacities exposed in Terminal settings.
 pub const SCROLLBACK_PRESETS: &[usize] = &[2_000, 5_000, 10_000, 50_000];
-
-const CARD_BG: Color = Color::hex(0x161b26);
 
 /// Categories shown in the Tabby-style Settings sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -447,23 +445,18 @@ fn render_header(
             }
 
             let close_label = t!("settings.close");
-            let close_resp = ui.canvas(28, 28).aria_label(&close_label).paint(|p| {
-                let (w, h) = p.size();
-                let hovered = p.response().hovered();
-                if hovered {
-                    p.rounded(
-                        Rect::new(0.0, 0.0, w, h),
-                        5.0,
-                        ChromeColors::WINDOW_BTN_HOVER,
-                    );
-                }
-                let color = if hovered {
-                    ChromeColors::TEXT_PRIMARY
-                } else {
-                    ChromeColors::TEXT_MUTED
-                };
-                p.icon(IconName::Close, Rect::new(7.0, 7.0, 14.0, 14.0), color);
-            });
+            let close_resp = chrome_icon_button(
+                ui,
+                IconName::Close,
+                28,
+                28,
+                &close_label,
+                ChromeIconButton {
+                    icon_size: 14.0,
+                    radius: 5.0,
+                    ..ChromeIconButton::default()
+                },
+            );
             ui.tooltip(&close_resp, t!("settings.close_tooltip"));
             #[cfg(test)]
             {
@@ -489,7 +482,7 @@ pub(super) fn setting_row(
         .py(14)
         .gap(16)
         .rounded(8)
-        .bg(CARD_BG)
+        .bg(ChromeColors::CARD_BG)
         .border(1, ChromeColors::BORDER)
         .items_center()
         .children(|ui| {
