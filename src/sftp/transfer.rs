@@ -173,6 +173,19 @@ pub(super) async fn download_task(
     emitter.finish(TransferStatus::Completed);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UploadOptions {
+    refresh_after: bool,
+    emit_mutation_done: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileUploadOutcome {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
 pub(super) async fn upload_task(
     session: Arc<SftpSession>,
     id: u64,
@@ -182,6 +195,30 @@ pub(super) async fn upload_task(
     cancel: Arc<AtomicBool>,
     shared: Arc<SftpShared>,
 ) {
+    upload_file_inner(
+        session,
+        id,
+        local_path,
+        remote_dir,
+        UploadOptions {
+            refresh_after,
+            emit_mutation_done: true,
+        },
+        cancel,
+        shared,
+    )
+    .await;
+}
+
+async fn upload_file_inner(
+    session: Arc<SftpSession>,
+    id: u64,
+    local_path: PathBuf,
+    remote_dir: String,
+    options: UploadOptions,
+    cancel: Arc<AtomicBool>,
+    shared: Arc<SftpShared>,
+) -> FileUploadOutcome {
     let file_name = local_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -214,7 +251,7 @@ pub(super) async fn upload_task(
             emitter.finish(TransferStatus::Failed(
                 t!("sftp.errors.local_open_failed", err = err).into_owned(),
             ));
-            return;
+            return FileUploadOutcome::Failed;
         }
     };
     let mut remote = match session
@@ -229,7 +266,7 @@ pub(super) async fn upload_task(
             emitter.finish(TransferStatus::Failed(
                 t!("sftp.errors.remote_open_failed", err = err).into_owned(),
             ));
-            return;
+            return FileUploadOutcome::Failed;
         }
     };
 
@@ -239,7 +276,7 @@ pub(super) async fn upload_task(
         if cancel.load(Ordering::Relaxed) {
             drop(remote);
             emitter.finish(TransferStatus::Cancelled);
-            return;
+            return FileUploadOutcome::Cancelled;
         }
         let n = match local.read(&mut buf).await {
             Ok(0) => break,
@@ -249,14 +286,14 @@ pub(super) async fn upload_task(
                 emitter.finish(TransferStatus::Failed(
                     t!("sftp.errors.read_failed", err = err).into_owned(),
                 ));
-                return;
+                return FileUploadOutcome::Failed;
             }
         };
         if let Err(err) = remote.write_all(&buf[..n]).await {
             emitter.finish(TransferStatus::Failed(
                 t!("sftp.errors.write_failed", err = err).into_owned(),
             ));
-            return;
+            return FileUploadOutcome::Failed;
         }
         done += n as u64;
         emitter.update(done, false);
@@ -266,17 +303,20 @@ pub(super) async fn upload_task(
         emitter.finish(TransferStatus::Failed(
             t!("sftp.errors.close_failed", err = err).into_owned(),
         ));
-        return;
+        return FileUploadOutcome::Failed;
     }
     emitter.update(done, true);
     emitter.finish(TransferStatus::Completed);
-    shared.emit(SftpEvent::MutationDone {
-        reload_dir: remote_dir.clone(),
-        message: t!("sftp.notices.uploaded_file", name = file_name.as_str()).into_owned(),
-    });
-    if refresh_after {
+    if options.emit_mutation_done {
+        shared.emit(SftpEvent::MutationDone {
+            reload_dir: remote_dir.clone(),
+            message: t!("sftp.notices.uploaded_file", name = file_name.as_str()).into_owned(),
+        });
+    }
+    if options.refresh_after {
         load_dir_into(&session, &remote_dir, &shared).await;
     }
+    FileUploadOutcome::Completed
 }
 
 /// Recursively upload a local directory tree into `remote_dir`, creating remote
@@ -352,24 +392,11 @@ pub(super) async fn upload_dir_task(
         return;
     }
 
-    if plan.files.is_empty() {
-        shared.emit(SftpEvent::MutationDone {
-            reload_dir: remote_dir.clone(),
-            message: t!(
-                "sftp.notices.uploaded_folder",
-                name = plan.root_name.as_str()
-            )
-            .into_owned(),
-        });
-        if refresh_after && !shared.is_closed() {
-            load_dir_into(&session, &remote_dir, &shared).await;
-        }
-        return;
-    }
-
-    // 2. Upload discovered files with bounded concurrency, stopping promptly if
-    //    the SFTP client closes mid-batch.
-    let handles = dispatch_upload_dir_files(
+    // 2. Upload discovered files with bounded concurrency, suppressing per-file
+    //    `MutationDone` spam while preserving individual `TransferUpdated`
+    //    progress rows and failure reporting, then emit one folder-level summary.
+    run_upload_dir_files(
+        &plan.root_name,
         plan.files,
         &remote_dir,
         &shared,
@@ -379,23 +406,61 @@ pub(super) async fn upload_dir_task(
             shared.register_cancel(id, Arc::clone(&cancel));
             let session_c = Arc::clone(&session);
             let shared_c = Arc::clone(&shared);
-            runtime.spawn(async move {
+            let handle = runtime.spawn(async move {
                 let _permit = permit;
-                upload_task(
-                    session_c, id, local_file, target_dir, false, cancel, shared_c,
+                upload_file_inner(
+                    session_c,
+                    id,
+                    local_file,
+                    target_dir,
+                    UploadOptions {
+                        refresh_after: false,
+                        emit_mutation_done: false,
+                    },
+                    cancel,
+                    shared_c,
                 )
-                .await;
-            })
+                .await
+            });
+            async move { handle.await.unwrap_or(FileUploadOutcome::Failed) }
         },
     )
     .await;
 
-    for h in handles {
-        let _ = h.await;
-    }
-
     if refresh_after && !shared.is_closed() {
         load_dir_into(&session, &remote_dir, &shared).await;
+    }
+}
+
+async fn run_upload_dir_files<F, Fut>(
+    root_name: &str,
+    files: Vec<(PathBuf, Vec<String>)>,
+    remote_dir: &str,
+    shared: &Arc<SftpShared>,
+    mut spawn_one: F,
+) where
+    F: FnMut(PathBuf, String, tokio::sync::OwnedSemaphorePermit) -> Fut,
+    Fut: std::future::Future<Output = FileUploadOutcome>,
+{
+    let total_files = files.len();
+    let handles = dispatch_upload_dir_files(files, remote_dir, shared, &mut spawn_one).await;
+
+    let mut completed = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled = 0usize;
+    for handle in handles {
+        match handle.await {
+            FileUploadOutcome::Completed => completed += 1,
+            FileUploadOutcome::Cancelled => cancelled += 1,
+            FileUploadOutcome::Failed => failed += 1,
+        }
+    }
+
+    if !shared.is_closed() && failed == 0 && cancelled == 0 && completed == total_files {
+        shared.emit(SftpEvent::MutationDone {
+            reload_dir: remote_dir.to_string(),
+            message: t!("sftp.notices.uploaded_folder", name = root_name).into_owned(),
+        });
     }
 }
 
@@ -673,5 +738,210 @@ mod tests {
         let late_cancel = Arc::new(AtomicBool::new(false));
         shared.register_cancel(999, Arc::clone(&late_cancel));
         assert!(late_cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn upload_dir_emits_single_folder_summary_without_per_file_mutation_spam() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (tx, rx) = std_mpsc::channel();
+        let shared = Arc::new(SftpShared::new_for_test(tx));
+        let next_id = Arc::new(AtomicU64::new(1));
+
+        let files: Vec<(PathBuf, Vec<String>)> = (0..5)
+            .map(|i| (PathBuf::from(format!("f{i}.txt")), vec!["photos".into()]))
+            .collect();
+
+        rt.block_on(run_upload_dir_files(
+            "photos",
+            files,
+            "/remote",
+            &shared,
+            |local_file, target_dir, permit| {
+                let id = next_id.fetch_add(1, Ordering::Relaxed);
+                let shared_c = Arc::clone(&shared);
+                let handle = tokio::spawn(async move {
+                    let _permit = permit;
+                    let file_name = local_file
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    let remote_path = join_remote_path(&target_dir, &file_name);
+                    let mut emitter = ProgressEmitter::new(
+                        shared_c,
+                        TransferItem {
+                            id,
+                            direction: TransferDirection::Upload,
+                            file_name,
+                            local_path: local_file,
+                            remote_path,
+                            bytes_done: 0,
+                            total_bytes: Some(12),
+                            status: TransferStatus::Running,
+                        },
+                    );
+                    emitter.update(0, true);
+                    emitter.finish(TransferStatus::Completed);
+                    FileUploadOutcome::Completed
+                });
+                async move { handle.await.unwrap_or(FileUploadOutcome::Failed) }
+            },
+        ));
+
+        let events: Vec<SftpEvent> = rx.try_iter().collect();
+        let mutation_msgs: Vec<(String, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                SftpEvent::MutationDone {
+                    reload_dir,
+                    message,
+                } => Some((reload_dir.clone(), message.clone())),
+                _ => None,
+            })
+            .collect();
+        let completed_ids: Vec<u64> = events
+            .iter()
+            .filter_map(|e| match e {
+                SftpEvent::TransferUpdated(item) if item.status == TransferStatus::Completed => {
+                    Some(item.id)
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            completed_ids.len(),
+            5,
+            "every uploaded file must still report its own TransferUpdated completion row"
+        );
+        assert_eq!(
+            mutation_msgs,
+            vec![(
+                "/remote".to_string(),
+                t!("sftp.notices.uploaded_folder", name = "photos").into_owned()
+            )],
+            "bulk folder upload must emit exactly one folder-level MutationDone summary"
+        );
+    }
+
+    #[test]
+    fn upload_dir_preserves_per_file_failure_and_skips_false_success_summary() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (tx, rx) = std_mpsc::channel();
+        let shared = Arc::new(SftpShared::new_for_test(tx));
+        let next_id = Arc::new(AtomicU64::new(1));
+
+        let files = vec![
+            (PathBuf::from("ok1.txt"), vec!["batch".into()]),
+            (PathBuf::from("bad.txt"), vec!["batch".into()]),
+            (PathBuf::from("ok2.txt"), vec!["batch".into()]),
+        ];
+
+        rt.block_on(run_upload_dir_files(
+            "batch",
+            files,
+            "/remote",
+            &shared,
+            |local_file, target_dir, permit| {
+                let id = next_id.fetch_add(1, Ordering::Relaxed);
+                let shared_c = Arc::clone(&shared);
+                let handle = tokio::spawn(async move {
+                    let _permit = permit;
+                    let file_name = local_file
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    let fail = file_name == "bad.txt";
+                    let remote_path = join_remote_path(&target_dir, &file_name);
+                    let mut emitter = ProgressEmitter::new(
+                        shared_c,
+                        TransferItem {
+                            id,
+                            direction: TransferDirection::Upload,
+                            file_name,
+                            local_path: local_file,
+                            remote_path,
+                            bytes_done: 0,
+                            total_bytes: Some(8),
+                            status: TransferStatus::Running,
+                        },
+                    );
+                    emitter.update(0, true);
+                    if fail {
+                        emitter.finish(TransferStatus::Failed("permission denied".into()));
+                        FileUploadOutcome::Failed
+                    } else {
+                        emitter.finish(TransferStatus::Completed);
+                        FileUploadOutcome::Completed
+                    }
+                });
+                async move { handle.await.unwrap_or(FileUploadOutcome::Failed) }
+            },
+        ));
+
+        let events: Vec<SftpEvent> = rx.try_iter().collect();
+        let mutation_count = events
+            .iter()
+            .filter(|e| matches!(e, SftpEvent::MutationDone { .. }))
+            .count();
+        let failed_files: Vec<(String, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                SftpEvent::TransferUpdated(item) => match &item.status {
+                    TransferStatus::Failed(reason) => {
+                        Some((item.file_name.clone(), reason.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(mutation_count, 0);
+        assert_eq!(
+            failed_files,
+            vec![("bad.txt".to_string(), "permission denied".to_string())]
+        );
+    }
+
+    #[test]
+    fn upload_dir_empty_folder_emits_single_folder_summary() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (tx, rx) = std_mpsc::channel();
+        let shared = Arc::new(SftpShared::new_for_test(tx));
+
+        rt.block_on(run_upload_dir_files(
+            "empty_dir",
+            Vec::new(),
+            "/remote",
+            &shared,
+            |_, _, _| async { FileUploadOutcome::Completed },
+        ));
+
+        let events: Vec<SftpEvent> = rx.try_iter().collect();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            SftpEvent::MutationDone {
+                reload_dir,
+                message,
+            } => {
+                assert_eq!(reload_dir, "/remote");
+                assert_eq!(
+                    message,
+                    &t!("sftp.notices.uploaded_folder", name = "empty_dir").into_owned()
+                );
+            }
+            other => panic!("expected MutationDone, got {other:?}"),
+        }
     }
 }

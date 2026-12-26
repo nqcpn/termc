@@ -11,7 +11,7 @@ use std::time::Duration;
 use parking_lot::Mutex as ParkMutex;
 use russh::client::Handle;
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::{FileAttributes, FileType};
+use russh_sftp::protocol::FileType;
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::i18n::t;
@@ -114,11 +114,12 @@ impl SftpShared {
     }
 
     pub(super) fn register_cancel(&self, id: u64, cancel: Arc<AtomicBool>) {
+        let mut cancels = self.cancels.lock();
         if self.is_closed() {
             cancel.store(true, Ordering::Relaxed);
             return;
         }
-        self.cancels.lock().insert(id, cancel);
+        cancels.insert(id, cancel);
     }
 
     pub(super) fn take_cancel(&self, id: u64) -> Option<Arc<AtomicBool>> {
@@ -130,8 +131,11 @@ impl SftpShared {
     }
 
     pub(super) fn cancel_all(&self) {
-        self.closed.store(true, Ordering::Release);
-        let map = std::mem::take(&mut *self.cancels.lock());
+        let map = {
+            let mut cancels = self.cancels.lock();
+            self.closed.store(true, Ordering::Release);
+            std::mem::take(&mut *cancels)
+        };
         for cancel in map.values() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -730,23 +734,23 @@ impl From<FileType> for SftpEntryKind {
     }
 }
 
-/// Build an `SftpEntry` from raw attributes (used only by tests and future
-/// callers that stat a single path).
-#[allow(dead_code)]
-fn entry_from_attrs(name: &str, full_path: &str, attrs: &FileAttributes) -> SftpEntry {
-    SftpEntry {
-        name: name.to_string(),
-        full_path: full_path.to_string(),
-        kind: attrs.file_type().into(),
-        size: attrs.size.unwrap_or(0),
-        mtime: attrs.mtime.map(u64::from),
-        permissions: attrs.permissions,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh_sftp::protocol::FileAttributes;
+    use std::sync::Barrier;
+
+    /// Build an `SftpEntry` from raw attributes.
+    fn entry_from_attrs(name: &str, full_path: &str, attrs: &FileAttributes) -> SftpEntry {
+        SftpEntry {
+            name: name.to_string(),
+            full_path: full_path.to_string(),
+            kind: attrs.file_type().into(),
+            size: attrs.size.unwrap_or(0),
+            mtime: attrs.mtime.map(u64::from),
+            permissions: attrs.permissions,
+        }
+    }
 
     #[test]
     fn entry_from_attrs_maps_fields() {
@@ -763,5 +767,53 @@ mod tests {
         assert_eq!(e.size, 42);
         assert_eq!(e.mtime, Some(1_700_000_000));
         assert_eq!(e.permissions, Some(0o100_644));
+    }
+
+    #[test]
+    fn register_cancel_never_races_past_cancel_all() {
+        for round in 0..64u64 {
+            let (tx, _rx) = std_mpsc::channel();
+            let shared = Arc::new(SftpShared::new_for_test(tx));
+            let barrier = Arc::new(Barrier::new(5));
+            let mut handles = Vec::with_capacity(4);
+            let mut tokens = Vec::with_capacity(4 * 32);
+
+            for worker in 0..4u64 {
+                let shared_c = Arc::clone(&shared);
+                let barrier_c = Arc::clone(&barrier);
+                let worker_tokens: Vec<(u64, Arc<AtomicBool>)> = (0..32u64)
+                    .map(|i| {
+                        let id = round * 1000 + worker * 100 + i;
+                        (id, Arc::new(AtomicBool::new(false)))
+                    })
+                    .collect();
+                for (_, tok) in &worker_tokens {
+                    tokens.push(Arc::clone(tok));
+                }
+                handles.push(std::thread::spawn(move || {
+                    barrier_c.wait();
+                    for (id, tok) in worker_tokens {
+                        shared_c.register_cancel(id, tok);
+                    }
+                }));
+            }
+
+            barrier.wait();
+            shared.cancel_all();
+
+            for h in handles {
+                h.join().expect("register thread panicked");
+            }
+
+            assert!(shared.is_closed());
+            assert!(
+                shared.cancels.lock().is_empty(),
+                "no cancel token may remain uncancelled in the map after cancel_all"
+            );
+            assert!(
+                tokens.iter().all(|tok| tok.load(Ordering::Relaxed)),
+                "every token registered before or during cancel_all must be cancelled"
+            );
+        }
     }
 }
