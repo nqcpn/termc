@@ -156,6 +156,37 @@ impl TermcApp {
         }
     }
 
+    pub(super) fn toggle_settings_from_button(&mut self, ui: &mut Ui<'_>) {
+        if self.window.overlays.settings.open {
+            if self.window.overlays.settings.active_category == SettingsCategory::Profiles {
+                self.window.overlays.settings.active_category =
+                    self.window.overlays.settings.last_non_profiles_category;
+                self.window.overlays.profile_panel.form = None;
+                self.sync_terminal_blur_for_settings();
+                ui.clear_focus();
+                ui.waker().wake();
+            } else {
+                self.close_settings(ui);
+            }
+        } else {
+            if self.window.overlays.settings.active_category == SettingsCategory::Profiles {
+                self.window.overlays.settings.active_category =
+                    self.window.overlays.settings.last_non_profiles_category;
+            }
+            self.open_settings(ui);
+        }
+    }
+
+    pub(super) fn toggle_profiles_from_button(&mut self, ui: &mut Ui<'_>) {
+        if self.window.overlays.settings.open
+            && self.window.overlays.settings.active_category == SettingsCategory::Profiles
+        {
+            self.close_settings(ui);
+        } else {
+            self.open_settings_to_profiles(ui);
+        }
+    }
+
     pub(super) fn open_settings_to_profiles(&mut self, ui: &mut Ui<'_>) {
         self.window.overlays.settings.open = true;
         self.window.overlays.settings.active_category = SettingsCategory::Profiles;
@@ -255,6 +286,8 @@ impl TermcApp {
                     self.window.overlays.settings.active_category = category;
                     if category == SettingsCategory::Profiles {
                         self.prepare_profiles_panel();
+                    } else {
+                        self.window.overlays.settings.last_non_profiles_category = category;
                     }
                 }
                 SettingsAction::SetDefaultVerticalTabs(vertical) => {

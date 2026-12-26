@@ -272,6 +272,8 @@ struct WindowState {
     #[cfg(test)]
     vertical_rail_launcher_button_rect: Option<Rect>,
     #[cfg(test)]
+    profiles_button_rect: Rect,
+    #[cfg(test)]
     settings_button_rect: Rect,
     #[cfg(test)]
     vertical_rail_new_tab_button_rect: Option<Rect>,
@@ -315,6 +317,8 @@ impl WindowState {
             vertical_rail_rect: None,
             #[cfg(test)]
             vertical_rail_launcher_button_rect: None,
+            #[cfg(test)]
+            profiles_button_rect: Rect::default(),
             #[cfg(test)]
             settings_button_rect: Rect::default(),
             #[cfg(test)]
@@ -4265,6 +4269,110 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert!(!app.window.overlays.settings.open);
         assert!(app.window.viewport.terminal_focused);
+
+        app.window.tabs.close_all();
+    }
+
+    #[test]
+    fn offscreen_titlebar_profiles_and_settings_buttons_toggle_and_switch_in_both_modes() {
+        use crate::ui::settings::SettingsCategory;
+
+        let mut app = TermcApp::new();
+        app.window.initialized = true;
+        app.services
+            .profile_store
+            .upsert(make_test_ssh_profile("prod-1", "10.0.0.1"));
+        app.window.overlays.profile_panel.search_query = "stale-filter".to_string();
+        app.window.overlays.profile_panel.selected_group = Some("Missing".to_string());
+
+        let (b1, _, _) = TrackingBackend::new();
+        app.window.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("Local".to_string(), GridSize::new(80, 24), b1),
+        );
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+
+        for vertical in [false, true] {
+            app.window.vertical_tabs = vertical;
+            ctx.frame(&mut target, &mut app);
+
+            let profiles_btn = app.window.profiles_button_rect;
+            let settings_btn = app.window.settings_button_rect;
+            assert!(profiles_btn.w > 0.0 && settings_btn.w > 0.0);
+            assert!(profiles_btn.right() < settings_btn.x);
+
+            // Click Profiles button -> opens directly to Profiles, clears filters, focuses search.
+            app.window.overlays.profile_panel.search_query = "stale".to_string();
+            app.window.overlays.profile_panel.selected_group = Some("Old".to_string());
+            click_rect(&mut ctx, &mut target, &mut app, profiles_btn);
+            assert!(app.window.overlays.settings.open);
+            assert_eq!(
+                app.window.overlays.settings.active_category,
+                SettingsCategory::Profiles
+            );
+            assert!(app.window.overlays.profile_panel.search_query.is_empty());
+            assert_eq!(app.window.overlays.profile_panel.selected_group, None);
+            assert!(app.window.overlays.profile_panel.search_was_focused);
+
+            // Click Profiles button again -> closes Settings cleanly and restores terminal focus.
+            click_rect(&mut ctx, &mut target, &mut app, profiles_btn);
+            ctx.frame(&mut target, &mut app);
+            assert!(!app.window.overlays.settings.open);
+            assert!(app.window.viewport.terminal_focused);
+
+            // Open Settings via gear -> opens to last non-Profiles category.
+            let expected_settings_cat = if vertical {
+                SettingsCategory::Sftp
+            } else {
+                SettingsCategory::Appearance
+            };
+            click_rect(&mut ctx, &mut target, &mut app, settings_btn);
+            assert!(app.window.overlays.settings.open);
+            assert_eq!(
+                app.window.overlays.settings.active_category,
+                expected_settings_cat
+            );
+
+            // Switch to SFTP category, then click Profiles -> switches straight to Profiles.
+            let sftp_cat = app
+                .window
+                .overlays
+                .settings
+                .category_rects
+                .iter()
+                .find(|(c, _)| *c == SettingsCategory::Sftp)
+                .map(|(_, r)| *r)
+                .expect("SFTP category rect");
+            click_rect(&mut ctx, &mut target, &mut app, sftp_cat);
+            assert_eq!(
+                app.window.overlays.settings.active_category,
+                SettingsCategory::Sftp
+            );
+
+            click_rect(&mut ctx, &mut target, &mut app, profiles_btn);
+            assert!(app.window.overlays.settings.open);
+            assert_eq!(
+                app.window.overlays.settings.active_category,
+                SettingsCategory::Profiles
+            );
+
+            // Click Settings gear while viewing Profiles -> switches back to Sftp (last non-Profiles).
+            click_rect(&mut ctx, &mut target, &mut app, settings_btn);
+            assert!(app.window.overlays.settings.open);
+            assert_eq!(
+                app.window.overlays.settings.active_category,
+                SettingsCategory::Sftp
+            );
+
+            // Click Settings gear again -> closes Settings cleanly.
+            click_rect(&mut ctx, &mut target, &mut app, settings_btn);
+            ctx.frame(&mut target, &mut app);
+            assert!(!app.window.overlays.settings.open);
+            assert!(app.window.viewport.terminal_focused);
+        }
 
         app.window.tabs.close_all();
     }

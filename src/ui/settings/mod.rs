@@ -107,6 +107,7 @@ pub struct SettingsTestRects {
 pub struct SettingsViewState {
     pub open: bool,
     pub active_category: SettingsCategory,
+    pub last_non_profiles_category: SettingsCategory,
     #[cfg(test)]
     pub category_rects: Vec<(SettingsCategory, Rect)>,
     #[cfg(test)]

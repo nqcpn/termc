@@ -35,13 +35,20 @@ use crate::ui::ChromeColors;
 pub const TITLEBAR_HEIGHT: f32 = 38.0;
 
 pub(crate) const BRAND_WIDTH: f32 = VERTICAL_RAIL_COLLAPSED_WIDTH;
-const LAUNCHER_WIDTH: f32 = 88.0;
+const LAUNCHER_WIDTH: f32 = 58.0;
+const UTILITY_CLUSTER_WIDTH: f32 = 66.0;
 const MIN_DRAG_SPACE_WIDTH: f32 = 64.0;
 const CAPTION_BUTTON_WIDTH: f32 = 44.0;
 const CAPTION_GROUP_WIDTH: f32 = CAPTION_BUTTON_WIDTH * 3.0;
 const TAB_GAP: f32 = 4.0;
 const MIN_TAB_WIDTH: f32 = 72.0;
 const MAX_TAB_WIDTH: f32 = 190.0;
+const HORIZONTAL_RESERVED_WIDTH: f32 = BRAND_WIDTH
+    + TAB_GAP
+    + LAUNCHER_WIDTH
+    + MIN_DRAG_SPACE_WIDTH
+    + UTILITY_CLUSTER_WIDTH
+    + CAPTION_GROUP_WIDTH;
 
 /// View model for a single tab rendered in the horizontal titlebar or vertical rail.
 pub struct TabItemView {
@@ -133,6 +140,7 @@ pub enum TitlebarAction {
     NewShellTab(ShellProfile),
     ConnectSshProfile(SshProfile),
     OpenProfilesManager,
+    ToggleProfiles,
     ToggleSettings,
     Minimize,
     ToggleMaximize,
@@ -147,6 +155,8 @@ pub struct TitlebarOutput {
     pub tab_rects: Vec<(TabId, Rect)>,
     pub group_rects: Vec<(TabGroupId, Rect)>,
     pub pending_tab_grab: Option<(TabId, (f32, f32))>,
+    #[cfg(test)]
+    pub profiles_button_rect: Rect,
     #[cfg(test)]
     pub settings_button_rect: Rect,
     /// Screen-space rect of the top-left vertical/horizontal tabs toggle slot.
@@ -169,9 +179,7 @@ fn compute_tab_layout(
     if visible_tab_count == 0 && group_pills_extra_w <= 0.0 {
         return (MAX_TAB_WIDTH, 0.0);
     }
-    let reserved =
-        BRAND_WIDTH + TAB_GAP + LAUNCHER_WIDTH + MIN_DRAG_SPACE_WIDTH + CAPTION_GROUP_WIDTH;
-    let max_strip_w = (window_width - reserved).max(MIN_TAB_WIDTH);
+    let max_strip_w = (window_width - HORIZONTAL_RESERVED_WIDTH).max(MIN_TAB_WIDTH);
     if visible_tab_count == 0 {
         return (MAX_TAB_WIDTH, group_pills_extra_w.min(max_strip_w));
     }
@@ -185,14 +193,15 @@ fn compute_tab_layout(
 
 /// Render the top titlebar in either Horizontal Tabs mode (full tab strip with
 /// Edge-style group pills) or Vertical Tabs mode (compact titlebar with active
-/// tab title + Settings/SFTP buttons + window controls).
+/// tab title + SFTP/Profiles/Settings buttons + window controls).
 #[allow(clippy::too_many_arguments)]
 pub fn render_titlebar(
     ui: &mut Ui<'_>,
     tabs: &[TabItemView],
     groups: &[TabGroupView],
     vertical_tabs: bool,
-    settings_open: bool,
+    settings_active: bool,
+    profiles_active: bool,
     sftp_open: bool,
     active_is_ssh: bool,
     drag_ctx: &TitlebarDragContext<'_>,
@@ -204,6 +213,7 @@ pub fn render_titlebar(
     let mut tab_rects = Vec::new();
     let mut group_rects = Vec::new();
     let mut pending_tab_grab = drag_ctx.pending_tab_grab;
+    let mut profiles_button_rect = Rect::default();
     let mut settings_button_rect = Rect::default();
     let mut popup_trigger_hovered = false;
     let mut vertical_toggle_slot_rect = Rect::default();
@@ -392,7 +402,7 @@ pub fn render_titlebar(
                         ui.spacer();
                     });
 
-                // Compact utility controls: [Settings gear] [SFTP].
+                // Compact utility controls: [Profiles] [Settings gear] [SFTP].
                 // Keep [SFTP] as the rightmost button so its position stays anchored
                 // beside the caption controls.
                 ui.row()
@@ -401,19 +411,14 @@ pub fn render_titlebar(
                     .gap(4)
                     .items_center()
                     .children(|ui| {
-                        let settings_btn = titlebar_toggle_icon_button(
+                        let (p_rect, s_rect, util_hovered) = render_utility_icon_buttons(
                             ui,
-                            IconName::Gear,
-                            28,
-                            26,
-                            settings_open,
-                            "Settings",
+                            profiles_active,
+                            settings_active,
+                            &mut actions,
                         );
-                        ui.tooltip(&settings_btn, "Settings (Ctrl+,)");
-                        settings_button_rect = settings_btn.rect();
-                        if settings_btn.clicked() {
-                            actions.push(TitlebarAction::ToggleSettings);
-                        }
+                        profiles_button_rect = p_rect;
+                        settings_button_rect = s_rect;
 
                         let sftp_icon = if sftp_open && active_is_ssh {
                             IconName::PanelRight
@@ -436,7 +441,7 @@ pub fn render_titlebar(
                         } else {
                             ui.tooltip(&sftp_btn, "SFTP Browser (available on SSH tabs)");
                         }
-                        popup_trigger_hovered = settings_btn.hovered() || sftp_btn.hovered();
+                        popup_trigger_hovered = util_hovered || sftp_btn.hovered();
                     });
             } else {
                 // Horizontal mode: Edge-style tab groups + tab pills + launcher + drag space.
@@ -616,6 +621,7 @@ pub fn render_titlebar(
                 }
 
                 // New default tab (+) and Shell picker dropdown (▾), always kept visible.
+                let mut picker_hovered = false;
                 ui.row()
                     .w(LAUNCHER_WIDTH)
                     .h(30)
@@ -645,21 +651,7 @@ pub fn render_titlebar(
                                 &mut actions,
                             );
                         });
-
-                        let settings_btn = titlebar_toggle_icon_button(
-                            ui,
-                            IconName::Gear,
-                            26,
-                            26,
-                            settings_open,
-                            "Settings",
-                        );
-                        ui.tooltip(&settings_btn, "Settings (Ctrl+,)");
-                        settings_button_rect = settings_btn.rect();
-                        if settings_btn.clicked() {
-                            actions.push(TitlebarAction::ToggleSettings);
-                        }
-                        popup_trigger_hovered = picker_resp.hovered() || settings_btn.hovered();
+                        picker_hovered = picker_resp.hovered();
                     });
 
                 // Center: Flexible draggable empty space (guaranteed >= MIN_DRAG_SPACE_WIDTH),
@@ -702,6 +694,25 @@ pub fn render_titlebar(
                                         .text_color(ChromeColors::TEXT_PRIMARY);
                                 });
                         }
+                    });
+
+                // Right-side utility cluster beside caption controls: [Profiles] [Settings].
+                ui.row()
+                    .w(UTILITY_CLUSTER_WIDTH)
+                    .h(30)
+                    .pr(6)
+                    .gap(4)
+                    .items_center()
+                    .children(|ui| {
+                        let (p_rect, s_rect, util_hovered) = render_utility_icon_buttons(
+                            ui,
+                            profiles_active,
+                            settings_active,
+                            &mut actions,
+                        );
+                        profiles_button_rect = p_rect;
+                        settings_button_rect = s_rect;
+                        popup_trigger_hovered = picker_hovered || util_hovered;
                     });
             }
 
@@ -758,13 +769,15 @@ pub fn render_titlebar(
     }
 
     #[cfg(not(test))]
-    let _ = settings_button_rect;
+    let _ = (profiles_button_rect, settings_button_rect);
 
     TitlebarOutput {
         actions,
         tab_rects,
         group_rects,
         pending_tab_grab,
+        #[cfg(test)]
+        profiles_button_rect,
         #[cfg(test)]
         settings_button_rect,
         vertical_toggle_slot_rect,
@@ -814,6 +827,36 @@ pub fn render_tab_drag_preview(ui: &mut Ui<'_>, payload: &TabDragPayload, mode: 
             });
         });
     });
+}
+
+fn render_utility_icon_buttons(
+    ui: &mut Ui<'_>,
+    profiles_active: bool,
+    settings_active: bool,
+    actions: &mut Vec<TitlebarAction>,
+) -> (Rect, Rect, bool) {
+    let profiles_btn = titlebar_toggle_icon_button(
+        ui,
+        IconName::Server,
+        28,
+        26,
+        profiles_active,
+        "Profiles & Connections",
+    );
+    ui.tooltip(&profiles_btn, "Profiles & Connections (Ctrl+Shift+P)");
+    if profiles_btn.clicked() {
+        actions.push(TitlebarAction::ToggleProfiles);
+    }
+
+    let settings_btn =
+        titlebar_toggle_icon_button(ui, IconName::Gear, 28, 26, settings_active, "Settings");
+    ui.tooltip(&settings_btn, "Settings (Ctrl+,)");
+    if settings_btn.clicked() {
+        actions.push(TitlebarAction::ToggleSettings);
+    }
+
+    let hovered = profiles_btn.hovered() || settings_btn.hovered();
+    (profiles_btn.rect(), settings_btn.rect(), hovered)
 }
 
 fn titlebar_icon_button(
@@ -969,8 +1012,7 @@ mod tests {
 
     #[test]
     fn tab_layout_shrinks_and_caps_so_controls_stay_visible() {
-        let reserved =
-            BRAND_WIDTH + TAB_GAP + LAUNCHER_WIDTH + MIN_DRAG_SPACE_WIDTH + CAPTION_GROUP_WIDTH;
+        let reserved = HORIZONTAL_RESERVED_WIDTH;
 
         let (tab_w, strip_w) = compute_tab_layout(1100.0, 2, 0.0);
         assert_eq!(tab_w, MAX_TAB_WIDTH);
@@ -1007,6 +1049,7 @@ mod tests {
                         &self.tabs,
                         &[],
                         self.vertical_tabs,
+                        false,
                         false,
                         false,
                         false,
@@ -1169,6 +1212,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                         &drag_ctx,
                         std::slice::from_ref(&self.shell),
                         &self.shell,
@@ -1249,6 +1293,7 @@ mod tests {
                         ui,
                         &self.tabs,
                         &[],
+                        false,
                         false,
                         false,
                         false,
@@ -1374,6 +1419,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                         &drag_ctx,
                         std::slice::from_ref(&self.shell),
                         &self.shell,
@@ -1461,6 +1507,7 @@ mod tests {
                         ui,
                         &self.tabs,
                         &self.groups,
+                        false,
                         false,
                         false,
                         false,
@@ -1586,19 +1633,21 @@ mod tests {
     }
 
     #[test]
-    fn settings_gear_button_emits_toggle_and_highlights_when_open_in_both_modes() {
+    fn settings_and_profiles_titlebar_buttons_emit_toggles_and_highlight_in_both_modes() {
         use cpui::{App, Context, Offscreen, Theme};
 
-        struct SettingsBtnHarness {
+        struct UtilityBtnsHarness {
             tabs: Vec<TabItemView>,
             vertical_tabs: bool,
-            settings_open: bool,
+            settings_active: bool,
+            profiles_active: bool,
+            profiles_rect: Rect,
             settings_rect: Rect,
             shell: ShellProfile,
             actions: Vec<TitlebarAction>,
         }
 
-        impl App for SettingsBtnHarness {
+        impl App for UtilityBtnsHarness {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.column().fill().children(|ui| {
                     let drag_ctx = TitlebarDragContext::default();
@@ -1607,7 +1656,8 @@ mod tests {
                         &self.tabs,
                         &[],
                         self.vertical_tabs,
-                        self.settings_open,
+                        self.settings_active,
+                        self.profiles_active,
                         false,
                         true,
                         &drag_ctx,
@@ -1615,6 +1665,7 @@ mod tests {
                         &self.shell,
                         &[],
                     );
+                    self.profiles_rect = out.profiles_button_rect;
                     self.settings_rect = out.settings_button_rect;
                     self.actions.extend(out.actions);
                 });
@@ -1629,11 +1680,29 @@ mod tests {
             cwd: None,
         };
 
+        let has_accent = |snap: &cpui::Snapshot, rect: Rect| -> bool {
+            let x0 = rect.x.max(0.0) as usize;
+            let x1 = rect.right().min(snap.width as f32) as usize;
+            let y0 = rect.y.max(0.0) as usize;
+            let y1 = rect.bottom().min(snap.height as f32) as usize;
+            (y0..y1).any(|y| {
+                (x0..x1).any(|x| {
+                    let px = snap.pixels[y * snap.width as usize + x];
+                    let r = ((px >> 16) & 0xff) as i32;
+                    let g = ((px >> 8) & 0xff) as i32;
+                    let b = (px & 0xff) as i32;
+                    (r - 0x61).abs() <= 20 && (g - 0xaf).abs() <= 20 && (b - 0xef).abs() <= 20
+                })
+            })
+        };
+
         for vertical in [false, true] {
-            let mut app = SettingsBtnHarness {
+            let mut app = UtilityBtnsHarness {
                 tabs: vec![make_tab(1, "SSH", true)],
                 vertical_tabs: vertical,
-                settings_open: false,
+                settings_active: false,
+                profiles_active: false,
+                profiles_rect: Rect::default(),
                 settings_rect: Rect::default(),
                 shell: shell.clone(),
                 actions: Vec::new(),
@@ -1641,32 +1710,43 @@ mod tests {
             let mut target = Offscreen::new(1100.0, 400.0, 1.0).expect("offscreen");
             let mut ctx = Context::new(Theme::dark());
             ctx.frame(&mut target, &mut app);
-            let rect = app.settings_rect;
-            assert!(rect.w > 0.0 && rect.h > 0.0);
-
-            let has_accent = |snap: &cpui::Snapshot| -> bool {
-                let x0 = rect.x.max(0.0) as usize;
-                let x1 = rect.right().min(snap.width as f32) as usize;
-                let y0 = rect.y.max(0.0) as usize;
-                let y1 = rect.bottom().min(snap.height as f32) as usize;
-                (y0..y1).any(|y| {
-                    (x0..x1).any(|x| {
-                        let px = snap.pixels[y * snap.width as usize + x];
-                        let r = ((px >> 16) & 0xff) as i32;
-                        let g = ((px >> 8) & 0xff) as i32;
-                        let b = (px & 0xff) as i32;
-                        (r - 0x61).abs() <= 20 && (g - 0xaf).abs() <= 20 && (b - 0xef).abs() <= 20
-                    })
-                })
-            };
-
+            let p_rect = app.profiles_rect;
+            let s_rect = app.settings_rect;
+            assert_eq!((p_rect.w, p_rect.h), (28.0, 26.0));
+            assert_eq!((s_rect.w, s_rect.h), (28.0, 26.0));
             assert!(
-                !has_accent(target.snapshot()),
-                "vertical={vertical}: inactive Settings gear should not render accent highlight"
+                p_rect.right() < s_rect.x && (p_rect.y - s_rect.y).abs() < 0.01,
+                "vertical={vertical}: Profiles {p_rect:?} should sit directly left of Settings {s_rect:?}"
+            );
+            assert!(
+                s_rect.right() <= 1100.0 - CAPTION_GROUP_WIDTH + 0.01,
+                "vertical={vertical}: Settings {s_rect:?} must sit left of caption buttons"
+            );
+
+            assert!(!has_accent(target.snapshot(), p_rect));
+            assert!(!has_accent(target.snapshot(), s_rect));
+
+            // Click Profiles button -> emits ToggleProfiles.
+            ctx.input.pointer = Some((p_rect.x + p_rect.w * 0.5, p_rect.y + p_rect.h * 0.5));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            assert!(
+                app.actions
+                    .iter()
+                    .any(|a| matches!(a, TitlebarAction::ToggleProfiles)),
+                "vertical={vertical}: clicking Profiles button must emit ToggleProfiles, got {:?}",
+                app.actions
             );
 
             // Click Settings gear -> emits ToggleSettings.
-            ctx.input.pointer = Some((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
+            app.actions.clear();
+            ctx.input.pointer = Some((s_rect.x + s_rect.w * 0.5, s_rect.y + s_rect.h * 0.5));
             ctx.input.pressed = true;
             ctx.input.down = true;
             ctx.frame(&mut target, &mut app);
@@ -1683,14 +1763,19 @@ mod tests {
                 app.actions
             );
 
-            // Active state renders accent highlight.
-            app.settings_open = true;
+            // Profiles active highlights ONLY Profiles; Settings active highlights ONLY Settings.
+            app.profiles_active = true;
+            app.settings_active = false;
             ctx.input.pointer = Some((500.0, 200.0));
             ctx.frame(&mut target, &mut app);
-            assert!(
-                has_accent(target.snapshot()),
-                "vertical={vertical}: open Settings gear should render accent highlight"
-            );
+            assert!(has_accent(target.snapshot(), p_rect));
+            assert!(!has_accent(target.snapshot(), s_rect));
+
+            app.profiles_active = false;
+            app.settings_active = true;
+            ctx.frame(&mut target, &mut app);
+            assert!(!has_accent(target.snapshot(), p_rect));
+            assert!(has_accent(target.snapshot(), s_rect));
         }
     }
 
@@ -1719,6 +1804,7 @@ mod tests {
                         ui,
                         &self.tabs,
                         &self.groups,
+                        false,
                         false,
                         false,
                         false,

@@ -421,12 +421,18 @@ impl TermcApp {
         };
 
         let active_sftp_open = self.window.tabs.active_tab_sftp_open();
+        let settings_open = self.window.overlays.settings.open;
+        let profiles_active = settings_open
+            && self.window.overlays.settings.active_category
+                == crate::ui::settings::SettingsCategory::Profiles;
+        let settings_active = settings_open && !profiles_active;
         let out = render_titlebar(
             ui,
             &tab_views,
             &group_views,
             self.window.vertical_tabs,
-            self.window.overlays.settings.open,
+            settings_active,
+            profiles_active,
             active_sftp_open,
             active_is_ssh,
             &drag_ctx,
@@ -436,6 +442,7 @@ impl TermcApp {
         );
         #[cfg(test)]
         {
+            self.window.profiles_button_rect = out.profiles_button_rect;
             self.window.settings_button_rect = out.settings_button_rect;
         }
         if !self.window.vertical_tabs {
@@ -658,8 +665,11 @@ impl TermcApp {
                 TitlebarAction::OpenProfilesManager => {
                     self.open_settings_to_profiles(ui);
                 }
+                TitlebarAction::ToggleProfiles => {
+                    self.toggle_profiles_from_button(ui);
+                }
                 TitlebarAction::ToggleSettings => {
-                    self.toggle_settings(ui);
+                    self.toggle_settings_from_button(ui);
                 }
                 TitlebarAction::Minimize => ui.minimize_window(),
                 TitlebarAction::ToggleMaximize => {
