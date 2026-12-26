@@ -1,8 +1,11 @@
-//! Appearance settings category: default tab bar mode and vertical rail collapse.
+//! Appearance settings category: language, default tab bar mode, vertical rail
+//! collapse, and session restore on startup.
 
-use cpui::Ui;
+use cpui::{Color, Ui};
 
+use crate::i18n::{LanguagePreference, t};
 use crate::settings::AppSettings;
+use crate::ui::ChromeColors;
 use crate::ui::settings::{SettingsAction, SettingsViewState, setting_row};
 
 pub(super) fn render_appearance_category(
@@ -13,13 +16,64 @@ pub(super) fn render_appearance_category(
 ) {
     setting_row(
         ui,
-        "Tab bar mode",
-        "Choose horizontal tabs in the titlebar or an Edge-style vertical rail. Applies immediately and saves to settings.toml.",
+        t!("settings.language.title"),
+        t!("settings.language.description"),
+        |ui| {
+            ui.row()
+                .p(3)
+                .gap(2)
+                .rounded(6)
+                .bg(Color::hex(0x10141c))
+                .border(1, ChromeColors::TAB_BORDER)
+                .items_center()
+                .children(|ui| {
+                    for &pref in LanguagePreference::ALL {
+                        let label = match pref {
+                            LanguagePreference::Auto => t!("settings.language.auto"),
+                            LanguagePreference::En => t!("settings.language.english"),
+                            LanguagePreference::ZhCn => t!("settings.language.zh_cn"),
+                        };
+                        let active = settings.language == pref;
+                        let resp = if active {
+                            ui.button(label).small().primary().response()
+                        } else {
+                            ui.button(label).small().ghost().response()
+                        };
+                        #[cfg(test)]
+                        match pref {
+                            LanguagePreference::Auto => {
+                                state.content_rects.language_auto_btn = Some(resp.rect());
+                            }
+                            LanguagePreference::En => {
+                                state.content_rects.language_en_btn = Some(resp.rect());
+                            }
+                            LanguagePreference::ZhCn => {
+                                state.content_rects.language_zh_cn_btn = Some(resp.rect());
+                            }
+                        }
+                        if resp.clicked() && !active {
+                            actions.push(SettingsAction::SetLanguage(pref));
+                        }
+                    }
+                });
+        },
+    );
+
+    setting_row(
+        ui,
+        t!("settings.appearance.tab_bar_mode"),
+        t!("settings.appearance.tab_bar_mode_desc"),
         |ui| {
             let horiz_resp = if !settings.default_vertical_tabs {
-                ui.button("Horizontal").small().primary().response()
+                ui.button(t!("settings.appearance.horizontal"))
+                    .small()
+                    .primary()
+                    .response()
             } else {
-                ui.button("Horizontal").small().outline().response()
+                ui.button(t!("settings.appearance.horizontal"))
+                    .small()
+                    .outline()
+                    .response()
             };
             #[cfg(test)]
             {
@@ -30,9 +84,15 @@ pub(super) fn render_appearance_category(
             }
 
             let vert_resp = if settings.default_vertical_tabs {
-                ui.button("Vertical").small().primary().response()
+                ui.button(t!("settings.appearance.vertical"))
+                    .small()
+                    .primary()
+                    .response()
             } else {
-                ui.button("Vertical").small().outline().response()
+                ui.button(t!("settings.appearance.vertical"))
+                    .small()
+                    .outline()
+                    .response()
             };
             #[cfg(test)]
             {
@@ -45,14 +105,15 @@ pub(super) fn render_appearance_category(
     );
 
     let mut collapsed = settings.default_vertical_rail_collapsed;
+    let collapse_title = t!("settings.appearance.collapse_vertical_rail");
     setting_row(
         ui,
-        "Collapse vertical tab rail by default",
-        "Start vertical tabs in the compact 48px icon rail with hover-peek expansion. Applies immediately and saves to settings.toml.",
+        &collapse_title,
+        t!("settings.appearance.collapse_vertical_rail_desc"),
         |ui| {
             let resp = ui
                 .switch(&mut collapsed, "")
-                .aria_label("Collapse vertical tab rail by default")
+                .aria_label(&collapse_title)
                 .response();
             #[cfg(test)]
             {
@@ -65,14 +126,15 @@ pub(super) fn render_appearance_category(
     );
 
     let mut restore_session = settings.restore_previous_session;
+    let restore_title = t!("settings.appearance.restore_session");
     setting_row(
         ui,
-        "Restore previous session on startup",
-        "Save open windows, tabs, groups, and layout when closing Termc and restore them on next launch.",
+        &restore_title,
+        t!("settings.appearance.restore_session_desc"),
         |ui| {
             let resp = ui
                 .switch(&mut restore_session, "")
-                .aria_label("Restore previous session on startup")
+                .aria_label(&restore_title)
                 .response();
             #[cfg(test)]
             {

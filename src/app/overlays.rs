@@ -312,6 +312,12 @@ impl TermcApp {
                         self.window.overlays.settings.last_non_profiles_category = category;
                     }
                 }
+                SettingsAction::SetLanguage(pref) => {
+                    self.update_settings(|s| s.language = pref);
+                    let resolved = crate::i18n::apply_locale(pref);
+                    ui.set_locale(resolved.to_cpui_locale());
+                    ui.waker().wake();
+                }
                 SettingsAction::SetDefaultVerticalTabs(vertical) => {
                     self.update_settings(|s| s.default_vertical_tabs = vertical);
                     self.window.vertical_tabs = vertical;

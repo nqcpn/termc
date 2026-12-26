@@ -170,6 +170,8 @@ impl AppServices {
                 .expect("failed to start Tokio runtime"),
         );
 
+        crate::i18n::apply_locale(settings_store.settings().language);
+
         let available_shells = detect_local_shells();
         let default_shell = resolve_default_shell(
             &available_shells,
@@ -658,6 +660,7 @@ impl App for TermcApp {
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.activate_window(ui.window());
+        ui.set_locale(crate::i18n::current_locale().to_cpui_locale());
 
         #[cfg(windows)]
         crate::windows_dpi_guard::ensure_installed_for_ui(ui);
@@ -7445,5 +7448,162 @@ mod tests {
             assert_eq!(app.window.tabs.group_tab_count(gid), 1);
             app.close_all_windows();
         }
+    }
+
+    #[test]
+    fn offscreen_settings_language_toggle_switches_locale_live_persists_and_reloads() {
+        use crate::i18n::{LanguagePreference, ResolvedLocale, apply_locale, current_locale, t};
+        use crate::profile::ProfileStore;
+        use crate::ui::settings::SettingsCategory;
+
+        struct LocaleGuard;
+        impl Drop for LocaleGuard {
+            fn drop(&mut self) {
+                let _ = apply_locale(LanguagePreference::Auto);
+            }
+        }
+        let _reset = LocaleGuard;
+
+        let dir = ScopedTempDir::new("language_toggle");
+        let settings_path = dir.path.join("settings.toml");
+        let session_path = dir.path.join("session.toml");
+        let profiles_path = dir.path.join("profiles.toml");
+
+        let mut app = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path.clone()),
+            SessionStore::at_path(session_path.clone()),
+            ProfileStore::load(profiles_path.clone()),
+        );
+        app.window.initialized = true;
+        let (b1, _, _) = TrackingBackend::new();
+        app.window.tabs.add_tab(
+            app.services.default_shell.clone(),
+            TerminalState::new("Local".to_string(), GridSize::new(80, 24), b1),
+        );
+
+        let mut target = Offscreen::new(1100.0, 700.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+
+        // Open Settings -> Appearance via Ctrl+,.
+        ctx.input.push_shortcut(Shortcut::command(','));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.overlays.settings.open);
+        assert_eq!(
+            app.window.overlays.settings.active_category,
+            SettingsCategory::Appearance
+        );
+
+        // Initial state: Auto -> English.
+        assert_eq!(
+            app.services.settings_store.settings().language,
+            LanguagePreference::Auto
+        );
+        assert_eq!(current_locale(), ResolvedLocale::En);
+        assert_eq!(SettingsCategory::Appearance.label(), "Appearance");
+        assert_eq!(ctx.locale(), cpui::Locale::en());
+        let en_pixels = target.snapshot().pixels.clone();
+
+        let auto_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .language_auto_btn
+            .expect("Auto language button rect");
+        let en_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .language_en_btn
+            .expect("English language button rect");
+        let zh_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .language_zh_cn_btn
+            .expect("Simplified Chinese language button rect");
+        assert!(auto_btn.right() <= en_btn.x + 1.0);
+        assert!(en_btn.right() <= zh_btn.x + 1.0);
+
+        // Click 简体中文 -> switches locale live, updates CPUI locale, redraws, and persists.
+        click_rect(&mut ctx, &mut target, &mut app, zh_btn);
+        assert_eq!(
+            app.services.settings_store.settings().language,
+            LanguagePreference::ZhCn
+        );
+        assert_eq!(current_locale(), ResolvedLocale::ZhCn);
+        assert_eq!(SettingsCategory::Appearance.label(), "外观");
+        assert_eq!(t!("settings.appearance.tab_bar_mode"), "标签栏模式");
+        assert_eq!(ctx.locale(), cpui::Locale::zh_cn());
+        let zh_pixels = target.snapshot().pixels.clone();
+        assert_ne!(
+            en_pixels, zh_pixels,
+            "switching English -> 简体中文 must visibly change rendered Settings pixels"
+        );
+        let saved_zh = std::fs::read_to_string(&settings_path).expect("read settings.toml");
+        assert!(
+            saved_zh.contains(r#"language = "zh-CN""#),
+            "expected language = \"zh-CN\" in settings.toml:\n{saved_zh}"
+        );
+
+        // Fresh TermcApp loaded from settings.toml applies ZhCn on startup.
+        let mut reloaded = TermcApp::new_with_test_stores(
+            SettingsStore::load_from(settings_path.clone()),
+            SessionStore::at_path(session_path),
+            ProfileStore::load(profiles_path),
+        );
+        assert_eq!(
+            reloaded.services.settings_store.settings().language,
+            LanguagePreference::ZhCn
+        );
+        assert_eq!(current_locale(), ResolvedLocale::ZhCn);
+        reloaded.window.tabs.close_all();
+
+        // Click English -> switches back to English live and persists.
+        let en_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .language_en_btn
+            .expect("English language button rect");
+        click_rect(&mut ctx, &mut target, &mut app, en_btn);
+        assert_eq!(
+            app.services.settings_store.settings().language,
+            LanguagePreference::En
+        );
+        assert_eq!(current_locale(), ResolvedLocale::En);
+        assert_eq!(SettingsCategory::Appearance.label(), "Appearance");
+        assert_eq!(ctx.locale(), cpui::Locale::en());
+        let saved_en = std::fs::read_to_string(&settings_path).expect("read settings.toml");
+        assert!(
+            saved_en.contains(r#"language = "en""#),
+            "expected language = \"en\" in settings.toml:\n{saved_en}"
+        );
+
+        // Click Auto -> persists "auto" and resolves to English in tests.
+        let auto_btn = app
+            .window
+            .overlays
+            .settings
+            .content_rects
+            .language_auto_btn
+            .expect("Auto language button rect");
+        click_rect(&mut ctx, &mut target, &mut app, auto_btn);
+        assert_eq!(
+            app.services.settings_store.settings().language,
+            LanguagePreference::Auto
+        );
+        assert_eq!(current_locale(), ResolvedLocale::En);
+        let saved_auto = std::fs::read_to_string(&settings_path).expect("read settings.toml");
+        assert!(
+            saved_auto.contains(r#"language = "auto""#),
+            "expected language = \"auto\" in settings.toml:\n{saved_auto}"
+        );
+
+        app.window.tabs.close_all();
     }
 }

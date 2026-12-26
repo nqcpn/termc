@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::LanguagePreference;
+
 /// Default terminal font size in logical points, matching `viewport::DEFAULT_FONT_SIZE`.
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
 /// Minimum allowed terminal font size in logical points.
@@ -37,6 +39,9 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    /// Preferred UI display language (`auto`, `en`, or `zh-CN`).
+    #[serde(default)]
+    pub language: LanguagePreference,
     /// Whether new windows open in Edge-style vertical tab mode by default.
     pub default_vertical_tabs: bool,
     /// Whether the vertical tab rail starts collapsed by default.
@@ -58,6 +63,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            language: LanguagePreference::default(),
             default_vertical_tabs: false,
             default_vertical_rail_collapsed: false,
             default_shell_id: None,
@@ -285,6 +291,7 @@ mod tests {
     #[test]
     fn defaults_match_terminal_and_ui_conventions() {
         let settings = AppSettings::default();
+        assert_eq!(settings.language, LanguagePreference::Auto);
         assert!(!settings.default_vertical_tabs);
         assert!(!settings.default_vertical_rail_collapsed);
         assert_eq!(settings.default_shell_id, None);
@@ -298,6 +305,7 @@ mod tests {
     #[test]
     fn toml_roundtrip_preserves_all_fields() {
         let original = AppSettings {
+            language: LanguagePreference::ZhCn,
             default_vertical_tabs: true,
             default_vertical_rail_collapsed: true,
             default_shell_id: Some("pwsh".to_string()),
@@ -309,8 +317,36 @@ mod tests {
         };
 
         let encoded = toml::to_string_pretty(&original).expect("serialize AppSettings");
+        assert!(
+            encoded.contains(r#"language = "zh-CN""#),
+            "expected language = \"zh-CN\" in TOML:\n{encoded}"
+        );
         let decoded: AppSettings = toml::from_str(&encoded).expect("deserialize AppSettings");
         assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn language_preference_serde_roundtrip_and_missing_field_default() {
+        for (pref, expected_toml) in [
+            (LanguagePreference::Auto, r#"language = "auto""#),
+            (LanguagePreference::En, r#"language = "en""#),
+            (LanguagePreference::ZhCn, r#"language = "zh-CN""#),
+        ] {
+            let settings = AppSettings {
+                language: pref,
+                ..AppSettings::default()
+            };
+            let encoded = toml::to_string_pretty(&settings).expect("serialize language");
+            assert!(
+                encoded.contains(expected_toml),
+                "expected {expected_toml} in TOML:\n{encoded}"
+            );
+            let decoded: AppSettings = toml::from_str(&encoded).expect("deserialize language");
+            assert_eq!(decoded.language, pref);
+        }
+
+        let missing: AppSettings = toml::from_str("font_size = 15.0").expect("parse missing");
+        assert_eq!(missing.language, LanguagePreference::Auto);
     }
 
     #[test]
