@@ -14,6 +14,7 @@ use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, FileType};
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::i18n::t;
 use crate::session::ssh::SshClientHandler;
 
 use super::join_remote_path;
@@ -203,9 +204,9 @@ impl SftpTransferHandle {
                 root_name,
                 reply: tx,
             })
-            .map_err(|_| "SFTP session is closed".to_string())?;
+            .map_err(|_| t!("sftp.errors.session_closed").into_owned())?;
         rx.recv_timeout(timeout)
-            .map_err(|_| "Timed out listing remote directory".to_string())?
+            .map_err(|_| t!("sftp.errors.list_timeout").into_owned())?
     }
 
     /// Resolve target metadata for a remote path (following symlinks via `stat`),
@@ -222,9 +223,9 @@ impl SftpTransferHandle {
                 remote_path,
                 reply: tx,
             })
-            .map_err(|_| "SFTP session is closed".to_string())?;
+            .map_err(|_| t!("sftp.errors.session_closed").into_owned())?;
         rx.recv_timeout(timeout)
-            .map_err(|_| "Timed out resolving remote path".to_string())?
+            .map_err(|_| t!("sftp.errors.stat_timeout").into_owned())?
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -415,7 +416,9 @@ async fn run_client(
     let session = match open_sftp_session(handle).await {
         Ok(session) => Arc::new(session),
         Err(err) => {
-            shared.emit(SftpEvent::Error(format!("SFTP connection failed: {err}")));
+            shared.emit(SftpEvent::Error(
+                t!("sftp.errors.connect_failed", err = err).into_owned(),
+            ));
             // Drain remaining commands so senders do not accumulate messages.
             while let Some(cmd) = cmd_rx.recv().await {
                 if matches!(cmd, SftpCommand::Close) {
@@ -453,13 +456,19 @@ async fn run_client(
                     Ok(()) => {
                         shared.emit(SftpEvent::MutationDone {
                             reload_dir: parent_dir.clone(),
-                            message: format!("Created folder {name}"),
+                            message: t!("sftp.notices.created_folder", name = name.as_str())
+                                .into_owned(),
                         });
                         load_dir_into(&session, &parent_dir, &shared).await;
                     }
-                    Err(err) => shared.emit(SftpEvent::Error(format!(
-                        "Failed to create folder {name}: {err}"
-                    ))),
+                    Err(err) => shared.emit(SftpEvent::Error(
+                        t!(
+                            "sftp.errors.create_folder_failed",
+                            name = name.as_str(),
+                            err = err
+                        )
+                        .into_owned(),
+                    )),
                 }
             }
             SftpCommand::Rename {
@@ -472,13 +481,19 @@ async fn run_client(
                     Ok(()) => {
                         shared.emit(SftpEvent::MutationDone {
                             reload_dir: parent_dir.clone(),
-                            message: format!("Renamed to {new_name}"),
+                            message: t!("sftp.notices.renamed", name = new_name.as_str())
+                                .into_owned(),
                         });
                         load_dir_into(&session, &parent_dir, &shared).await;
                     }
-                    Err(err) => shared.emit(SftpEvent::Error(format!(
-                        "Failed to rename to {new_name}: {err}"
-                    ))),
+                    Err(err) => shared.emit(SftpEvent::Error(
+                        t!(
+                            "sftp.errors.rename_failed",
+                            name = new_name.as_str(),
+                            err = err
+                        )
+                        .into_owned(),
+                    )),
                 }
             }
             SftpCommand::Delete {
@@ -496,13 +511,15 @@ async fn run_client(
                         let name = path.rsplit('/').next().unwrap_or(&path).to_string();
                         shared.emit(SftpEvent::MutationDone {
                             reload_dir: parent_dir.clone(),
-                            message: format!("Deleted {name}"),
+                            message: t!("sftp.notices.deleted", name = name.as_str()).into_owned(),
                         });
                         load_dir_into(&session, &parent_dir, &shared).await;
                     }
                     Err(err) => {
                         let name = path.rsplit('/').next().unwrap_or(&path);
-                        shared.emit(SftpEvent::Error(format!("Failed to delete {name}: {err}")));
+                        shared.emit(SftpEvent::Error(
+                            t!("sftp.errors.delete_failed", name = name, err = err).into_owned(),
+                        ));
                     }
                 }
             }
@@ -643,18 +660,18 @@ async fn open_sftp_session(handle: Arc<Handle<SshClientHandler>>) -> Result<Sftp
         let channel = handle
             .channel_open_session()
             .await
-            .map_err(|err| format!("channel open failed: {err}"))?;
+            .map_err(|err| t!("sftp.errors.channel_open_failed", err = err).into_owned())?;
         channel
             .request_subsystem(true, "sftp")
             .await
-            .map_err(|err| format!("subsystem request failed: {err}"))?;
+            .map_err(|err| t!("sftp.errors.subsystem_failed", err = err).into_owned())?;
         SftpSession::new(channel.into_stream())
             .await
-            .map_err(|err| format!("handshake failed: {err}"))
+            .map_err(|err| t!("sftp.errors.handshake_failed", err = err).into_owned())
     };
     match tokio::time::timeout(CONNECT_TIMEOUT, fut).await {
         Ok(result) => result,
-        Err(_) => Err("timed out waiting for SFTP subsystem".to_string()),
+        Err(_) => Err(t!("sftp.errors.subsystem_timeout").into_owned()),
     }
 }
 
@@ -669,7 +686,9 @@ pub(super) async fn load_dir_into(session: &SftpSession, path: &str, shared: &Sf
             });
         }
         Err(err) => {
-            shared.emit(SftpEvent::Error(format!("Failed to load {path}: {err}")));
+            shared.emit(SftpEvent::Error(
+                t!("sftp.errors.load_dir_failed", path = path, err = err).into_owned(),
+            ));
         }
     }
 }

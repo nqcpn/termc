@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use cpui::{FileDialog, IconName, Rect, Ui};
 
+use crate::i18n::t;
 use crate::sftp::{
     SftpClient, SftpEntry, SftpEvent, SftpSortKey, TransferDirection, TransferItem, TransferStatus,
 };
@@ -36,7 +37,7 @@ pub enum SftpNotice {
     },
 }
 
-pub const SFTP_SIDEBAR_WIDTH: f32 = 360.0;
+pub const SFTP_SIDEBAR_WIDTH: f32 = 380.0;
 const UPLOAD_FILE_DIALOG_KEY: &str = "sftp-upload-file";
 const DOWNLOAD_FILE_DIALOG_KEY: &str = "sftp-download-file";
 
@@ -321,7 +322,9 @@ pub fn render_sftp_sidebar(
                             .items_center()
                             .justify_center()
                             .children(|ui| {
-                                ui.text("Waiting for SSH connection…").text_size(12).muted();
+                                ui.text(t!("sftp.status.waiting_for_ssh"))
+                                    .text_size(12)
+                                    .muted();
                             });
                         return;
                     }
@@ -336,10 +339,15 @@ pub fn render_sftp_sidebar(
                             .items_center()
                             .justify_center()
                             .children(|ui| {
-                                ui.text("SFTP channel is not connected.")
+                                ui.text(t!("sftp.status.not_connected"))
                                     .text_size(12)
                                     .muted();
-                                if ui.button("Connect SFTP").small().primary().clicked() {
+                                if ui
+                                    .button(t!("sftp.status.connect"))
+                                    .small()
+                                    .primary()
+                                    .clicked()
+                                {
                                     action = Some(SftpSidebarAction::ReconnectSftp);
                                 }
                             });
@@ -384,7 +392,7 @@ fn handle_file_dialog_results(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
 pub(super) fn open_upload_dialog(ui: &mut Ui<'_>) {
     ui.show_file_dialog(
         UPLOAD_FILE_DIALOG_KEY,
-        FileDialog::open_file().title("Upload File via SFTP"),
+        FileDialog::open_file().title(t!("sftp.file_dialog.upload_title")),
     );
 }
 
@@ -394,7 +402,7 @@ pub(super) fn open_download_dialog(ui: &mut Ui<'_>, state: &mut PaneSftpState, e
     ui.show_file_dialog(
         DOWNLOAD_FILE_DIALOG_KEY,
         FileDialog::save_file()
-            .title("Download File via SFTP")
+            .title(t!("sftp.file_dialog.download_title"))
             .file_name(name),
     );
 }
@@ -433,6 +441,21 @@ pub(super) fn sidebar_icon_button(
     });
     ui.tooltip(&resp, label);
     !disabled && resp.clicked()
+}
+
+#[cfg(test)]
+pub(crate) fn render_connected_preview_for_test(
+    ui: &mut Ui<'_>,
+    state: &mut PaneSftpState,
+    action: &mut Option<SftpSidebarAction>,
+) {
+    browser::render_header(ui, state, true, action);
+    browser::render_path_bar(ui, state);
+    browser::render_breadcrumbs(ui, state);
+    browser::render_banners(ui, state, action);
+    browser::render_sort_bar(ui, state);
+    browser::render_file_list(ui, state, None, action);
+    transfers::render_transfers(ui, state);
 }
 
 #[cfg(test)]
@@ -494,13 +517,13 @@ mod tests {
             },
         };
 
-        let mut target = Offscreen::new(360.0, 600.0, 1.0).expect("offscreen");
+        let mut target = Offscreen::new(SFTP_SIDEBAR_WIDTH, 600.0, 1.0).expect("offscreen");
         let mut ctx = Context::new(Theme::dark());
         // Two frames so the canvas receives its laid-out width and draws the progress bar.
         ctx.frame(&mut target, &mut harness);
         ctx.frame(&mut target, &mut harness);
         let snap = target.snapshot();
-        assert_eq!((snap.width, snap.height), (360, 600));
+        assert_eq!((snap.width, snap.height), (SFTP_SIDEBAR_WIDTH as u32, 600));
 
         // Verify the accent progress bar (#61afef -> R~0x61, G~0xaf, B~0xef) is actually painted
         // in the bottom transfer strip (non-zero height!).
@@ -565,7 +588,7 @@ mod tests {
             hover: None,
         };
 
-        let mut target = Offscreen::new(360.0, 400.0, 1.0).expect("offscreen");
+        let mut target = Offscreen::new(SFTP_SIDEBAR_WIDTH, 400.0, 1.0).expect("offscreen");
         let mut ctx = Context::new(Theme::dark());
         ctx.frame(&mut target, &mut harness);
         ctx.frame(&mut target, &mut harness);
@@ -601,5 +624,516 @@ mod tests {
         assert!(harness.state.last_file_list_rect.is_none());
         assert!(harness.state.last_dir_row_rects.is_empty());
         assert!(!harness.state.drag_out.is_started());
+    }
+
+    struct LocaleGuard;
+
+    impl Drop for LocaleGuard {
+        fn drop(&mut self) {
+            let _ = crate::i18n::apply_locale(crate::i18n::LanguagePreference::Auto);
+        }
+    }
+
+    #[test]
+    fn sftp_keys_render_in_english_and_simplified_chinese() {
+        use crate::i18n::{LanguagePreference, apply_locale, t};
+        use std::collections::BTreeSet;
+
+        let _reset = LocaleGuard;
+
+        // Every `sftp.*` key present in the English bundle must render non-empty in both
+        // locales, and both locales must supply the identical key set.
+        let en_source = include_str!("../../../locales/en.yml");
+        let zh_source = include_str!("../../../locales/zh-CN.yml");
+        let collect_sftp_keys = |source: &str| -> BTreeSet<String> {
+            let mut keys = BTreeSet::new();
+            let mut in_sftp = false;
+            let mut stack: Vec<(usize, String)> = Vec::new();
+            for raw in source.lines() {
+                let line = raw.strip_suffix('\r').unwrap_or(raw);
+                if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                    continue;
+                }
+                let indent = line.bytes().take_while(|b| *b == b' ').count();
+                let level = indent / 2;
+                let content = &line[indent..];
+                let Some((raw_key, raw_val)) = content.split_once(':') else {
+                    continue;
+                };
+                let key = raw_key.trim();
+                if level == 0 {
+                    in_sftp = key == "sftp" && raw_val.trim().is_empty();
+                    stack.clear();
+                    stack.push((0, key.to_string()));
+                    continue;
+                }
+                if !in_sftp {
+                    continue;
+                }
+                stack.truncate(level);
+                if raw_val.trim().is_empty() {
+                    stack.push((level, key.to_string()));
+                } else {
+                    let mut full = String::from("sftp");
+                    for (_, seg) in stack.iter().skip(1) {
+                        full.push('.');
+                        full.push_str(seg);
+                    }
+                    full.push('.');
+                    full.push_str(key);
+                    keys.insert(full);
+                }
+            }
+            keys
+        };
+
+        let en_keys = collect_sftp_keys(en_source);
+        let zh_keys = collect_sftp_keys(zh_source);
+        assert!(
+            !en_keys.is_empty(),
+            "expected sftp.* keys in locales/en.yml"
+        );
+        assert_eq!(
+            en_keys, zh_keys,
+            "sftp.* key sets must match between en.yml and zh-CN.yml"
+        );
+
+        // Spot-check representative strings in English (default test locale).
+        apply_locale(LanguagePreference::En);
+        assert_eq!(t!("sftp.title"), "SFTP");
+        assert_eq!(t!("sftp.status.loading"), "Loading directory…");
+        assert_eq!(t!("sftp.status.empty"), "Empty directory");
+        assert_eq!(
+            t!("sftp.status.empty_hint"),
+            "Drop files or folders here to upload"
+        );
+        assert_eq!(t!("sftp.tools.upload_file"), "Upload file…");
+        assert_eq!(t!("sftp.tools.new_folder"), "New folder");
+        assert_eq!(t!("sftp.tools.close"), "Close SFTP (Ctrl+Shift+E)");
+        assert_eq!(t!("sftp.path.parent"), "Parent folder");
+        assert_eq!(t!("sftp.sort.name"), "Name");
+        assert_eq!(t!("sftp.row.download"), "Download…");
+        assert_eq!(t!("sftp.row.rename"), "Rename");
+        assert_eq!(t!("sftp.row.delete"), "Delete");
+        assert_eq!(t!("sftp.file_dialog.upload_title"), "Upload File via SFTP");
+        assert_eq!(
+            t!("sftp.file_dialog.download_title"),
+            "Download File via SFTP"
+        );
+        assert_eq!(t!("sftp.dialogs.mkdir.title"), "New Remote Folder");
+        assert_eq!(t!("sftp.dialogs.rename.title"), "Rename Remote Entry");
+        assert_eq!(t!("sftp.dialogs.delete.title_file"), "Delete file?");
+        assert_eq!(t!("sftp.dialogs.delete.title_folder"), "Delete folder?");
+        assert_eq!(t!("sftp.transfers.cancelled"), "Cancelled");
+        assert_eq!(t!("sftp.transfers.cancel"), "Cancel transfer");
+
+        // Placeholder substitution in English.
+        assert_eq!(
+            t!("sftp.drop.into", dir = "/srv/app/"),
+            "Drop to upload into /srv/app/"
+        );
+        assert_eq!(t!("sftp.transfers.header", count = 3), "Transfers (3)");
+        assert_eq!(t!("sftp.transfers.done", bytes = "1.5 KB"), "Done · 1.5 KB");
+        assert_eq!(
+            t!("sftp.transfers.failed", error = "permission denied"),
+            "Failed: permission denied"
+        );
+        assert_eq!(
+            t!("sftp.dialogs.mkdir.location", dir = "/home/dev"),
+            "In /home/dev"
+        );
+        assert_eq!(
+            t!("sftp.dialogs.delete.confirm_message", path = "/srv/a.txt"),
+            "Permanently delete '/srv/a.txt' on the remote server?"
+        );
+
+        // Switch live to Simplified Chinese: same keys resolve to non-English text.
+        apply_locale(LanguagePreference::ZhCn);
+        assert_eq!(t!("sftp.title"), "SFTP");
+        assert_eq!(t!("sftp.status.loading"), "正在加载目录…");
+        assert_eq!(t!("sftp.status.empty"), "空目录");
+        assert_eq!(t!("sftp.tools.upload_file"), "上传文件…");
+        assert_eq!(t!("sftp.tools.new_folder"), "新建文件夹");
+        assert_eq!(t!("sftp.tools.close"), "关闭 SFTP (Ctrl+Shift+E)");
+        assert_eq!(t!("sftp.path.parent"), "上级文件夹");
+        assert_eq!(t!("sftp.sort.name"), "名称");
+        assert_eq!(t!("sftp.row.download"), "下载…");
+        assert_eq!(t!("sftp.row.rename"), "重命名");
+        assert_eq!(t!("sftp.row.delete"), "删除");
+        assert_eq!(t!("sftp.file_dialog.upload_title"), "通过 SFTP 上传文件");
+        assert_eq!(t!("sftp.file_dialog.download_title"), "通过 SFTP 下载文件");
+        assert_eq!(t!("sftp.dialogs.mkdir.title"), "新建远程文件夹");
+        assert_eq!(t!("sftp.dialogs.rename.title"), "重命名远程条目");
+        assert_eq!(t!("sftp.dialogs.delete.title_file"), "删除文件？");
+        assert_eq!(t!("sftp.dialogs.delete.title_folder"), "删除文件夹？");
+        assert_eq!(t!("sftp.transfers.cancelled"), "已取消");
+        assert_eq!(t!("sftp.transfers.cancel"), "取消传输");
+        assert_eq!(
+            t!("sftp.drop.into", dir = "/srv/app/"),
+            "拖放到此处以上传到 /srv/app/"
+        );
+        assert_eq!(t!("sftp.transfers.header", count = 3), "传输 (3)");
+        assert_eq!(t!("sftp.transfers.done", bytes = "1.5 KB"), "完成 · 1.5 KB");
+        assert_eq!(
+            t!("sftp.transfers.failed", error = "permission denied"),
+            "失败：permission denied"
+        );
+        assert_eq!(
+            t!("sftp.dialogs.mkdir.location", dir = "/home/dev"),
+            "位于 /home/dev"
+        );
+        assert_eq!(
+            t!("sftp.dialogs.delete.confirm_message", path = "/srv/a.txt"),
+            "确定要在远程服务器上永久删除“/srv/a.txt”吗？"
+        );
+
+        // Every sftp.* key must resolve (not fall back to the raw "sftp.*" key) in both locales.
+        for locale in [LanguagePreference::En, LanguagePreference::ZhCn] {
+            apply_locale(locale);
+            for key in &en_keys {
+                let rendered = t!(key.as_str());
+                assert!(
+                    !rendered.starts_with("sftp."),
+                    "key '{key}' did not resolve in {:?}: {rendered:?}",
+                    locale
+                );
+                assert!(!rendered.trim().is_empty(), "key '{key}' rendered empty");
+            }
+        }
+    }
+
+    #[test]
+    fn sftp_drop_and_transfer_helpers_follow_active_locale() {
+        use crate::i18n::{LanguagePreference, apply_locale, t};
+        use crate::sftp::{TransferDirection, TransferItem, TransferStatus};
+        use cpui::{App, Context, Offscreen, Theme};
+
+        let _reset = LocaleGuard;
+
+        // Drag-and-drop banner labels + upload summary notices in English.
+        apply_locale(LanguagePreference::En);
+        let sub = UploadDropTarget::Subdir {
+            dir_name: "deploy".to_string(),
+            remote_dir: "/srv/deploy".to_string(),
+        };
+        assert_eq!(sub.banner_label(), "Drop to upload into deploy/");
+        let cur = UploadDropTarget::CurrentDir {
+            remote_dir: "/srv".to_string(),
+        };
+        assert_eq!(cur.banner_label(), "Drop to upload into /srv");
+        let summary = drag::QueuedUploadSummary {
+            file_count: 2,
+            dir_count: 1,
+            skipped_count: 0,
+            remote_dir: "/home/dev".to_string(),
+            refresh_after: true,
+        };
+        assert_eq!(
+            summary.notice_message().as_deref(),
+            Some("Uploading 2 files and 1 folder to /home/dev")
+        );
+
+        // Same helpers in Simplified Chinese.
+        apply_locale(LanguagePreference::ZhCn);
+        assert_eq!(sub.banner_label(), "拖放到此处以上传到 deploy/");
+        assert_eq!(cur.banner_label(), "拖放到此处以上传到 /srv");
+        assert_eq!(
+            summary.notice_message().as_deref(),
+            Some("正在上传 2 个文件和 1 个文件夹到 /home/dev")
+        );
+        assert_eq!(
+            drag::QueuedUploadSummary {
+                skipped_count: 1,
+                remote_dir: "/tmp".to_string(),
+                ..Default::default()
+            }
+            .notice_message()
+            .as_deref(),
+            Some("已跳过 1 个无法读取的项目")
+        );
+
+        // The transfer queue panel renders localized header/status labels.
+        struct TransferHarness {
+            state: PaneSftpState,
+        }
+        impl App for TransferHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().w(SFTP_SIDEBAR_WIDTH).h_fill().children(|ui| {
+                    transfers::render_transfers(ui, &mut self.state);
+                });
+            }
+        }
+        let mut harness = TransferHarness {
+            state: PaneSftpState {
+                transfers: vec![
+                    TransferItem {
+                        id: 1,
+                        direction: TransferDirection::Upload,
+                        file_name: "a.bin".to_string(),
+                        local_path: PathBuf::from("a.bin"),
+                        remote_path: "/tmp/a.bin".to_string(),
+                        bytes_done: 10,
+                        total_bytes: Some(10),
+                        status: TransferStatus::Completed,
+                    },
+                    TransferItem {
+                        id: 2,
+                        direction: TransferDirection::Download,
+                        file_name: "b.bin".to_string(),
+                        local_path: PathBuf::from("b.bin"),
+                        remote_path: "/tmp/b.bin".to_string(),
+                        bytes_done: 5,
+                        total_bytes: Some(10),
+                        status: TransferStatus::Cancelled,
+                    },
+                ],
+                ..PaneSftpState::default()
+            },
+        };
+        let mut target = Offscreen::new(SFTP_SIDEBAR_WIDTH, 400.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut harness);
+        ctx.frame(&mut target, &mut harness);
+        let tree = ctx.accessibility();
+        let text: String = tree
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| [node.label(), node.value()].into_iter().flatten())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(&t!("sftp.transfers.header", count = 2).to_string()),
+            "expected localized transfer header in accessibility tree, got: {text}"
+        );
+        assert!(
+            text.contains(&t!("sftp.transfers.cancelled").to_string()),
+            "expected localized Cancelled status, got: {text}"
+        );
+        assert!(
+            text.contains(&t!("sftp.transfers.done", bytes = "10 B").to_string()),
+            "expected localized completed status, got: {text}"
+        );
+    }
+
+    #[test]
+    fn sftp_sidebar_and_dialogs_render_localized_text_in_both_locales() {
+        use crate::i18n::{LanguagePreference, apply_locale, t};
+        use cpui::{App, Context, Offscreen, Theme};
+
+        let _reset = LocaleGuard;
+
+        struct SidebarHarness {
+            state: PaneSftpState,
+            ssh_connected: bool,
+            mode: SidebarMode,
+            open_dialog: Option<&'static str>,
+        }
+        #[derive(Clone, Copy)]
+        enum SidebarMode {
+            /// Full `render_sftp_sidebar` (used for header and disconnected states).
+            Sidebar,
+            /// Browser chrome that normally renders only when an SFTP client exists
+            /// (path bar, sort bar, banners, transfer panel) plus the dialogs.
+            BrowserChrome,
+        }
+        impl App for SidebarHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                match self.mode {
+                    SidebarMode::Sidebar => {
+                        let _ = render_sftp_sidebar(ui, &mut self.state, self.ssh_connected, false);
+                    }
+                    SidebarMode::BrowserChrome => {
+                        ui.column().w(SFTP_SIDEBAR_WIDTH).h_fill().children(|ui| {
+                            browser::render_path_bar(ui, &mut self.state);
+                            browser::render_breadcrumbs(ui, &mut self.state);
+                            let mut action = None;
+                            browser::render_banners(ui, &mut self.state, &mut action);
+                            browser::render_sort_bar(ui, &mut self.state);
+                            browser::render_file_list(ui, &mut self.state, None, &mut action);
+                            transfers::render_transfers(ui, &mut self.state);
+                        });
+                        if let Some(key) = self.open_dialog {
+                            ui.open_dialog(key);
+                        }
+                        dialogs::render_dialogs(ui, &mut self.state);
+                    }
+                }
+            }
+        }
+
+        let render_text = |mode: SidebarMode,
+                           ssh_connected: bool,
+                           open_dialog: Option<&'static str>,
+                           mutate: &dyn Fn(&mut PaneSftpState)|
+         -> String {
+            let mut state = PaneSftpState {
+                current_dir: "/home/dev".to_string(),
+                path_input: "/home/dev".to_string(),
+                entries: vec![SftpEntry {
+                    name: "src".to_string(),
+                    full_path: "/home/dev/src".to_string(),
+                    kind: SftpEntryKind::Dir,
+                    size: 4096,
+                    mtime: Some(1_700_000_000),
+                    permissions: Some(0o040755),
+                }],
+                ..PaneSftpState::default()
+            };
+            mutate(&mut state);
+            let mut harness = SidebarHarness {
+                state,
+                ssh_connected,
+                mode,
+                open_dialog,
+            };
+            let mut target = Offscreen::new(SFTP_SIDEBAR_WIDTH, 640.0, 1.0).expect("offscreen");
+            let mut ctx = Context::new(Theme::dark());
+            ctx.frame(&mut target, &mut harness);
+            ctx.frame(&mut target, &mut harness);
+            let tree = ctx.accessibility();
+            tree.nodes
+                .iter()
+                .flat_map(|(_, node)| {
+                    [
+                        node.label(),
+                        node.value(),
+                        node.description(),
+                        node.placeholder(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let no_mutation = |_: &mut PaneSftpState| {};
+
+        for pref in [LanguagePreference::En, LanguagePreference::ZhCn] {
+            apply_locale(pref);
+
+            // Header tooltips and title from the full sidebar render (client not connected,
+            // but the header is always rendered).
+            let header_text = render_text(SidebarMode::Sidebar, true, None, &no_mutation);
+            for needle in [
+                t!("sftp.title"),
+                t!("sftp.tools.cd_terminal"),
+                t!("sftp.tools.upload_file"),
+                t!("sftp.tools.new_folder"),
+                t!("sftp.tools.refresh"),
+                t!("sftp.tools.show_hidden"),
+                t!("sftp.tools.close"),
+                t!("sftp.status.not_connected"),
+                t!("sftp.status.connect"),
+            ] {
+                assert!(
+                    header_text.contains(&*needle),
+                    "{pref:?}: expected rendered sidebar text {needle:?} in accessibility tree:\n{header_text}"
+                );
+            }
+
+            // Path bar, sort bar and file list chrome.
+            let browser_text = render_text(SidebarMode::BrowserChrome, true, None, &no_mutation);
+            for needle in [
+                t!("sftp.path.parent"),
+                t!("sftp.sort.name"),
+                t!("sftp.sort.size"),
+                t!("sftp.sort.modified"),
+                t!("sftp.row.rename"),
+                t!("sftp.row.delete"),
+            ] {
+                assert!(
+                    browser_text.contains(&*needle),
+                    "{pref:?}: expected rendered browser text {needle:?} in accessibility tree:\n{browser_text}"
+                );
+            }
+
+            // Placeholder shows when the path input is empty.
+            let empty_input_text = render_text(SidebarMode::BrowserChrome, true, None, &|state| {
+                state.path_input.clear();
+            });
+            let placeholder = t!("sftp.path.placeholder");
+            assert!(
+                empty_input_text.contains(&*placeholder),
+                "{pref:?}: expected localized path placeholder {placeholder:?}, got:\n{empty_input_text}"
+            );
+
+            // Waiting-for-SSH notice.
+            let waiting = render_text(SidebarMode::Sidebar, false, None, &no_mutation);
+            assert!(
+                waiting.contains(&*t!("sftp.status.waiting_for_ssh")),
+                "{pref:?}: expected waiting-for-SSH notice, got:\n{waiting}"
+            );
+
+            // New-folder dialog.
+            let mkdir_text = render_text(
+                SidebarMode::BrowserChrome,
+                true,
+                Some("sftp-mkdir"),
+                &|state| {
+                    state.mkdir_name = Some(String::new());
+                },
+            );
+            for needle in [
+                t!("sftp.dialogs.mkdir.title"),
+                t!("sftp.dialogs.mkdir.placeholder"),
+                t!("sftp.dialogs.mkdir.create"),
+                t!("sftp.dialogs.mkdir.location", dir = "/home/dev"),
+            ] {
+                assert!(
+                    mkdir_text.contains(&*needle),
+                    "{pref:?}: expected localized mkdir dialog text {needle:?}, got:\n{mkdir_text}"
+                );
+            }
+
+            // Rename dialog (empty new name so the placeholder renders).
+            let rename_text = render_text(
+                SidebarMode::BrowserChrome,
+                true,
+                Some("sftp-rename"),
+                &|state| {
+                    state.rename_target = Some(("/home/dev/src".to_string(), String::new()));
+                },
+            );
+            for needle in [
+                t!("sftp.dialogs.rename.title"),
+                t!("sftp.dialogs.rename.placeholder"),
+                t!("sftp.dialogs.rename.confirm"),
+            ] {
+                assert!(
+                    rename_text.contains(&*needle),
+                    "{pref:?}: expected localized rename dialog text {needle:?}, got:\n{rename_text}"
+                );
+            }
+
+            // Delete dialog (folder variant).
+            let delete_text = render_text(
+                SidebarMode::BrowserChrome,
+                true,
+                Some("sftp-delete"),
+                &|state| {
+                    state.delete_target = Some(SftpEntry {
+                        name: "src".to_string(),
+                        full_path: "/home/dev/src".to_string(),
+                        kind: SftpEntryKind::Dir,
+                        size: 4096,
+                        mtime: None,
+                        permissions: None,
+                    });
+                },
+            );
+            for needle in [
+                t!("sftp.dialogs.delete.title_folder"),
+                t!(
+                    "sftp.dialogs.delete.confirm_message",
+                    path = "/home/dev/src"
+                ),
+            ] {
+                assert!(
+                    delete_text.contains(&*needle),
+                    "{pref:?}: expected localized delete dialog text {needle:?}, got:\n{delete_text}"
+                );
+            }
+        }
     }
 }

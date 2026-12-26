@@ -2,6 +2,7 @@
 
 use cpui::Ui;
 
+use crate::i18n::t;
 use crate::tabs::TabId;
 
 pub const RENAME_TAB_DIALOG_KEY: &str = "rename-tab";
@@ -30,12 +31,12 @@ pub fn render_rename_tab_dialog(
     let mut decision = None;
 
     ui.dialog(RENAME_TAB_DIALOG_KEY)
-        .title("Rename Tab")
+        .title(t!("titlebar.rename_dialog.title"))
         .children(|ui| {
             ui.column().w_fill().gap(10).children(|ui| {
                 let input = ui
                     .text_input(&mut state.title)
-                    .placeholder("Tab title")
+                    .placeholder(t!("titlebar.rename_dialog.placeholder"))
                     .autofocus()
                     .clearable()
                     .w_fill()
@@ -49,7 +50,7 @@ pub fn render_rename_tab_dialog(
                     state.select_all_pending = false;
                 }
 
-                ui.text("Leave empty to restore the automatic terminal title.")
+                ui.text(t!("titlebar.rename_dialog.hint"))
                     .text_size(12)
                     .muted();
 
@@ -59,16 +60,17 @@ pub fn render_rename_tab_dialog(
                     .items_center()
                     .pt(4)
                     .children(|ui| {
-                        if state.has_custom_title && ui.button("Reset").ghost().clicked() {
+                        if state.has_custom_title && ui.button(t!("common.reset")).ghost().clicked()
+                        {
                             decision = Some(RenameTabDecision::Save(None));
                             ui.close_dialog(RENAME_TAB_DIALOG_KEY);
                         }
                         ui.spacer();
-                        if ui.button("Cancel").outline().clicked() {
+                        if ui.button(t!("common.cancel")).outline().clicked() {
                             decision = Some(RenameTabDecision::Cancel);
                             ui.close_dialog(RENAME_TAB_DIALOG_KEY);
                         }
-                        if ui.button("Save").primary().clicked() || input.submitted() {
+                        if ui.button(t!("common.save")).primary().clicked() || input.submitted() {
                             decision = Some(RenameTabDecision::Save(Some(state.title.clone())));
                             ui.close_dialog(RENAME_TAB_DIALOG_KEY);
                         }

@@ -3,6 +3,7 @@
 //! Detects the shells available on the current machine in priority order so
 //! the app can populate its shell picker and pick a sensible default.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 /// A description of a shell that can be launched in a terminal session.
@@ -28,6 +29,15 @@ impl ShellProfile {
             program: program.into(),
             args: args.iter().map(|s| s.to_string()).collect(),
             cwd: None,
+        }
+    }
+
+    /// Localized display name for this shell profile, updating live when the UI locale changes.
+    pub fn display_name(&self) -> Cow<'_, str> {
+        if self.id == "cmd" && self.name == "Command Prompt" {
+            crate::i18n::t!("shells.cmd")
+        } else {
+            Cow::Borrowed(&self.name)
         }
     }
 }

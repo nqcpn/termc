@@ -14,6 +14,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use cpui::{CursorIcon, Font, Frame, Key, KeyCode, Rect, Response, Shortcut, Sizing, Ui};
 
+use crate::i18n::t;
 use crate::settings::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use crate::terminal::input::{
     MouseButton, MouseEvent, MouseEventKind, MouseModifiers, MouseWheel, encode_mouse_event,
@@ -768,7 +769,7 @@ impl TermcApp {
             .window
             .spawn_error
             .clone()
-            .unwrap_or_else(|| "No active terminal session.".to_string());
+            .unwrap_or_else(|| t!("app.viewport.no_active_session").into_owned());
         let mut retry = false;
         ui.column()
             .fill()
@@ -776,9 +777,13 @@ impl TermcApp {
             .p(24)
             .gap(12)
             .children(|ui| {
-                ui.heading("Failed to start local shell");
+                ui.heading(t!("app.viewport.shell_start_failed"));
                 ui.text(&err_msg).muted();
-                if ui.button("Launch Default Shell").primary().clicked() {
+                if ui
+                    .button(t!("app.viewport.launch_default_shell"))
+                    .primary()
+                    .clicked()
+                {
                     retry = true;
                 }
             });
@@ -1503,5 +1508,38 @@ mod tests {
         );
         assert!(off_out.events.is_empty());
         assert_eq!(tracker.pressed_button, None);
+    }
+
+    #[test]
+    fn empty_viewport_strings_translate_in_english_and_chinese() {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = crate::i18n::apply_locale(crate::i18n::LanguagePreference::Auto);
+            }
+        }
+        let _guard = Guard;
+
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::En);
+        assert_eq!(
+            t!("app.viewport.no_active_session"),
+            "No active terminal session."
+        );
+        assert_eq!(
+            t!("app.viewport.shell_start_failed"),
+            "Failed to start local shell"
+        );
+        assert_eq!(
+            t!("app.viewport.launch_default_shell"),
+            "Launch Default Shell"
+        );
+
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::ZhCn);
+        assert_eq!(
+            t!("app.viewport.no_active_session"),
+            "当前没有活动终端会话。"
+        );
+        assert_eq!(t!("app.viewport.shell_start_failed"), "无法启动本地 Shell");
+        assert_eq!(t!("app.viewport.launch_default_shell"), "启动默认 Shell");
     }
 }

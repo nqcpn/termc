@@ -2,6 +2,7 @@
 
 use cpui::Ui;
 
+use crate::i18n::t;
 use crate::sftp::{SftpEntry, SftpEntryKind};
 
 use super::PaneSftpState;
@@ -38,24 +39,31 @@ fn render_mkdir_dialog(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
     let mut keep_open = true;
 
     ui.dialog(MKDIR_DIALOG_KEY)
-        .title("New Remote Folder")
+        .title(t!("sftp.dialogs.mkdir.title"))
         .children(|ui| {
             ui.column().w_fill().gap(10).children(|ui| {
-                ui.text(format_args!("In {}", state.current_dir))
-                    .mono()
-                    .text_size(11)
-                    .muted();
+                ui.text(t!(
+                    "sftp.dialogs.mkdir.location",
+                    dir = state.current_dir.as_str()
+                ))
+                .mono()
+                .text_size(11)
+                .muted();
                 let input = ui
                     .text_input(&mut name)
-                    .placeholder("Folder name")
+                    .placeholder(t!("sftp.dialogs.mkdir.placeholder"))
                     .w_fill()
                     .response();
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui.button("Cancel").outline().clicked() {
+                    if ui.button(t!("common.cancel")).outline().clicked() {
                         keep_open = false;
                         ui.close_dialog(MKDIR_DIALOG_KEY);
                     }
-                    let create = ui.button("Create").primary().clicked() || input.submitted();
+                    let create = ui
+                        .button(t!("sftp.dialogs.mkdir.create"))
+                        .primary()
+                        .clicked()
+                        || input.submitted();
                     if create {
                         let trimmed = name.trim().to_string();
                         if !trimmed.is_empty()
@@ -85,21 +93,25 @@ fn render_rename_dialog(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
     let mut keep_open = true;
 
     ui.dialog(RENAME_DIALOG_KEY)
-        .title("Rename Remote Entry")
+        .title(t!("sftp.dialogs.rename.title"))
         .children(|ui| {
             ui.column().w_fill().gap(10).children(|ui| {
                 ui.text(&old_path).mono().text_size(11).muted();
                 let input = ui
                     .text_input(&mut new_name)
-                    .placeholder("New name")
+                    .placeholder(t!("sftp.dialogs.rename.placeholder"))
                     .w_fill()
                     .response();
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui.button("Cancel").outline().clicked() {
+                    if ui.button(t!("common.cancel")).outline().clicked() {
                         keep_open = false;
                         ui.close_dialog(RENAME_DIALOG_KEY);
                     }
-                    let confirm = ui.button("Rename").primary().clicked() || input.submitted();
+                    let confirm = ui
+                        .button(t!("sftp.dialogs.rename.confirm"))
+                        .primary()
+                        .clicked()
+                        || input.submitted();
                     if confirm {
                         let trimmed = new_name.trim().to_string();
                         if !trimmed.is_empty()
@@ -127,40 +139,38 @@ fn render_delete_dialog(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
         return;
     };
     let mut keep_open = true;
-    let kind_str = if entry.kind == SftpEntryKind::Dir {
-        "folder"
+    let title = if entry.kind == SftpEntryKind::Dir {
+        t!("sftp.dialogs.delete.title_folder")
     } else {
-        "file"
+        t!("sftp.dialogs.delete.title_file")
     };
 
-    ui.dialog(DELETE_DIALOG_KEY)
-        .title(format!("Delete {kind_str}?"))
-        .children(|ui| {
-            ui.column().w_fill().gap(10).children(|ui| {
-                ui.text(format_args!(
-                    "Permanently delete '{}' on the remote server?",
-                    entry.full_path
-                ))
-                .text_size(13);
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui.button("Cancel").outline().clicked() {
-                        keep_open = false;
-                        ui.close_dialog(DELETE_DIALOG_KEY);
+    ui.dialog(DELETE_DIALOG_KEY).title(&title).children(|ui| {
+        ui.column().w_fill().gap(10).children(|ui| {
+            ui.text(t!(
+                "sftp.dialogs.delete.confirm_message",
+                path = entry.full_path.as_str()
+            ))
+            .text_size(13);
+            ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                if ui.button(t!("common.cancel")).outline().clicked() {
+                    keep_open = false;
+                    ui.close_dialog(DELETE_DIALOG_KEY);
+                }
+                if ui.button(t!("common.delete")).danger().clicked() {
+                    if let Some(client) = &state.client {
+                        client.delete(
+                            state.current_dir.clone(),
+                            entry.full_path.clone(),
+                            entry.kind == SftpEntryKind::Dir,
+                        );
                     }
-                    if ui.button("Delete").danger().clicked() {
-                        if let Some(client) = &state.client {
-                            client.delete(
-                                state.current_dir.clone(),
-                                entry.full_path.clone(),
-                                entry.kind == SftpEntryKind::Dir,
-                            );
-                        }
-                        keep_open = false;
-                        ui.close_dialog(DELETE_DIALOG_KEY);
-                    }
-                });
+                    keep_open = false;
+                    ui.close_dialog(DELETE_DIALOG_KEY);
+                }
             });
         });
+    });
 
     if ui.dialog_dismissed(DELETE_DIALOG_KEY) {
         keep_open = false;

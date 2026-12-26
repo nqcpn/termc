@@ -11,6 +11,8 @@ use russh_sftp::protocol::{FileType, OpenFlags};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
 
+use crate::i18n::t;
+
 use super::client::{SftpShared, load_dir_into};
 use super::drag_drop::collect_local_dir_plan;
 use super::join_remote_path;
@@ -101,25 +103,27 @@ pub(super) async fn download_task(
         && !parent.as_os_str().is_empty()
         && let Err(err) = tokio::fs::create_dir_all(parent).await
     {
-        emitter.finish(TransferStatus::Failed(format!(
-            "Could not create local directory: {err}"
-        )));
+        emitter.finish(TransferStatus::Failed(
+            t!("sftp.errors.create_local_dir_failed", err = err).into_owned(),
+        ));
         return;
     }
 
     let mut remote = match session.open(remote_path.as_str()).await {
         Ok(file) => file,
         Err(err) => {
-            emitter.finish(TransferStatus::Failed(format!("Remote open failed: {err}")));
+            emitter.finish(TransferStatus::Failed(
+                t!("sftp.errors.remote_open_failed", err = err).into_owned(),
+            ));
             return;
         }
     };
     let mut local = match tokio::fs::File::create(&local_path).await {
         Ok(file) => file,
         Err(err) => {
-            emitter.finish(TransferStatus::Failed(format!(
-                "Local create failed: {err}"
-            )));
+            emitter.finish(TransferStatus::Failed(
+                t!("sftp.errors.local_create_failed", err = err).into_owned(),
+            ));
             return;
         }
     };
@@ -139,14 +143,18 @@ pub(super) async fn download_task(
             Err(err) => {
                 drop(local);
                 let _ = tokio::fs::remove_file(&local_path).await;
-                emitter.finish(TransferStatus::Failed(format!("Read failed: {err}")));
+                emitter.finish(TransferStatus::Failed(
+                    t!("sftp.errors.read_failed", err = err).into_owned(),
+                ));
                 return;
             }
         };
         if let Err(err) = local.write_all(&buf[..n]).await {
             drop(local);
             let _ = tokio::fs::remove_file(&local_path).await;
-            emitter.finish(TransferStatus::Failed(format!("Write failed: {err}")));
+            emitter.finish(TransferStatus::Failed(
+                t!("sftp.errors.write_failed", err = err).into_owned(),
+            ));
             return;
         }
         done += n as u64;
@@ -154,7 +162,9 @@ pub(super) async fn download_task(
     }
 
     if let Err(err) = local.flush().await {
-        emitter.finish(TransferStatus::Failed(format!("Flush failed: {err}")));
+        emitter.finish(TransferStatus::Failed(
+            t!("sftp.errors.flush_failed", err = err).into_owned(),
+        ));
         return;
     }
     drop(local);
@@ -201,7 +211,9 @@ pub(super) async fn upload_task(
     let mut local = match tokio::fs::File::open(&local_path).await {
         Ok(file) => file,
         Err(err) => {
-            emitter.finish(TransferStatus::Failed(format!("Local open failed: {err}")));
+            emitter.finish(TransferStatus::Failed(
+                t!("sftp.errors.local_open_failed", err = err).into_owned(),
+            ));
             return;
         }
     };
@@ -214,7 +226,9 @@ pub(super) async fn upload_task(
     {
         Ok(file) => file,
         Err(err) => {
-            emitter.finish(TransferStatus::Failed(format!("Remote open failed: {err}")));
+            emitter.finish(TransferStatus::Failed(
+                t!("sftp.errors.remote_open_failed", err = err).into_owned(),
+            ));
             return;
         }
     };
@@ -232,12 +246,16 @@ pub(super) async fn upload_task(
             Ok(n) => n,
             Err(err) => {
                 drop(remote);
-                emitter.finish(TransferStatus::Failed(format!("Read failed: {err}")));
+                emitter.finish(TransferStatus::Failed(
+                    t!("sftp.errors.read_failed", err = err).into_owned(),
+                ));
                 return;
             }
         };
         if let Err(err) = remote.write_all(&buf[..n]).await {
-            emitter.finish(TransferStatus::Failed(format!("Write failed: {err}")));
+            emitter.finish(TransferStatus::Failed(
+                t!("sftp.errors.write_failed", err = err).into_owned(),
+            ));
             return;
         }
         done += n as u64;
@@ -245,14 +263,16 @@ pub(super) async fn upload_task(
     }
 
     if let Err(err) = remote.close().await {
-        emitter.finish(TransferStatus::Failed(format!("Close failed: {err}")));
+        emitter.finish(TransferStatus::Failed(
+            t!("sftp.errors.close_failed", err = err).into_owned(),
+        ));
         return;
     }
     emitter.update(done, true);
     emitter.finish(TransferStatus::Completed);
     shared.emit(SftpEvent::MutationDone {
         reload_dir: remote_dir.clone(),
-        message: format!("Uploaded {file_name}"),
+        message: t!("sftp.notices.uploaded_file", name = file_name.as_str()).into_owned(),
     });
     if refresh_after {
         load_dir_into(&session, &remote_dir, &shared).await;
@@ -279,15 +299,15 @@ pub(super) async fn upload_dir_task(
     {
         Ok(Ok(plan)) => plan,
         Ok(Err(err)) => {
-            shared.emit(SftpEvent::Error(format!(
-                "Failed to scan local folder: {err}"
-            )));
+            shared.emit(SftpEvent::Error(
+                t!("sftp.errors.scan_local_folder_failed", err = err).into_owned(),
+            ));
             return;
         }
         Err(err) => {
-            shared.emit(SftpEvent::Error(format!(
-                "Local folder scan task failed: {err}"
-            )));
+            shared.emit(SftpEvent::Error(
+                t!("sftp.errors.scan_local_folder_task_failed", err = err).into_owned(),
+            ));
             return;
         }
     };
@@ -315,9 +335,14 @@ pub(super) async fn upload_dir_task(
                 .await
                 .is_ok_and(|meta| meta.is_dir());
             if !already_dir {
-                shared.emit(SftpEvent::Error(format!(
-                    "Failed to create remote folder {target}: {err}"
-                )));
+                shared.emit(SftpEvent::Error(
+                    t!(
+                        "sftp.errors.create_remote_folder_failed",
+                        path = target.as_str(),
+                        err = err
+                    )
+                    .into_owned(),
+                ));
                 return;
             }
         }
@@ -330,7 +355,11 @@ pub(super) async fn upload_dir_task(
     if plan.files.is_empty() {
         shared.emit(SftpEvent::MutationDone {
             reload_dir: remote_dir.clone(),
-            message: format!("Uploaded folder {}", plan.root_name),
+            message: t!(
+                "sftp.notices.uploaded_folder",
+                name = plan.root_name.as_str()
+            )
+            .into_owned(),
         });
         if refresh_after && !shared.is_closed() {
             load_dir_into(&session, &remote_dir, &shared).await;
@@ -435,7 +464,7 @@ pub(super) async fn stream_download_task(
     let mut remote = match session.open(remote_path.as_str()).await {
         Ok(file) => file,
         Err(err) => {
-            let msg = format!("Remote open failed: {err}");
+            let msg = t!("sftp.errors.remote_open_failed", err = err).into_owned();
             let _ = chunk_tx.send(StreamChunk::Error(msg.clone())).await;
             emitter.finish(TransferStatus::Failed(msg));
             return;
@@ -455,7 +484,7 @@ pub(super) async fn stream_download_task(
             Ok(0) => break,
             Ok(n) => n,
             Err(err) => {
-                let msg = format!("Read failed: {err}");
+                let msg = t!("sftp.errors.read_failed", err = err).into_owned();
                 let _ = chunk_tx.send(StreamChunk::Error(msg.clone())).await;
                 let _ = remote.close().await;
                 emitter.finish(TransferStatus::Failed(msg));

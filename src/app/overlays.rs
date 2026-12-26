@@ -3,6 +3,7 @@
 
 use cpui::{Key, KeyCode, Shortcut, Ui};
 
+use crate::i18n::t;
 use crate::profile::{SshImportReport, SshProfile, load_default_ssh_config};
 use crate::settings::AppSettings;
 use crate::tabs::{PaneId, TabColor, TabGroupId, TabId};
@@ -201,9 +202,9 @@ impl TermcApp {
         if let Err(err) = self.services.settings_store.update(mutate) {
             log::warn!("Failed to save settings: {err}");
             self.window.notifications.error(
-                "Settings Save Failed",
+                t!("app.notifications.settings_save_failed"),
                 err,
-                Some("Settings".to_string()),
+                Some(t!("settings.title").into_owned()),
             );
         }
         self.services.sync_default_shell();
@@ -247,21 +248,23 @@ impl TermcApp {
                 }
                 if let Some(err) = save_err.as_deref() {
                     self.window.notifications.warning(
-                        "SSH Config Import",
-                        format!(
-                            "Imported {} profile(s), but save failed: {err}",
-                            report.imported
+                        t!("app.notifications.ssh_import_title"),
+                        t!(
+                            "app.notifications.ssh_import_save_failed",
+                            count = report.imported,
+                            err = err
                         ),
-                        Some("SSH Profiles".to_string()),
+                        Some(t!("app.sources.ssh_profiles").into_owned()),
                     );
                 } else if report.imported > 0 {
                     self.window.notifications.info(
-                        "SSH Config Imported",
-                        format!(
-                            "Imported {} new profile(s) from ~/.ssh/config ({} skipped).",
-                            report.imported, report.skipped
+                        t!("app.notifications.ssh_imported_title"),
+                        t!(
+                            "app.notifications.ssh_imported_body",
+                            imported = report.imported,
+                            skipped = report.skipped
                         ),
-                        Some("SSH Profiles".to_string()),
+                        Some(t!("app.sources.ssh_profiles").into_owned()),
                     );
                 }
                 self.window.overlays.profile_panel.notice =
@@ -269,13 +272,13 @@ impl TermcApp {
             }
             Err(err) => {
                 self.window.notifications.error(
-                    "SSH Config Import Failed",
+                    t!("app.notifications.ssh_import_failed"),
                     err.clone(),
-                    Some("SSH Profiles".to_string()),
+                    Some(t!("app.sources.ssh_profiles").into_owned()),
                 );
-                self.window.overlays.profile_panel.notice = Some(ProfileNotice::error(format!(
-                    "Failed to import ~/.ssh/config: {err}"
-                )));
+                self.window.overlays.profile_panel.notice = Some(ProfileNotice::error(
+                    t!("app.notices.ssh_import_failed", err = err).into_owned(),
+                ));
             }
         }
     }
@@ -311,6 +314,12 @@ impl TermcApp {
                     } else {
                         self.window.overlays.settings.last_non_profiles_category = category;
                     }
+                }
+                SettingsAction::SetLanguage(pref) => {
+                    self.update_settings(|s| s.language = pref);
+                    let resolved = crate::i18n::apply_locale(pref);
+                    ui.set_locale(resolved.to_cpui_locale());
+                    ui.waker().wake();
                 }
                 SettingsAction::SetDefaultVerticalTabs(vertical) => {
                     self.update_settings(|s| s.default_vertical_tabs = vertical);
@@ -450,22 +459,23 @@ impl TermcApp {
                 let id = self.services.profile_store.upsert(profile);
                 let mut notices = Vec::new();
                 if let Err(err) = self.services.profile_store.save() {
-                    notices.push(format!("Save failed: {err}"));
+                    notices.push(t!("app.notices.save_failed", err = err).into_owned());
                 }
                 if let Some(secret_val) = secret
                     && let Err(err) = self.services.credentials.set_secret(&id, &secret_val)
                 {
-                    notices.push(format!("Credential Manager error: {err}"));
+                    notices
+                        .push(t!("app.notices.credential_manager_error", err = err).into_owned());
                 }
                 if !notices.is_empty() {
                     self.window.notifications.warning(
-                        "Profile Save Warning",
+                        t!("app.notifications.profile_save_warning"),
                         notices.join(" · "),
                         Some(profile_name),
                     );
                 }
                 self.window.overlays.profile_panel.notice = if notices.is_empty() {
-                    Some(ProfileNotice::success("Profile saved."))
+                    Some(ProfileNotice::success(t!("app.notices.profile_saved")))
                 } else {
                     Some(ProfileNotice::warning(notices.join(" · ")))
                 };
@@ -475,15 +485,16 @@ impl TermcApp {
                 let _ = self.services.credentials.delete_secret(&id);
                 if let Err(err) = self.services.profile_store.save() {
                     self.window.notifications.error(
-                        "Profile Delete Failed",
+                        t!("app.notifications.profile_delete_failed"),
                         err.clone(),
-                        Some("SSH Profiles".to_string()),
+                        Some(t!("app.sources.ssh_profiles").into_owned()),
                     );
-                    self.window.overlays.profile_panel.notice =
-                        Some(ProfileNotice::error(format!("Failed to save: {err}")));
+                    self.window.overlays.profile_panel.notice = Some(ProfileNotice::error(
+                        t!("app.notices.profile_delete_save_failed", err = err).into_owned(),
+                    ));
                 } else {
                     self.window.overlays.profile_panel.notice =
-                        Some(ProfileNotice::info("Profile deleted."));
+                        Some(ProfileNotice::info(t!("app.notices.profile_deleted")));
                 }
             }
             ProfilePanelAction::ImportSshConfig => {
@@ -543,7 +554,7 @@ impl TermcApp {
                     {
                         log::warn!("Failed to save secret to Credential Manager: {err}");
                         self.window.notifications.warning(
-                            "Credential Save Failed",
+                            t!("app.notifications.credential_save_failed"),
                             err,
                             Some(state.profile.name.clone()),
                         );
@@ -614,26 +625,39 @@ impl TermcApp {
 
 fn format_ssh_import_notice(report: SshImportReport, save_err: Option<&str>) -> ProfileNotice {
     if report.parsed == 0 {
-        ProfileNotice::info(
-            "No concrete host entries found in ~/.ssh/config (parsed 0, imported 0, skipped 0).",
-        )
+        ProfileNotice::info(t!("app.notices.ssh_import_empty"))
     } else if report.imported > 0 {
         if let Some(err) = save_err {
-            ProfileNotice::warning(format!(
-                "~/.ssh/config: parsed {}, imported {} new, skipped {}, but save failed: {err}",
-                report.parsed, report.imported, report.skipped
-            ))
+            ProfileNotice::warning(
+                t!(
+                    "app.notices.ssh_import_partial",
+                    parsed = report.parsed,
+                    imported = report.imported,
+                    skipped = report.skipped,
+                    err = err
+                )
+                .into_owned(),
+            )
         } else {
-            ProfileNotice::success(format!(
-                "~/.ssh/config: parsed {}, imported {} new, skipped {}.",
-                report.parsed, report.imported, report.skipped
-            ))
+            ProfileNotice::success(
+                t!(
+                    "app.notices.ssh_import_success",
+                    parsed = report.parsed,
+                    imported = report.imported,
+                    skipped = report.skipped
+                )
+                .into_owned(),
+            )
         }
     } else {
-        ProfileNotice::info(format!(
-            "~/.ssh/config up to date: parsed {}, imported 0 new, skipped {}.",
-            report.parsed, report.skipped
-        ))
+        ProfileNotice::info(
+            t!(
+                "app.notices.ssh_import_up_to_date",
+                parsed = report.parsed,
+                skipped = report.skipped
+            )
+            .into_owned(),
+        )
     }
 }
 
@@ -797,5 +821,62 @@ mod tests {
 
         app.window.tabs.close_all();
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn app_import_and_profile_notices_translate_to_chinese() {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = crate::i18n::apply_locale(crate::i18n::LanguagePreference::Auto);
+            }
+        }
+        let _guard = Guard;
+
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::ZhCn);
+        let empty = format_ssh_import_notice(
+            SshImportReport {
+                parsed: 0,
+                imported: 0,
+                skipped: 0,
+            },
+            None,
+        );
+        assert!(empty.message.contains("未找到具体主机条目"));
+
+        let added = format_ssh_import_notice(
+            SshImportReport {
+                parsed: 4,
+                imported: 3,
+                skipped: 1,
+            },
+            None,
+        );
+        assert!(added.message.contains("已解析 4"));
+        assert!(added.message.contains("新导入 3"));
+        assert!(added.message.contains("已跳过 1"));
+
+        let mut app = TermcApp::new();
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::ZhCn);
+        app.apply_ssh_import_result(Err("permission denied".to_string()));
+        assert_eq!(
+            app.window.notifications.items()[0].title,
+            "SSH 配置导入失败"
+        );
+        assert_eq!(
+            app.window.notifications.items()[0].message,
+            "permission denied"
+        );
+        assert!(
+            app.window
+                .overlays
+                .profile_panel
+                .notice
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("permission denied")
+        );
+        app.window.tabs.close_all();
     }
 }

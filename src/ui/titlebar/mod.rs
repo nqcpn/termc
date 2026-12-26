@@ -27,10 +27,31 @@ pub use vertical_rail::{
 
 use cpui::{Color, Font, IconName, Rect, Scrollbar, Sizing, Ui, Window};
 
+use crate::i18n::t;
 use crate::profile::SshProfile;
 use crate::session::ShellProfile;
 use crate::tabs::{TabColor, TabGroupId, TabId};
 use crate::ui::ChromeColors;
+
+/// Localized display name for one of the eight tab/group palette colors.
+///
+/// Falls back to [`TabColor::label`] when a locale is missing a color key.
+pub(crate) fn tab_color_label(color: TabColor) -> std::borrow::Cow<'static, str> {
+    let key = match color {
+        TabColor::Blue => "titlebar.colors.blue",
+        TabColor::Cyan => "titlebar.colors.cyan",
+        TabColor::Green => "titlebar.colors.green",
+        TabColor::Yellow => "titlebar.colors.yellow",
+        TabColor::Orange => "titlebar.colors.orange",
+        TabColor::Red => "titlebar.colors.red",
+        TabColor::Purple => "titlebar.colors.purple",
+        TabColor::Pink => "titlebar.colors.pink",
+    };
+    match t!(key) {
+        translated if translated == key => std::borrow::Cow::Borrowed(color.label()),
+        translated => translated,
+    }
+}
 
 pub const TITLEBAR_HEIGHT: f32 = 38.0;
 
@@ -315,13 +336,13 @@ pub fn render_titlebar(
                 .children_with_response(|ui| {
                     let (tip, aria) = if vertical_tabs {
                         (
-                            "Switch to Horizontal Tabs (Ctrl+Shift+,)",
-                            "Switch to Horizontal Tabs",
+                            t!("titlebar.switch_to_horizontal_tooltip"),
+                            t!("titlebar.switch_to_horizontal"),
                         )
                     } else {
                         (
-                            "Switch to Vertical Tabs (Ctrl+Shift+,)",
-                            "Switch to Vertical Tabs",
+                            t!("titlebar.switch_to_vertical_tooltip"),
+                            t!("titlebar.switch_to_vertical"),
                         )
                     };
                     ui.row()
@@ -332,7 +353,7 @@ pub fn render_titlebar(
                         .children(|ui| {
                             let resp = ui
                                 .canvas(vertical_rail::RAIL_TOGGLE_BTN_W as u32, 26)
-                                .aria_label(aria)
+                                .aria_label(&aria)
                                 .paint(|p| {
                                     let (w, h) = p.size();
                                     let active_surface =
@@ -360,7 +381,7 @@ pub fn render_titlebar(
                                         icon_color,
                                     );
                                 });
-                            ui.tooltip(&resp, tip);
+                            ui.tooltip(&resp, &tip);
                             if resp.clicked() {
                                 actions.push(TitlebarAction::ToggleVerticalTabs);
                             }
@@ -406,7 +427,8 @@ pub fn render_titlebar(
                                     .text_color(ChromeColors::TEXT_MUTED);
                                 ui.text(&tab.detail)
                                     .text_size(11.5)
-                                    .text_color(ChromeColors::TEXT_MUTED);
+                                    .text_color(ChromeColors::TEXT_MUTED)
+                                    .truncate();
                             }
                         } else {
                             ui.text("Termc")
@@ -439,21 +461,29 @@ pub fn render_titlebar(
                         } else {
                             IconName::PanelRightCollapsed
                         };
+                        let sftp_label = t!("titlebar.sftp");
+                        let sftp_aria = t!("titlebar.toggle_sftp_sidebar");
                         let sftp_btn = titlebar_compact_button(
                             ui,
                             sftp_icon,
-                            "SFTP",
+                            &sftp_label,
                             sftp_open && active_is_ssh,
                             active_is_ssh,
-                            "Toggle SFTP Sidebar",
+                            &sftp_aria,
                         );
                         if active_is_ssh {
-                            ui.tooltip(&sftp_btn, "Toggle SFTP Sidebar (Ctrl+Shift+E)");
+                            ui.tooltip(
+                                &sftp_btn,
+                                t!("titlebar.toggle_sftp_sidebar_tooltip"),
+                            );
                             if sftp_btn.clicked() {
                                 actions.push(TitlebarAction::ToggleSftp);
                             }
                         } else {
-                            ui.tooltip(&sftp_btn, "SFTP Browser (available on SSH tabs)");
+                            ui.tooltip(
+                                &sftp_btn,
+                                t!("titlebar.sftp_browser_ssh_only_tooltip"),
+                            );
                         }
                         popup_trigger_hovered = util_hovered || sftp_btn.hovered();
                     });
@@ -643,20 +673,25 @@ pub fn render_titlebar(
                     .gap(2)
                     .items_center()
                     .children(|ui| {
+                        let new_tab_label = t!("titlebar.new_tab");
                         let plus_resp =
-                            titlebar_icon_button(ui, IconName::Plus, 26, 26, "New Tab");
+                            titlebar_icon_button(ui, IconName::Plus, 26, 26, &new_tab_label);
                         new_tab_button_rect = Some(plus_resp.rect());
                         ui.tooltip(
                             &plus_resp,
-                            format_args!("New {} (Ctrl+Shift+T)", default_shell.name),
+                            t!(
+                                "titlebar.new_shell_tooltip",
+                                shell = default_shell.display_name().as_ref()
+                            ),
                         );
                         if plus_resp.clicked() {
                             actions.push(TitlebarAction::NewDefaultTab);
                         }
 
+                        let picker_label = t!("titlebar.select_shell");
                         let picker_resp =
-                            titlebar_icon_button(ui, IconName::ChevronDown, 22, 26, "Select Shell");
-                        ui.tooltip(&picker_resp, "New Tab with Shell…");
+                            titlebar_icon_button(ui, IconName::ChevronDown, 22, 26, &picker_label);
+                        ui.tooltip(&picker_resp, t!("titlebar.new_tab_with_shell_tooltip"));
                         ui.dropdown_menu(&picker_resp).children(|ui| {
                             launcher_menu::render_launcher_dropdown(
                                 ui,
@@ -672,18 +707,21 @@ pub fn render_titlebar(
                 // Center: Flexible draggable empty space (guaranteed >= MIN_DRAG_SPACE_WIDTH),
                 // also showing a live drop/detach/merge badge during tab drags.
                 let center_badge = if receiving_drop {
-                    Some((IconName::Plus, "Drop tab here"))
+                    Some((IconName::Plus, t!("titlebar.drop_tab_here")))
                 } else {
                     match drag_mode {
-                        Some(DragFeedbackMode::MergeIntoWindow) => {
-                            Some((IconName::WindowRestore, "Drop to merge into window"))
-                        }
-                        Some(DragFeedbackMode::DetachNewWindow) => {
-                            Some((IconName::ExternalLink, "Release to open in new window"))
-                        }
-                        Some(DragFeedbackMode::MoveWindow) => {
-                            Some((IconName::WindowRestore, "Release to move window"))
-                        }
+                        Some(DragFeedbackMode::MergeIntoWindow) => Some((
+                            IconName::WindowRestore,
+                            t!("titlebar.drop_to_merge_into_window"),
+                        )),
+                        Some(DragFeedbackMode::DetachNewWindow) => Some((
+                            IconName::ExternalLink,
+                            t!("titlebar.release_to_open_in_new_window"),
+                        )),
+                        Some(DragFeedbackMode::MoveWindow) => Some((
+                            IconName::WindowRestore,
+                            t!("titlebar.release_to_move_window"),
+                        )),
                         Some(DragFeedbackMode::Reorder) | None => None,
                     }
                 };
@@ -704,7 +742,7 @@ pub fn render_titlebar(
                                 .border(1, ChromeColors::TAB_ACCENT.alpha(0.55))
                                 .children(|ui| {
                                     ui.icon(icon).size(12).text_color(ChromeColors::TAB_ACCENT);
-                                    ui.text(text)
+                                    ui.text(&text)
                                         .text_sm()
                                         .text_color(ChromeColors::TEXT_PRIMARY);
                                 });
@@ -737,19 +775,26 @@ pub fn render_titlebar(
                 .h_fill()
                 .items_center()
                 .children(|ui| {
-                    if caption_button(ui, IconName::Minus, false, "Minimize") {
+                    let minimize_label = t!("titlebar.window.minimize");
+                    if caption_button(ui, IconName::Minus, false, &minimize_label) {
                         actions.push(TitlebarAction::Minimize);
                     }
                     let (max_icon, max_label) = if is_maximized {
-                        (IconName::WindowRestore, "Restore")
+                        (
+                            IconName::WindowRestore,
+                            t!("titlebar.window.restore"),
+                        )
                     } else {
-                        (IconName::WindowMaximize, "Maximize")
+                        (
+                            IconName::WindowMaximize,
+                            t!("titlebar.window.maximize"),
+                        )
                     };
                     ui.stack()
                         .w(CAPTION_BUTTON_WIDTH)
                         .h(TITLEBAR_HEIGHT)
                         .children(|ui| {
-                            if caption_button(ui, max_icon, false, max_label) {
+                            if caption_button(ui, max_icon, false, &max_label) {
                                 actions.push(TitlebarAction::ToggleMaximize);
                             }
                             ui.custom_area(0, Sizing::FILL, Sizing::FILL)
@@ -757,7 +802,9 @@ pub fn render_titlebar(
                                 .pointer_events_none()
                                 .maximize_button();
                         });
-                    let close_resp = caption_button_response(ui, IconName::Close, true, "Close");
+                    let close_label = t!("titlebar.window.close");
+                    let close_resp =
+                        caption_button_response(ui, IconName::Close, true, &close_label);
                     close_button_rect = close_resp.rect();
                     if close_resp.clicked() {
                         actions.push(TitlebarAction::RequestClose);
@@ -819,9 +866,9 @@ pub fn render_tab_drag_preview(ui: &mut Ui<'_>, payload: &TabDragPayload, mode: 
     let tag_color = payload.color.map(|c| Color::hex(c.hex()));
     let subtitle = match mode {
         DragFeedbackMode::Reorder => None,
-        DragFeedbackMode::DetachNewWindow => Some("Drop to open in new window"),
-        DragFeedbackMode::MergeIntoWindow => Some("Drop to merge into window"),
-        DragFeedbackMode::MoveWindow => Some("Drop to move window or merge on a tab bar"),
+        DragFeedbackMode::DetachNewWindow => Some(t!("titlebar.drop_to_open_in_new_window")),
+        DragFeedbackMode::MergeIntoWindow => Some(t!("titlebar.drop_to_merge_into_window")),
+        DragFeedbackMode::MoveWindow => Some(t!("titlebar.drop_to_move_window_or_merge")),
     };
     ui.drag_preview(move |ui| {
         ui.row().px(8).py(4).gap(6).items_center().children(|ui| {
@@ -848,7 +895,9 @@ pub fn render_tab_drag_preview(ui: &mut Ui<'_>, payload: &TabDragPayload, mode: 
                     .text_sm()
                     .text_color(ChromeColors::TEXT_PRIMARY);
                 if let Some(hint) = subtitle {
-                    ui.text(hint).text_sm().text_color(ChromeColors::TAB_ACCENT);
+                    ui.text(&hint)
+                        .text_sm()
+                        .text_color(ChromeColors::TAB_ACCENT);
                 }
             });
         });
@@ -867,16 +916,25 @@ fn render_utility_icon_buttons(
         28,
         26,
         profiles_active,
-        "Profiles & Connections",
+        &t!("titlebar.profiles_and_connections"),
     );
-    ui.tooltip(&profiles_btn, "Profiles & Connections (Ctrl+Shift+P)");
+    ui.tooltip(
+        &profiles_btn,
+        t!("titlebar.profiles_and_connections_tooltip"),
+    );
     if profiles_btn.clicked() {
         actions.push(TitlebarAction::ToggleProfiles);
     }
 
-    let settings_btn =
-        titlebar_toggle_icon_button(ui, IconName::Gear, 28, 26, settings_active, "Settings");
-    ui.tooltip(&settings_btn, "Settings (Ctrl+,)");
+    let settings_btn = titlebar_toggle_icon_button(
+        ui,
+        IconName::Gear,
+        28,
+        26,
+        settings_active,
+        &t!("titlebar.settings"),
+    );
+    ui.tooltip(&settings_btn, t!("titlebar.settings_tooltip"));
     if settings_btn.clicked() {
         actions.push(TitlebarAction::ToggleSettings);
     }
@@ -890,7 +948,7 @@ fn titlebar_icon_button(
     icon: IconName,
     width: u32,
     height: u32,
-    label: &str,
+    label: impl std::fmt::Display,
 ) -> cpui::Response {
     titlebar_toggle_icon_button(ui, icon, width, height, false, label)
 }
@@ -901,7 +959,7 @@ fn titlebar_toggle_icon_button(
     width: u32,
     height: u32,
     active: bool,
-    label: &str,
+    label: impl std::fmt::Display,
 ) -> cpui::Response {
     ui.canvas(width, height).aria_label(label).paint(|p| {
         let (w, h) = p.size();
@@ -947,9 +1005,11 @@ fn titlebar_compact_button(
     text: &str,
     active: bool,
     enabled: bool,
-    aria: &str,
+    aria: impl std::fmt::Display,
 ) -> cpui::Response {
-    let width = (text.chars().count() as u32 * 7 + 30).clamp(56, 88);
+    let font = Font::ui(11.5);
+    let text_w = ui.font_system().measure(font, text);
+    let width = (24.0 + text_w + 10.0).ceil().max(58.0) as u32;
     let label = text.to_string();
     ui.canvas(width, 26).aria_label(aria).paint(|p| {
         let (w, h) = p.size();
@@ -978,11 +1038,16 @@ fn titlebar_compact_button(
             ChromeColors::TEXT_MUTED
         };
         p.icon(icon, Rect::new(8.0, (h - 12.0) * 0.5, 12.0, 12.0), fg);
-        p.text(Font::ui(11.5), (24.0, (h - 14.0) * 0.5), &label, fg);
+        p.text(font, (24.0, (h - 14.0) * 0.5), &label, fg);
     })
 }
 
-fn caption_button(ui: &mut Ui<'_>, icon: IconName, is_close: bool, label: &str) -> bool {
+fn caption_button(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    is_close: bool,
+    label: impl std::fmt::Display,
+) -> bool {
     caption_button_response(ui, icon, is_close, label).clicked()
 }
 
@@ -990,7 +1055,7 @@ fn caption_button_response(
     ui: &mut Ui<'_>,
     icon: IconName,
     is_close: bool,
-    label: &str,
+    label: impl std::fmt::Display,
 ) -> cpui::Response {
     let hover_bg = if is_close {
         ChromeColors::CLOSE_BTN_HOVER
@@ -1991,5 +2056,203 @@ mod tests {
         ctx.input.down = false;
         ctx.input.released = true;
         ctx.frame(&mut target, &mut app);
+    }
+
+    /// Restores the test thread locale to `Auto` (English) on drop.
+    struct TitlebarLocaleGuard;
+
+    impl Drop for TitlebarLocaleGuard {
+        fn drop(&mut self) {
+            let _ = crate::i18n::apply_locale(crate::i18n::LanguagePreference::Auto);
+        }
+    }
+
+    /// Collect the accessibility labels of the nodes rendered in the current frame.
+    fn rendered_aria_labels(ctx: &cpui::Context) -> Vec<String> {
+        ctx.accessibility()
+            .nodes
+            .into_iter()
+            .filter_map(|(_, node)| node.label().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn titlebar_keys_render_in_english_and_simplified_chinese() {
+        use crate::i18n::{LanguagePreference, apply_locale, t};
+        use crate::tabs::TabColor;
+
+        let _reset = TitlebarLocaleGuard;
+
+        let _ = apply_locale(LanguagePreference::En);
+        assert_eq!(t!("titlebar.new_tab"), "New Tab");
+        assert_eq!(t!("titlebar.switch_to_vertical"), "Switch to Vertical Tabs");
+        assert_eq!(
+            t!("titlebar.switch_to_vertical_tooltip"),
+            "Switch to Vertical Tabs (Ctrl+Shift+,)"
+        );
+        assert_eq!(tab_color_label(TabColor::Blue).as_ref(), "Blue");
+        assert_eq!(t!("titlebar.menu.rename"), "Rename…");
+        assert_eq!(t!("titlebar.menu.close_all"), "Close All");
+        assert_eq!(t!("titlebar.rail.tabs"), "Tabs");
+        assert_eq!(t!("titlebar.launcher.local_shells"), "Local Shells");
+        assert_eq!(
+            t!("titlebar.new_shell_tooltip", shell = "PowerShell"),
+            "New PowerShell (Ctrl+Shift+T)"
+        );
+        assert_eq!(
+            t!("titlebar.launcher.more_profiles", count = 3),
+            "More… (+3 in SSH Profiles)"
+        );
+        assert_eq!(t!("titlebar.rename_dialog.title"), "Rename Tab");
+        assert_eq!(t!("titlebar.edit_group_dialog.group_color"), "Group Color");
+
+        let _ = apply_locale(LanguagePreference::ZhCn);
+        assert_eq!(t!("titlebar.new_tab"), "新建标签页");
+        assert_eq!(t!("titlebar.switch_to_vertical"), "切换到垂直标签页");
+        assert_eq!(
+            t!("titlebar.switch_to_vertical_tooltip"),
+            "切换到垂直标签页 (Ctrl+Shift+,)"
+        );
+        assert_eq!(tab_color_label(TabColor::Blue).as_ref(), "蓝色");
+        assert_eq!(t!("titlebar.menu.rename"), "重命名…");
+        assert_eq!(t!("titlebar.menu.close_all"), "关闭全部标签页");
+        assert_eq!(t!("titlebar.rail.tabs"), "标签页");
+        assert_eq!(t!("titlebar.launcher.local_shells"), "本地 Shell");
+        assert_eq!(
+            t!("titlebar.new_shell_tooltip", shell = "PowerShell"),
+            "新建 PowerShell (Ctrl+Shift+T)"
+        );
+        assert_eq!(
+            t!("titlebar.launcher.more_profiles", count = 3),
+            "更多…（SSH 配置中还有 3 项）"
+        );
+        assert_eq!(t!("titlebar.rename_dialog.title"), "重命名标签页");
+        assert_eq!(t!("titlebar.edit_group_dialog.group_color"), "分组颜色");
+    }
+
+    #[test]
+    fn titlebar_group_tooltips_and_menu_labels_localize_in_both_locales() {
+        use crate::i18n::{LanguagePreference, apply_locale};
+        use crate::ui::titlebar::group_pill::{group_menu_label, group_tooltip};
+
+        let _reset = TitlebarLocaleGuard;
+
+        let named = TabGroupView {
+            id: TabGroupId(1),
+            name: "Prod".to_string(),
+            color: TabColor::Green,
+            collapsed: false,
+            tab_count: 2,
+            contains_active_tab: false,
+        };
+        let unnamed = TabGroupView {
+            id: TabGroupId(2),
+            name: "  ".to_string(),
+            color: TabColor::Blue,
+            collapsed: true,
+            tab_count: 1,
+            contains_active_tab: false,
+        };
+
+        let _ = apply_locale(LanguagePreference::En);
+        assert_eq!(group_menu_label(&named), "Prod (2)");
+        assert_eq!(group_menu_label(&unnamed), "Blue Group (1)");
+        assert_eq!(group_tooltip(&named), "Prod (2 tabs) · Click to collapse");
+        assert_eq!(
+            group_tooltip(&unnamed),
+            "Blue Group (1 tab) · Click to expand"
+        );
+
+        let _ = apply_locale(LanguagePreference::ZhCn);
+        assert_eq!(group_menu_label(&named), "Prod (2)");
+        assert_eq!(group_menu_label(&unnamed), "蓝色分组 (1)");
+        assert_eq!(group_tooltip(&named), "Prod（2 个标签页）· 点击折叠");
+        assert_eq!(group_tooltip(&unnamed), "蓝色分组（1 个标签页）· 点击展开");
+    }
+
+    #[test]
+    fn titlebar_renders_localized_english_and_chinese_labels() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        let _reset = TitlebarLocaleGuard;
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        struct LabelsHarness {
+            vertical: bool,
+            shell: ShellProfile,
+        }
+
+        impl App for LabelsHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    let drag_ctx = TitlebarDragContext::default();
+                    let _ = render_titlebar(
+                        ui,
+                        &[make_tab(1, "PowerShell", true)],
+                        &[],
+                        self.vertical,
+                        false,
+                        false,
+                        false,
+                        true,
+                        &drag_ctx,
+                        std::slice::from_ref(&self.shell),
+                        &self.shell,
+                        &[],
+                    );
+                });
+            }
+        }
+
+        let render_labels =
+            |pref: crate::i18n::LanguagePreference, vertical: bool| -> Vec<String> {
+                let _ = crate::i18n::apply_locale(pref);
+                let mut app = LabelsHarness {
+                    vertical,
+                    shell: shell.clone(),
+                };
+                let mut target = Offscreen::new(1100.0, 400.0, 1.0).expect("offscreen");
+                let mut ctx = Context::new(Theme::dark());
+                ctx.frame(&mut target, &mut app);
+                rendered_aria_labels(&ctx)
+            };
+
+        let en = render_labels(crate::i18n::LanguagePreference::En, true);
+        assert!(en.iter().any(|s| s == "Switch to Horizontal Tabs"));
+        assert!(en.iter().any(|s| s == "Toggle SFTP Sidebar"));
+        assert!(en.iter().any(|s| s == "Profiles & Connections"));
+        assert!(en.iter().any(|s| s == "Settings"));
+        assert!(en.iter().any(|s| s == "Minimize"));
+        assert!(en.iter().any(|s| s == "Maximize"));
+        assert!(en.iter().any(|s| s == "Close"));
+
+        let zh = render_labels(crate::i18n::LanguagePreference::ZhCn, true);
+        assert!(zh.iter().any(|s| s == "切换到水平标签页"), "labels: {zh:?}");
+        assert!(zh.iter().any(|s| s == "切换 SFTP 侧边栏"), "labels: {zh:?}");
+        assert!(zh.iter().any(|s| s == "配置与连接"), "labels: {zh:?}");
+        assert!(zh.iter().any(|s| s == "设置"), "labels: {zh:?}");
+        assert!(zh.iter().any(|s| s == "最小化"), "labels: {zh:?}");
+        assert!(zh.iter().any(|s| s == "最大化"), "labels: {zh:?}");
+        assert!(zh.iter().any(|s| s == "关闭"), "labels: {zh:?}");
+
+        let zh_horizontal = render_labels(crate::i18n::LanguagePreference::ZhCn, false);
+        assert!(
+            zh_horizontal.iter().any(|s| s == "新建标签页"),
+            "labels: {zh_horizontal:?}"
+        );
+        assert!(
+            zh_horizontal.iter().any(|s| s == "选择 Shell"),
+            "labels: {zh_horizontal:?}"
+        );
+        assert!(
+            zh_horizontal.iter().any(|s| s == "关闭标签页"),
+            "labels: {zh_horizontal:?}"
+        );
     }
 }

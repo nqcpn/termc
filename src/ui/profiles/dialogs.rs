@@ -5,6 +5,7 @@
 
 use cpui::{Color, Ui};
 
+use crate::i18n::t;
 use crate::profile::SshProfile;
 use crate::session::HostKeyPrompt;
 use crate::ui::ChromeColors;
@@ -26,9 +27,9 @@ pub fn render_host_key_dialog(
 ) -> Option<HostKeyModalDecision> {
     let mut decision = None;
     let title = if prompt.is_mismatch {
-        "SSH Host Key Changed!"
+        t!("profiles.host_key.changed_title")
     } else {
-        "Verify SSH Host Key"
+        t!("profiles.host_key.verify_title")
     };
 
     ui.dialog(HOST_KEY_DIALOG_KEY).title(title).children(|ui| {
@@ -41,17 +42,15 @@ pub fn render_host_key_dialog(
                     .bg(Color::hex(0x3a181c))
                     .border(1, ChromeColors::STATUS_EXITED)
                     .children(|ui| {
-                        ui.text(
-                            "WARNING: The remote host key has changed since your last connection. \
-                             This could indicate a man-in-the-middle attack or a reinstalled server.",
-                        )
-                        .text_size(12)
-                        .text_color(ChromeColors::STATUS_EXITED);
+                        ui.text(t!("profiles.host_key.mismatch_warning"))
+                            .text_size(12)
+                            .text_color(ChromeColors::STATUS_EXITED);
                     });
             } else {
-                ui.text(format_args!(
-                    "The authenticity of host '{}:{}' cannot be established.",
-                    prompt.host, prompt.port
+                ui.text(t!(
+                    "profiles.host_key.unknown_host",
+                    host = prompt.host,
+                    port = prompt.port
                 ))
                 .text_size(13);
             }
@@ -64,17 +63,27 @@ pub fn render_host_key_dialog(
                 .bg(Color::hex(0x10141c))
                 .border(1, ChromeColors::TAB_BORDER)
                 .children(|ui| {
-                    ui.text(format_args!("Host: {}:{}", prompt.host, prompt.port))
-                        .mono()
-                        .text_size(12);
-                    ui.text(format_args!("Algorithm: {}", prompt.algorithm))
-                        .mono()
-                        .text_size(12);
-                    ui.text(format_args!("Fingerprint: {}", prompt.fingerprint))
-                        .mono()
-                        .text_size(12);
+                    ui.text(t!(
+                        "profiles.host_key.host",
+                        host = prompt.host,
+                        port = prompt.port
+                    ))
+                    .mono()
+                    .text_size(12);
+                    ui.text(t!(
+                        "profiles.host_key.algorithm",
+                        algorithm = prompt.algorithm
+                    ))
+                    .mono()
+                    .text_size(12);
+                    ui.text(t!(
+                        "profiles.host_key.fingerprint",
+                        fingerprint = prompt.fingerprint
+                    ))
+                    .mono()
+                    .text_size(12);
                     if let Some(expected) = &prompt.expected_fingerprint {
-                        ui.text(format_args!("Previous key: {expected}"))
+                        ui.text(t!("profiles.host_key.previous_key", expected = expected))
                             .mono()
                             .text_size(11)
                             .muted();
@@ -82,14 +91,20 @@ pub fn render_host_key_dialog(
                 });
 
             ui.row().w_fill().gap(8).justify_end().pt(4).children(|ui| {
-                if ui.button("Reject").outline().clicked() {
+                if ui
+                    .button(t!("profiles.host_key.reject"))
+                    .outline()
+                    .clicked()
+                {
                     decision = Some(HostKeyModalDecision::Reject);
                     ui.close_dialog(HOST_KEY_DIALOG_KEY);
                 }
                 let trust_btn = if prompt.is_mismatch {
-                    ui.button("Replace & Trust").danger()
+                    ui.button(t!("profiles.host_key.replace_and_trust"))
+                        .danger()
                 } else {
-                    ui.button("Trust & Connect").primary()
+                    ui.button(t!("profiles.host_key.trust_and_connect"))
+                        .primary()
                 };
                 if trust_btn.clicked() {
                     decision = Some(HostKeyModalDecision::Trust);
@@ -130,9 +145,15 @@ pub fn render_secret_prompt_dialog(
 ) -> Option<SecretPromptDecision> {
     let mut decision = None;
     let title = if state.is_passphrase {
-        format!("Passphrase for {}", state.profile.name)
+        t!(
+            "profiles.secret_prompt.passphrase_title",
+            name = state.profile.name
+        )
     } else {
-        format!("Password for {}", state.profile.name)
+        t!(
+            "profiles.secret_prompt.password_title",
+            name = state.profile.name
+        )
     };
 
     ui.dialog(SECRET_PROMPT_DIALOG_KEY)
@@ -147,28 +168,34 @@ pub fn render_secret_prompt_dialog(
                 .text_size(12)
                 .muted();
 
+                let placeholder = if state.is_passphrase {
+                    t!("profiles.secret_prompt.passphrase_placeholder")
+                } else {
+                    t!("profiles.secret_prompt.password_placeholder")
+                };
                 let input = ui
                     .text_input(&mut state.secret)
                     .password()
-                    .placeholder(if state.is_passphrase {
-                        "Enter private key passphrase"
-                    } else {
-                        "Enter SSH password"
-                    })
+                    .placeholder(placeholder)
                     .w_fill()
                     .response();
 
                 ui.checkbox(
                     &mut state.save_to_keyring,
-                    "Save in Windows Credential Manager",
+                    t!("profiles.secret_prompt.save_to_keyring"),
                 );
 
                 ui.row().w_fill().gap(8).justify_end().pt(4).children(|ui| {
-                    if ui.button("Cancel").outline().clicked() {
+                    if ui.button(t!("common.cancel")).outline().clicked() {
                         decision = Some(SecretPromptDecision::Cancel);
                         ui.close_dialog(SECRET_PROMPT_DIALOG_KEY);
                     }
-                    if ui.button("Connect").primary().clicked() || input.submitted() {
+                    if ui
+                        .button(t!("profiles.secret_prompt.connect"))
+                        .primary()
+                        .clicked()
+                        || input.submitted()
+                    {
                         decision = Some(SecretPromptDecision::Connect);
                         ui.close_dialog(SECRET_PROMPT_DIALOG_KEY);
                     }

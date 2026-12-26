@@ -9,6 +9,7 @@ use std::sync::Arc;
 use cpui::{Rect, Ui, Waker, Window};
 use parking_lot::Mutex;
 
+use crate::i18n::t;
 use crate::profile::{HostKeyCheck, SshAuthMethod, SshProfile, check_known_host, trust_known_host};
 use crate::session::ssh::{HostKeyDecision, HostKeyStore, SshAuth, SshConnectParams, SshSession};
 use crate::session::{LocalPtySession, PtySize, SessionBackend, SessionEvent, ShellProfile};
@@ -38,10 +39,11 @@ struct PendingPasswordSshBackend {
 impl PendingPasswordSshBackend {
     fn new() -> Self {
         let mut events = VecDeque::new();
-        events.push_back(SessionEvent::Output(
-            b"\r\n[Session restored: password required. Press Enter or click Reconnect to sign in.]\r\n"
-                .to_vec(),
-        ));
+        let msg = format!(
+            "\r\n[{}]\r\n",
+            t!("app.terminal.session_restored_password_required")
+        );
+        events.push_back(SessionEvent::Output(msg.into_bytes()));
         events.push_back(SessionEvent::Exited(None));
         Self {
             events: Mutex::new(events),
@@ -159,21 +161,21 @@ impl WindowState {
                 } if !had_error => {
                     if pn.is_ssh && was_connected && exit_code.is_none() {
                         self.notifications.warning(
-                            "SSH Disconnected",
-                            "Remote SSH session closed unexpectedly. Press Enter or click Reconnect to retry.",
+                            t!("app.notifications.ssh_disconnected"),
+                            t!("app.notifications.ssh_disconnected_body"),
                             Some(pn.source),
                         );
                     } else if let Some(code) = exit_code
                         && code != 0
                     {
                         let title = if pn.is_ssh {
-                            "SSH Session Exited"
+                            t!("app.notifications.ssh_session_exited")
                         } else {
-                            "Session Exited"
+                            t!("app.notifications.session_exited")
                         };
                         self.notifications.warning(
                             title,
-                            format!("Session exited with status code {code}."),
+                            t!("app.notifications.session_exited_code", code = code),
                             Some(pn.source),
                         );
                     }
@@ -189,19 +191,27 @@ impl WindowState {
                 for notice in sftp.drain_notices() {
                     match notice {
                         SftpNotice::Error(err) => {
-                            self.notifications.error("SFTP Error", err, source.clone());
+                            self.notifications.error(
+                                t!("app.notifications.sftp_error"),
+                                err,
+                                source.clone(),
+                            );
                         }
                         SftpNotice::TransferFailed {
                             direction,
                             file_name,
                             reason,
                         } => {
-                            let verb = match direction {
-                                TransferDirection::Upload => "Upload",
-                                TransferDirection::Download => "Download",
+                            let title = match direction {
+                                TransferDirection::Upload => {
+                                    t!("app.notifications.sftp_upload_failed")
+                                }
+                                TransferDirection::Download => {
+                                    t!("app.notifications.sftp_download_failed")
+                                }
                             };
                             self.notifications.error(
-                                format!("SFTP {verb} Failed"),
+                                title,
                                 format!("{file_name}: {reason}"),
                                 source.clone(),
                             );
@@ -210,15 +220,13 @@ impl WindowState {
                             direction,
                             file_name,
                         } => {
-                            let verb = match direction {
-                                TransferDirection::Upload => "Uploaded",
-                                TransferDirection::Download => "Downloaded",
+                            let title = match direction {
+                                TransferDirection::Upload => t!("app.notifications.sftp_uploaded"),
+                                TransferDirection::Download => {
+                                    t!("app.notifications.sftp_downloaded")
+                                }
                             };
-                            self.notifications.info(
-                                format!("SFTP {verb}"),
-                                file_name,
-                                source.clone(),
-                            );
+                            self.notifications.info(title, file_name, source.clone());
                         }
                     }
                 }
@@ -238,7 +246,7 @@ fn load_stored_secret_for(
         Err(err) => {
             log::warn!("Credential lookup failed for '{profile_id}': {err}");
             notifications.warning(
-                "Credential Lookup Failed",
+                t!("app.notifications.credential_lookup_failed"),
                 err,
                 Some(profile_name.to_string()),
             );
@@ -296,7 +304,7 @@ fn spawn_local_tab_into(
         window.spawn_error = None;
         let scrollback = services.settings_store.settings().scrollback_lines;
         let term = TerminalState::with_scrollback(
-            shell.name.clone(),
+            shell.display_name().into_owned(),
             size,
             Box::new(MockLocalSessionBackend::new()),
             scrollback,
@@ -314,7 +322,7 @@ fn spawn_local_tab_into(
             window.spawn_error = None;
             let scrollback = services.settings_store.settings().scrollback_lines;
             let term = TerminalState::with_scrollback(
-                shell.name.clone(),
+                shell.display_name().into_owned(),
                 size,
                 Box::new(session),
                 scrollback,
@@ -327,9 +335,9 @@ fn spawn_local_tab_into(
         Err(err) => {
             log::error!("Failed to spawn local shell {}: {err}", shell.name);
             window.notifications.error(
-                "Shell Launch Failed",
+                t!("app.notifications.shell_launch_failed"),
                 err.clone(),
-                Some(shell.name.clone()),
+                Some(shell.display_name().into_owned()),
             );
             window.spawn_error = Some(err);
             None
@@ -359,7 +367,7 @@ fn spawn_restored_ssh_tab_into(
             Box::new(PendingPasswordSshBackend::new()),
             scrollback,
         );
-        term.set_connecting("Password required…");
+        term.set_connecting(t!("app.terminal.password_required"));
         term.poll_session();
         let _ = term.drain_notices();
         let id = window.tabs.add_ssh_tab(profile, term);
@@ -382,7 +390,11 @@ fn spawn_restored_ssh_tab_into(
     );
     let mut term =
         TerminalState::with_scrollback(profile.name.clone(), size, Box::new(session), scrollback);
-    term.set_connecting(format!("Connecting to {}:{}…", profile.host, profile.port));
+    term.set_connecting(t!(
+        "app.terminal.connecting_to",
+        host = profile.host,
+        port = profile.port
+    ));
     let id = window.tabs.add_ssh_tab(profile, term);
     window.note_tab_added();
     window.spawn_error = None;
@@ -604,9 +616,9 @@ impl TermcApp {
         if let Err(err) = self.services.session_store.clear() {
             log::warn!("Failed to clear saved session snapshot: {err}");
             self.window.notifications.error(
-                "Session Clear Failed",
+                t!("app.notifications.session_clear_failed"),
                 err,
-                Some("Settings".to_string()),
+                Some(t!("settings.title").into_owned()),
             );
         }
     }
@@ -702,7 +714,11 @@ impl TermcApp {
             Box::new(session),
             scrollback,
         );
-        term.set_connecting(format!("Connecting to {}:{}…", profile.host, profile.port));
+        term.set_connecting(t!(
+            "app.terminal.connecting_to",
+            host = profile.host,
+            port = profile.port
+        ));
 
         if reconnect_active_tab && let Some(pane) = self.window.tabs.active_pane() {
             let pane_id = pane.id;
@@ -834,7 +850,7 @@ impl TermcApp {
                         self.window.spawn_error = None;
                         let scrollback = self.services.settings_store.settings().scrollback_lines;
                         let term = TerminalState::with_scrollback(
-                            shell.name.clone(),
+                            shell.display_name().into_owned(),
                             size,
                             Box::new(session),
                             scrollback,
@@ -850,9 +866,9 @@ impl TermcApp {
                     Err(err) => {
                         log::error!("Failed to reconnect local shell {}: {err}", shell.name);
                         self.window.notifications.error(
-                            "Shell Launch Failed",
+                            t!("app.notifications.shell_launch_failed"),
                             err.clone(),
-                            Some(shell.name.clone()),
+                            Some(shell.display_name().into_owned()),
                         );
                         self.window.spawn_error = Some(err);
                     }
@@ -1174,5 +1190,76 @@ impl TermcApp {
 
     pub(super) fn poll_sessions_and_sync_blink(&mut self) {
         self.window.poll_sessions_and_sync_blink();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::AppSettings;
+    use crate::terminal::state::GridSize;
+    use crate::ui::notifications::NotificationLevel;
+
+    #[test]
+    fn session_and_sftp_notifications_translate_in_english_and_chinese() {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = crate::i18n::apply_locale(crate::i18n::LanguagePreference::Auto);
+            }
+        }
+        let _guard = Guard;
+
+        let mut win = WindowState::new(1, &AppSettings::default());
+        let profile = SshProfile {
+            id: "srv".to_string(),
+            name: "srv".to_string(),
+            group: None,
+            host: "10.0.0.1".to_string(),
+            port: 22,
+            username: "root".to_string(),
+            auth: SshAuthMethod::Password,
+            keepalive_secs: 30,
+        };
+        let term = TerminalState::new(
+            "srv".to_string(),
+            GridSize::new(80, 24),
+            Box::new(MockLocalSessionBackend::new()),
+        );
+        win.tabs.add_ssh_tab(profile, term);
+        let pane_id = win.tabs.active_pane().unwrap().id;
+
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::En);
+        let sftp_en = win.sftp_states.entry(pane_id).or_default();
+        sftp_en.pending_notices.push(SftpNotice::TransferCompleted {
+            direction: TransferDirection::Download,
+            file_name: "report.csv".to_string(),
+        });
+        win.poll_sessions_and_sync_blink();
+        assert_eq!(win.notifications.items()[0].level, NotificationLevel::Info);
+        assert_eq!(win.notifications.items()[0].title, "SFTP Downloaded");
+        assert_eq!(win.notifications.items()[0].message, "report.csv");
+
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::ZhCn);
+        let sftp_zh = win.sftp_states.entry(pane_id).or_default();
+        sftp_zh.pending_notices.push(SftpNotice::TransferFailed {
+            direction: TransferDirection::Upload,
+            file_name: "app.bin".to_string(),
+            reason: "Permission denied".to_string(),
+        });
+        win.poll_sessions_and_sync_blink();
+        assert_eq!(win.notifications.items()[0].level, NotificationLevel::Error);
+        assert_eq!(win.notifications.items()[0].title, "SFTP 上传失败");
+        assert_eq!(
+            win.notifications.items()[0].message,
+            "app.bin: Permission denied"
+        );
+        assert_eq!(t!("app.notifications.ssh_disconnected"), "SSH 已断开");
+        assert_eq!(
+            t!("app.notifications.session_exited_code", code = 130),
+            "会话已退出，状态码 130。"
+        );
+
+        win.close_all_sessions();
     }
 }

@@ -1,8 +1,11 @@
 //! Bottom statusbar displaying concise connection state, session metadata,
 //! scrollback/reconnect controls, SFTP toggle, grid info, and notification bell.
 
+use std::borrow::Cow;
+
 use cpui::{Color, Font, IconName, Rect, Ui};
 
+use crate::i18n::t;
 use crate::ui::ChromeColors;
 use crate::ui::notifications::NotificationLevel;
 
@@ -19,10 +22,10 @@ pub enum ConnectionStatusKind {
 }
 
 /// Concise bottom-left status badge (guaranteed never to contain raw error text).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ConnectionStatusBadge {
     pub kind: ConnectionStatusKind,
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     pub color: Color,
 }
 
@@ -37,37 +40,37 @@ pub fn format_connection_status(
     if has_error {
         ConnectionStatusBadge {
             kind: ConnectionStatusKind::Error,
-            label: "Error",
+            label: t!("statusbar.status.error"),
             color: ChromeColors::STATUS_EXITED,
         }
     } else if !has_active_session {
         ConnectionStatusBadge {
             kind: ConnectionStatusKind::Disconnected,
-            label: "Disconnected",
+            label: t!("statusbar.status.disconnected"),
             color: ChromeColors::TEXT_MUTED,
         }
     } else if alive && !connected {
         ConnectionStatusBadge {
             kind: ConnectionStatusKind::Connecting,
-            label: "Connecting",
+            label: t!("statusbar.status.connecting"),
             color: ChromeColors::STATUS_CONNECTING,
         }
     } else if alive {
         ConnectionStatusBadge {
             kind: ConnectionStatusKind::Connected,
-            label: "Connected",
+            label: t!("statusbar.status.connected"),
             color: ChromeColors::STATUS_ONLINE,
         }
     } else if is_ssh {
         ConnectionStatusBadge {
             kind: ConnectionStatusKind::Disconnected,
-            label: "Disconnected",
+            label: t!("statusbar.status.disconnected"),
             color: ChromeColors::STATUS_EXITED,
         }
     } else {
         ConnectionStatusBadge {
             kind: ConnectionStatusKind::Exited,
-            label: "Exited",
+            label: t!("statusbar.status.exited"),
             color: ChromeColors::STATUS_EXITED,
         }
     }
@@ -155,16 +158,16 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
                         .rounded_full()
                         .bg(badge.color)
                         .children(|_| {});
-                    ui.text(badge.label).text_size(11).text_color(badge.color);
+                    ui.text(&*badge.label).text_size(11).text_color(badge.color);
                 });
             let status_tip = match badge.kind {
-                ConnectionStatusKind::Error => "Connection error — click to open Notifications",
-                ConnectionStatusKind::Connected => "Session connected",
-                ConnectionStatusKind::Connecting => "Connecting…",
-                ConnectionStatusKind::Disconnected => "Session disconnected",
-                ConnectionStatusKind::Exited => "Session exited",
+                ConnectionStatusKind::Error => t!("statusbar.tooltip.error"),
+                ConnectionStatusKind::Connected => t!("statusbar.tooltip.connected"),
+                ConnectionStatusKind::Connecting => t!("statusbar.tooltip.connecting"),
+                ConnectionStatusKind::Disconnected => t!("statusbar.tooltip.disconnected"),
+                ConnectionStatusKind::Exited => t!("statusbar.tooltip.exited"),
             };
-            ui.tooltip(&status_resp, status_tip);
+            ui.tooltip(&status_resp, &status_tip);
             if is_error {
                 output.error_status_rect = Some(status_resp.rect());
                 if status_resp.clicked() {
@@ -173,12 +176,13 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
             }
 
             let session_meta = if view.tab_count > 0 {
-                format!(
-                    "Tab {}/{} · {}",
-                    view.tab_index + 1,
-                    view.tab_count,
-                    view.target_label
+                t!(
+                    "statusbar.tab_meta",
+                    index = view.tab_index + 1,
+                    count = view.tab_count,
+                    target = view.target_label
                 )
+                .into_owned()
             } else {
                 view.target_label.to_string()
             };
@@ -187,22 +191,15 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
                 .text_color(ChromeColors::TEXT_MUTED);
 
             if view.scroll_offset > 0 {
-                let jump = ui
-                    .button(format!("Scrollback +{} (Shift+End)", view.scroll_offset))
-                    .small()
-                    .ghost();
-                if jump.clicked() {
+                let jump_label = t!("statusbar.scrollback", lines = view.scroll_offset);
+                if statusbar_pill_button(ui, None, &jump_label, false) {
                     output.action = Some(StatusbarAction::ScrollToBottom);
                 }
             }
 
             if !view.alive {
-                let reconnect = ui
-                    .button("Reconnect (Enter)")
-                    .icon(IconName::Refresh)
-                    .small()
-                    .ghost();
-                if reconnect.clicked() {
+                let reconnect_label = t!("statusbar.reconnect");
+                if statusbar_pill_button(ui, Some(IconName::Refresh), &reconnect_label, false) {
                     output.action = Some(StatusbarAction::Reconnect);
                 }
             }
@@ -215,12 +212,8 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
                 } else {
                     IconName::PanelRightCollapsed
                 };
-                let sftp_btn = if view.sftp_open {
-                    ui.button("SFTP").icon(sftp_icon).small().primary()
-                } else {
-                    ui.button("SFTP").icon(sftp_icon).small().ghost()
-                };
-                if sftp_btn.clicked() {
+                let sftp_label = t!("statusbar.sftp");
+                if statusbar_pill_button(ui, Some(sftp_icon), &sftp_label, view.sftp_open) {
                     output.action = Some(StatusbarAction::ToggleSftp);
                 }
             }
@@ -242,7 +235,8 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
             let bell_w: u32 = if unread == 0 {
                 24
             } else {
-                26 + (count_text.len() as u32) * 6
+                let count_w = ui.font_system().measure(Font::ui(10.5), &count_text);
+                (22.0 + count_w + 6.0).ceil().max(32.0) as u32
             };
             let accent = view
                 .highest_unread_level
@@ -251,7 +245,7 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
             let notifications_open = view.notifications_open;
             let bell_resp = ui
                 .canvas(bell_w, 20)
-                .aria_label("Notifications")
+                .aria_label(t!("statusbar.notifications"))
                 .paint(|p| {
                     let (w, h) = p.size();
                     let hovered = p.response().hovered();
@@ -292,9 +286,9 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
                 });
 
             let bell_tip = if unread == 0 {
-                "Notifications".to_string()
+                t!("statusbar.notifications")
             } else {
-                format!("Notifications ({unread} unread)")
+                t!("statusbar.notifications_unread", count = unread)
             };
             ui.tooltip(&bell_resp, &bell_tip);
             output.bell_rect = bell_resp.rect();
@@ -304,6 +298,55 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
         });
 
     output
+}
+
+/// Compact 20px-tall pill button sized to the measured width of `label` so
+/// statusbar actions never clip vertically or horizontally inside the 24px bar.
+fn statusbar_pill_button(
+    ui: &mut Ui<'_>,
+    icon: Option<IconName>,
+    label: &str,
+    primary: bool,
+) -> bool {
+    let font = Font::ui(11.0);
+    let text_w = ui.font_system().measure(font, label);
+    let icon_space = if icon.is_some() { 16.0 } else { 0.0 };
+    let pad_x = 7.0;
+    let width = (pad_x * 2.0 + icon_space + text_w).ceil().max(24.0) as u32;
+    let label_owned = label.to_string();
+
+    let resp = ui.canvas(width, 20).aria_label(&label_owned).paint(|p| {
+        let (w, h) = p.size();
+        let hovered = p.response().hovered();
+        let bg = if primary {
+            if hovered {
+                ChromeColors::TAB_ACCENT.alpha(0.32)
+            } else {
+                ChromeColors::TAB_ACCENT.alpha(0.22)
+            }
+        } else if hovered {
+            ChromeColors::WINDOW_BTN_HOVER
+        } else {
+            ChromeColors::STATUSBAR_BG
+        };
+        if primary || hovered {
+            p.rounded(Rect::new(0.0, 0.0, w, h), 4.0, bg);
+        }
+        let fg = if primary {
+            ChromeColors::TAB_ACCENT
+        } else if hovered {
+            ChromeColors::TEXT_PRIMARY
+        } else {
+            ChromeColors::TEXT_MUTED
+        };
+        let mut x = pad_x;
+        if let Some(icon_name) = icon {
+            p.icon(icon_name, Rect::new(x, (h - 12.0) * 0.5, 12.0, 12.0), fg);
+            x += 16.0;
+        }
+        p.text(font, (x, (h - 13.5) * 0.5), &label_owned, fg);
+    });
+    resp.clicked()
 }
 
 #[cfg(test)]
@@ -517,6 +560,71 @@ mod tests {
         assert_eq!(
             harness.last_action,
             Some(StatusbarAction::OpenNotifications)
+        );
+    }
+
+    #[test]
+    fn statusbar_translations_render_in_english_and_chinese() {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = crate::i18n::apply_locale(crate::i18n::LanguagePreference::Auto);
+            }
+        }
+        let _guard = Guard;
+
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::En);
+        assert_eq!(
+            format_connection_status(true, true, false, false, true).label,
+            "Connected"
+        );
+        assert_eq!(
+            format_connection_status(true, false, true, false, true).label,
+            "Connecting"
+        );
+        assert_eq!(
+            format_connection_status(false, false, true, false, true).label,
+            "Disconnected"
+        );
+        assert_eq!(
+            format_connection_status(false, false, false, false, true).label,
+            "Exited"
+        );
+        assert_eq!(
+            format_connection_status(false, false, true, true, true).label,
+            "Error"
+        );
+        assert_eq!(t!("statusbar.reconnect"), "Reconnect (Enter)");
+        assert_eq!(
+            t!("statusbar.notifications_unread", count = 3),
+            "Notifications (3 unread)"
+        );
+
+        crate::i18n::apply_locale(crate::i18n::LanguagePreference::ZhCn);
+        assert_eq!(
+            format_connection_status(true, true, false, false, true).label,
+            "已连接"
+        );
+        assert_eq!(
+            format_connection_status(true, false, true, false, true).label,
+            "连接中"
+        );
+        assert_eq!(
+            format_connection_status(false, false, true, false, true).label,
+            "已断开"
+        );
+        assert_eq!(
+            format_connection_status(false, false, false, false, true).label,
+            "已退出"
+        );
+        assert_eq!(
+            format_connection_status(false, false, true, true, true).label,
+            "错误"
+        );
+        assert_eq!(t!("statusbar.reconnect"), "重新连接 (Enter)");
+        assert_eq!(
+            t!("statusbar.notifications_unread", count = 3),
+            "通知 (3 条未读)"
         );
     }
 }

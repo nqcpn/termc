@@ -2,9 +2,10 @@
 
 use cpui::{Color, Font, IconName, Rect, Ui};
 
+use crate::i18n::t;
 use crate::tabs::TabColor;
 use crate::ui::titlebar::tab_pill::tab_color_swatch;
-use crate::ui::titlebar::{TabGroupView, TitlebarAction};
+use crate::ui::titlebar::{TabGroupView, TitlebarAction, tab_color_label};
 use crate::ui::{ChromeColors, truncate_for_width};
 
 /// High-contrast foreground color for text/badges painted on a solid group-colored pill.
@@ -20,16 +21,59 @@ pub(crate) fn group_pill_text_color(color: TabColor) -> Color {
 /// Human-readable label for a group inside submenus ("Add Tab to Group >" / "Move to Group >").
 pub(crate) fn group_menu_label(group: &TabGroupView) -> String {
     if group.name.trim().is_empty() {
-        format!("{} Group ({})", group.color.label(), group.tab_count)
+        t!(
+            "titlebar.group.color_group_count",
+            color = tab_color_label(group.color),
+            count = group.tab_count
+        )
+        .into_owned()
     } else {
-        format!("{} ({})", group.name, group.tab_count)
+        t!(
+            "titlebar.group.named_count",
+            name = group.name.trim(),
+            count = group.tab_count
+        )
+        .into_owned()
     }
+}
+
+/// Tooltip for a group pill/header: `"<display> (<N> tab(s)) · Click to expand|collapse"`.
+pub(crate) fn group_tooltip(group: &TabGroupView) -> String {
+    let trimmed = group.name.trim();
+    let display: std::borrow::Cow<'_, str> = if trimmed.is_empty() {
+        t!(
+            "titlebar.group.color_group",
+            color = tab_color_label(group.color)
+        )
+    } else {
+        trimmed.into()
+    };
+    let state_hint = if group.collapsed {
+        t!("titlebar.group.click_to_expand")
+    } else {
+        t!("titlebar.group.click_to_collapse")
+    };
+    let summary = if group.tab_count == 1 {
+        t!(
+            "titlebar.group.tooltip_one",
+            display = display.as_ref(),
+            hint = state_hint.as_ref()
+        )
+    } else {
+        t!(
+            "titlebar.group.tooltip_many",
+            display = display.as_ref(),
+            count = group.tab_count,
+            hint = state_hint.as_ref()
+        )
+    };
+    summary.into_owned()
 }
 
 const GROUP_PILL_HEIGHT: f32 = 24.0;
 const GROUP_PILL_PAD_X: f32 = 8.0;
 const GROUP_PILL_MIN_WIDTH: f32 = 24.0;
-const GROUP_PILL_MAX_WIDTH: f32 = 132.0;
+const GROUP_PILL_MAX_WIDTH: f32 = 164.0;
 const GROUP_EMPTY_DOT_SIZE: f32 = 8.0;
 const GROUP_COLLAPSED_FONT_SIZES: [f32; 3] = [11.0, 9.5, 8.5];
 
@@ -96,9 +140,19 @@ pub(crate) fn render_horizontal_group_pill(
     let contains_active_tab = group.contains_active_tab;
     let collapsed_active = collapsed && contains_active_tab;
     let aria = if trimmed_name.is_empty() {
-        format!("{} Tab Group ({} tabs)", group.color.label(), tab_count)
+        t!(
+            "titlebar.group.aria_color",
+            color = tab_color_label(group.color),
+            count = tab_count
+        )
+        .into_owned()
     } else {
-        format!("{} Tab Group ({} tabs)", trimmed_name, tab_count)
+        t!(
+            "titlebar.group.aria_named",
+            name = trimmed_name,
+            count = tab_count
+        )
+        .into_owned()
     };
 
     let mut pill_resp_out = None;
@@ -221,23 +275,7 @@ pub(crate) fn render_horizontal_group_pill(
     let resp = pill_resp_out.expect("group pill canvas rendered");
 
     if !ui.is_dragging() {
-        let state_hint = if collapsed {
-            "Click to expand"
-        } else {
-            "Click to collapse"
-        };
-        let display = if trimmed_name.is_empty() {
-            format!("{} Group", group.color.label())
-        } else {
-            trimmed_name
-        };
-        ui.tooltip(
-            &resp,
-            format_args!(
-                "{display} ({tab_count} {}) · {state_hint}",
-                if tab_count == 1 { "tab" } else { "tabs" }
-            ),
-        );
+        ui.tooltip(&resp, group_tooltip(group));
     }
 
     if resp.clicked() {
@@ -263,35 +301,45 @@ pub(crate) fn render_group_context_menu(
     let current_color = group.color;
     ui.context_menu(anchor)
         .children(|ui| {
-            if ui.menu_item("Rename Group…").icon(IconName::Edit).clicked() {
+            if ui
+                .menu_item(t!("titlebar.menu.rename_group"))
+                .icon(IconName::Edit)
+                .clicked()
+            {
                 actions.push(TitlebarAction::RequestEditGroup(group_id));
             }
-            ui.submenu("Color").icon(IconName::Palette).children(|ui| {
-                for &color in TabColor::ALL {
-                    if ui
-                        .menu_item(color.label())
-                        .icon(tab_color_swatch(color))
-                        .checked(current_color == color)
-                        .clicked()
-                    {
-                        actions.push(TitlebarAction::SetGroupColor(group_id, color));
+            ui.submenu(t!("titlebar.menu.color"))
+                .icon(IconName::Palette)
+                .children(|ui| {
+                    for &color in TabColor::ALL {
+                        if ui
+                            .menu_item(tab_color_label(color))
+                            .icon(tab_color_swatch(color))
+                            .checked(current_color == color)
+                            .clicked()
+                        {
+                            actions.push(TitlebarAction::SetGroupColor(group_id, color));
+                        }
                     }
-                }
-            });
+                });
             ui.menu_separator();
             if ui
-                .menu_item("New Tab in Group")
+                .menu_item(t!("titlebar.menu.new_tab_in_group"))
                 .icon(IconName::Plus)
                 .clicked()
             {
                 actions.push(TitlebarAction::NewTabInGroup(group_id));
             }
             ui.menu_separator();
-            if ui.menu_item("Ungroup").icon(IconName::Layers).clicked() {
+            if ui
+                .menu_item(t!("titlebar.menu.ungroup"))
+                .icon(IconName::Layers)
+                .clicked()
+            {
                 actions.push(TitlebarAction::Ungroup(group_id));
             }
             if ui
-                .menu_item("Close Group")
+                .menu_item(t!("titlebar.menu.close_group"))
                 .icon(IconName::Trash)
                 .danger()
                 .clicked()

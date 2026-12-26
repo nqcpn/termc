@@ -8,18 +8,21 @@ mod profiles;
 mod sftp;
 mod terminal;
 
+use std::borrow::Cow;
+use std::fmt::Display;
 use std::path::Path;
 
 use cpui::{Color, Font, IconName, Rect, Scrollbar, Sizing, Ui};
 
+use crate::i18n::{LanguagePreference, t};
 use crate::profile::SshProfile;
 use crate::session::ShellProfile;
 use crate::settings::AppSettings;
-use crate::ui::ChromeColors;
 use crate::ui::profiles::{ProfilePanelAction, ProfilePanelState};
+use crate::ui::{ChromeColors, truncate_for_width};
 
 /// Width of the left category navigation sidebar in logical pixels.
-pub const SETTINGS_SIDEBAR_WIDTH: f32 = 210.0;
+pub const SETTINGS_SIDEBAR_WIDTH: f32 = 236.0;
 
 /// Preset scrollback history capacities exposed in Terminal settings.
 pub const SCROLLBACK_PRESETS: &[usize] = &[2_000, 5_000, 10_000, 50_000];
@@ -48,25 +51,25 @@ impl SettingsCategory {
         Self::About,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Self::Appearance => "Appearance",
-            Self::Terminal => "Terminal",
-            Self::Profiles => "Profiles & Connections",
-            Self::Sftp => "SFTP",
-            Self::Hotkeys => "Hotkeys",
-            Self::About => "About",
+            Self::Appearance => t!("settings.categories.appearance"),
+            Self::Terminal => t!("settings.categories.terminal"),
+            Self::Profiles => t!("settings.categories.profiles"),
+            Self::Sftp => t!("settings.categories.sftp"),
+            Self::Hotkeys => t!("settings.categories.hotkeys"),
+            Self::About => t!("settings.categories.about"),
         }
     }
 
-    pub const fn subtitle(self) -> &'static str {
+    pub fn subtitle(self) -> Cow<'static, str> {
         match self {
-            Self::Appearance => "Configure default tab layout and window chrome behavior.",
-            Self::Terminal => "Choose default local shell, font size, cursor, and scrollback.",
-            Self::Profiles => "Manage saved SSH profiles, groups, and ~/.ssh/config imports.",
-            Self::Sftp => "Configure defaults for the per-tab SFTP file browser sidebar.",
-            Self::Hotkeys => "Reference of keyboard and mouse shortcuts available in Termc.",
-            Self::About => "Version, stack details, and local configuration file paths.",
+            Self::Appearance => t!("settings.categories.appearance_subtitle"),
+            Self::Terminal => t!("settings.categories.terminal_subtitle"),
+            Self::Profiles => t!("settings.categories.profiles_subtitle"),
+            Self::Sftp => t!("settings.categories.sftp_subtitle"),
+            Self::Hotkeys => t!("settings.categories.hotkeys_subtitle"),
+            Self::About => t!("settings.categories.about_subtitle"),
         }
     }
 
@@ -86,6 +89,9 @@ impl SettingsCategory {
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub struct SettingsTestRects {
+    pub language_auto_btn: Option<Rect>,
+    pub language_en_btn: Option<Rect>,
+    pub language_zh_cn_btn: Option<Rect>,
     pub horizontal_tabs_btn: Option<Rect>,
     pub vertical_tabs_btn: Option<Rect>,
     pub collapse_rail_switch: Option<Rect>,
@@ -121,6 +127,7 @@ pub struct SettingsViewState {
 pub enum SettingsAction {
     Close,
     SelectCategory(SettingsCategory),
+    SetLanguage(LanguagePreference),
     SetDefaultVerticalTabs(bool),
     SetDefaultVerticalRailCollapsed(bool),
     SetRestorePreviousSession(bool),
@@ -278,7 +285,7 @@ fn render_sidebar(
                     ui.icon(IconName::Gear)
                         .size(16)
                         .text_color(ChromeColors::TAB_ACCENT);
-                    ui.text("Settings")
+                    ui.text(t!("settings.title"))
                         .text_size(14.5)
                         .font_semibold()
                         .text_color(ChromeColors::TEXT_PRIMARY);
@@ -299,7 +306,7 @@ fn render_sidebar(
                     let label = category.label();
                     let icon = category.icon();
 
-                    let resp = ui.canvas(Sizing::FILL, 34).aria_label(label).paint(|p| {
+                    let resp = ui.canvas(Sizing::FILL, 34).aria_label(&label).paint(|p| {
                         let (w, h) = p.size();
                         let hovered = p.response().hovered();
                         if active {
@@ -340,15 +347,24 @@ fn render_sidebar(
                             icon_color,
                         );
                         let font = Font::ui(12.0);
-                        p.text(font, (32.0, (h - 15.0) * 0.5), label, text_color);
-
-                        if let Some(count) = count_badge {
+                        let badge_layout = count_badge.map(|count| {
                             let count_str = count.to_string();
                             let badge_font = Font::ui(10.5);
                             let cw = p.measure(badge_font, &count_str);
                             let bw = (cw + 8.0).max(18.0);
-                            let bh = 16.0;
                             let bx = w - bw - 8.0;
+                            (count_str, badge_font, cw, bw, bx)
+                        });
+                        let label_right = badge_layout
+                            .as_ref()
+                            .map_or(w - 10.0, |(_, _, _, _, bx)| bx - 6.0);
+                        let avail = (label_right - 32.0).max(24.0);
+                        let display_label =
+                            truncate_for_width(&label, avail, |s| p.measure(font, s));
+                        p.text(font, (32.0, (h - 15.0) * 0.5), &display_label, text_color);
+
+                        if let Some((count_str, badge_font, cw, bw, bx)) = badge_layout {
+                            let bh = 16.0;
                             let by = (h - bh) * 0.5;
                             p.rounded(
                                 Rect::new(bx, by, bw, bh),
@@ -391,7 +407,7 @@ fn render_sidebar(
                 ui.text(format_args!("Termc v{}", env!("CARGO_PKG_VERSION")))
                     .text_size(11)
                     .text_color(ChromeColors::TEXT_MUTED);
-                ui.text("Esc to close")
+                ui.text(t!("settings.esc_to_close"))
                     .text_size(10.5)
                     .text_color(ChromeColors::TEXT_MUTED.alpha(0.75));
             });
@@ -425,12 +441,13 @@ fn render_header(
                     .truncate();
             });
 
-            let done_btn = ui.button("Done").small().outline().response();
+            let done_btn = ui.button(t!("common.done")).small().outline().response();
             if done_btn.clicked() {
                 actions.push(SettingsAction::Close);
             }
 
-            let close_resp = ui.canvas(28, 28).aria_label("Close Settings").paint(|p| {
+            let close_label = t!("settings.close");
+            let close_resp = ui.canvas(28, 28).aria_label(&close_label).paint(|p| {
                 let (w, h) = p.size();
                 let hovered = p.response().hovered();
                 if hovered {
@@ -447,7 +464,7 @@ fn render_header(
                 };
                 p.icon(IconName::Close, Rect::new(7.0, 7.0, 14.0, 14.0), color);
             });
-            ui.tooltip(&close_resp, "Close Settings (Esc)");
+            ui.tooltip(&close_resp, t!("settings.close_tooltip"));
             #[cfg(test)]
             {
                 state.close_button_rect = Some(close_resp.rect());
@@ -462,8 +479,8 @@ fn render_header(
 /// control slot on right.
 pub(super) fn setting_row(
     ui: &mut Ui<'_>,
-    title: &str,
-    description: &str,
+    title: impl Display,
+    description: impl Display,
     control: impl FnOnce(&mut Ui<'_>),
 ) {
     ui.row()

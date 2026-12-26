@@ -2,7 +2,9 @@
 
 use cpui::{Color, Rect, Ui};
 
+use crate::i18n::t;
 use crate::tabs::{TabColor, TabGroupId};
+use crate::ui::titlebar::tab_color_label;
 
 pub const EDIT_GROUP_DIALOG_KEY: &str = "edit-tab-group";
 
@@ -30,12 +32,12 @@ pub fn render_edit_group_dialog(
     let mut decision = None;
 
     ui.dialog(EDIT_GROUP_DIALOG_KEY)
-        .title("Edit Tab Group")
+        .title(t!("titlebar.edit_group_dialog.title"))
         .children(|ui| {
             ui.column().w_fill().gap(12).children(|ui| {
                 let input = ui
                     .text_input(&mut state.name)
-                    .placeholder("Group name (optional)")
+                    .placeholder(t!("titlebar.edit_group_dialog.placeholder"))
                     .autofocus()
                     .clearable()
                     .w_fill()
@@ -50,12 +52,15 @@ pub fn render_edit_group_dialog(
                 }
 
                 ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("Group Color").text_size(12).muted();
+                    ui.text(t!("titlebar.edit_group_dialog.group_color"))
+                        .text_size(12)
+                        .muted();
                     ui.row().gap(8).items_center().children(|ui| {
                         for &color in TabColor::ALL {
                             let selected = state.color == color;
                             let hex = Color::hex(color.hex());
-                            let swatch = ui.canvas(26, 26).aria_label(color.label()).paint(|p| {
+                            let color_label = tab_color_label(color);
+                            let swatch = ui.canvas(26, 26).aria_label(&color_label).paint(|p| {
                                 let hovered = p.response().hovered();
                                 if selected {
                                     p.rounded(
@@ -80,7 +85,7 @@ pub fn render_edit_group_dialog(
                                     p.rounded(Rect::new(4.0, 4.0, 18.0, 18.0), 9.0, hex);
                                 }
                             });
-                            ui.tooltip(&swatch, color.label());
+                            ui.tooltip(&swatch, &color_label);
                             if swatch.clicked() {
                                 state.color = color;
                             }
@@ -88,7 +93,7 @@ pub fn render_edit_group_dialog(
                     });
                 });
 
-                ui.text("Leave name empty to show a compact colored dot pill.")
+                ui.text(t!("titlebar.edit_group_dialog.hint"))
                     .text_size(12)
                     .muted();
 
@@ -99,11 +104,11 @@ pub fn render_edit_group_dialog(
                     .pt(4)
                     .children(|ui| {
                         ui.spacer();
-                        if ui.button("Cancel").outline().clicked() {
+                        if ui.button(t!("common.cancel")).outline().clicked() {
                             decision = Some(EditGroupDecision::Cancel);
                             ui.close_dialog(EDIT_GROUP_DIALOG_KEY);
                         }
-                        if ui.button("Save").primary().clicked() || input.submitted() {
+                        if ui.button(t!("common.save")).primary().clicked() || input.submitted() {
                             decision = Some(EditGroupDecision::Save {
                                 name: state.name.trim().to_string(),
                                 color: state.color,

@@ -4,6 +4,7 @@
 
 use cpui::{Align, Color, Font, IconName, Rect, Scrollbar, Sizing, Ui};
 
+use crate::i18n::t;
 use crate::profile::SshProfile;
 use crate::session::ShellProfile;
 use crate::tabs::{TabGroupId, TabId};
@@ -12,14 +13,14 @@ use crate::ui::titlebar::drag::{
     compute_live_drag_feedback, resolve_in_strip_drag_target, should_detach_tab_for_mode,
 };
 use crate::ui::titlebar::group_pill::{
-    group_pill_text_color, group_surface_tint, render_group_context_menu,
+    group_pill_text_color, group_surface_tint, group_tooltip, render_group_context_menu,
 };
 use crate::ui::titlebar::tab_pill::{
     TabStatusBadge, micro_badge_geometry, paint_micro_status_badge, render_tab_context_menu,
 };
 use crate::ui::titlebar::{
     DragFeedbackMode, TabGroupView, TabItemView, TitlebarAction, TitlebarDragContext,
-    WindowTargetView, launcher_menu,
+    WindowTargetView, launcher_menu, tab_color_label,
 };
 use crate::ui::{ChromeColors, truncate_for_width};
 
@@ -479,21 +480,15 @@ fn render_rail_header(
         .items_center()
         .children(|ui| {
             let (icon, tip, aria) = if collapsed_pinned {
-                (
-                    IconName::CollapseRight,
-                    "Expand Tab Rail",
-                    "Expand Tab Rail",
-                )
+                let label = t!("titlebar.rail.expand_tab_rail");
+                (IconName::CollapseRight, label.clone(), label)
             } else {
-                (
-                    IconName::CollapseLeft,
-                    "Collapse Tab Rail",
-                    "Collapse Tab Rail",
-                )
+                let label = t!("titlebar.rail.collapse_tab_rail");
+                (IconName::CollapseLeft, label.clone(), label)
             };
             let btn = ui
                 .canvas(RAIL_TOGGLE_BTN_W as u32, 26)
-                .aria_label(aria)
+                .aria_label(&aria)
                 .paint(|p| {
                     let (_w, h) = p.size();
                     let hovered = p.response().hovered();
@@ -526,13 +521,13 @@ fn render_rail_header(
                     );
                 });
             toggle_rect = btn.rect();
-            ui.tooltip(&btn, tip);
+            ui.tooltip(&btn, &tip);
             if btn.clicked() {
                 actions.push(TitlebarAction::ToggleVerticalRailCollapsed);
             }
 
             if expanded_display {
-                ui.text("Tabs")
+                ui.text(t!("titlebar.rail.tabs"))
                     .text_size(11.5)
                     .text_color(ChromeColors::TEXT_MUTED);
                 ui.row()
@@ -553,7 +548,7 @@ fn render_rail_header(
                         .rounded(4)
                         .bg(ChromeColors::TAB_ACCENT.alpha(0.2))
                         .children(|ui| {
-                            ui.text("Drop")
+                            ui.text(t!("titlebar.rail.drop"))
                                 .text_size(10.5)
                                 .text_color(ChromeColors::TAB_ACCENT);
                         });
@@ -579,9 +574,19 @@ fn render_vertical_group_header(
     let contains_active_tab = group.contains_active_tab;
     let collapsed_active = collapsed && contains_active_tab;
     let aria = if trimmed.is_empty() {
-        format!("{} Group ({} tabs)", group.color.label(), tab_count)
+        t!(
+            "titlebar.group.aria_color",
+            color = tab_color_label(group.color),
+            count = tab_count
+        )
+        .into_owned()
     } else {
-        format!("{} Group ({} tabs)", trimmed, tab_count)
+        t!(
+            "titlebar.group.aria_named",
+            name = trimmed,
+            count = tab_count
+        )
+        .into_owned()
     };
 
     let row_w: Sizing = if expanded_display {
@@ -693,8 +698,9 @@ fn render_vertical_group_header(
                         let label_font = Font::ui(11.5);
                         let label_x = GROUP_EXPANDED_LABEL_X;
                         let avail = (bx - label_x - 6.0).max(12.0);
+                        let unnamed = t!("titlebar.group.unnamed");
                         let (display_text, label_color) = if trimmed.is_empty() {
-                            ("Unnamed Group", ChromeColors::TEXT_MUTED)
+                            (unnamed.as_ref(), ChromeColors::TEXT_MUTED)
                         } else {
                             (trimmed.as_str(), ChromeColors::TEXT_PRIMARY)
                         };
@@ -796,23 +802,7 @@ fn render_vertical_group_header(
     let resp = header_resp_out.expect("vertical group header canvas rendered");
 
     if !ui.is_dragging() {
-        let display = if trimmed.is_empty() {
-            format!("{} Group", group.color.label())
-        } else {
-            trimmed
-        };
-        let hint = if collapsed {
-            "Click to expand"
-        } else {
-            "Click to collapse"
-        };
-        ui.tooltip(
-            &resp,
-            format_args!(
-                "{display} ({tab_count} {}) · {hint}",
-                if tab_count == 1 { "tab" } else { "tabs" }
-            ),
-        );
+        ui.tooltip(&resp, group_tooltip(group));
     }
 
     if resp.clicked() {
@@ -1011,7 +1001,8 @@ fn render_vertical_tab_row(
 
                     // Hover / active close button (`×`).
                     ui.row().pr(4).items_center().children(|ui| {
-                        let close_resp = ui.canvas(20, 20).aria_label("Close Tab").paint(|p| {
+                        let close_label = t!("titlebar.close_tab");
+                        let close_resp = ui.canvas(20, 20).aria_label(&close_label).paint(|p| {
                             let hovered = p.response().hovered();
                             let visible = tab.active || row_hovered || hovered;
                             if !visible {
@@ -1257,9 +1248,10 @@ fn render_rail_launcher_rows(
         .gap(RAIL_LAUNCHER_ROW_GAP)
         .children_with_response(|ui| {
             // Row 1: "+ New Tab".
+            let new_tab_label = t!("titlebar.new_tab");
             let new_tab = ui
                 .canvas(button_w, RAIL_LAUNCHER_ROW_H as u32)
-                .aria_label("New Tab")
+                .aria_label(&new_tab_label)
                 .paint(|p| {
                     let (w, h) = p.size();
                     let hovered = p.response().hovered();
@@ -1282,22 +1274,30 @@ fn render_rail_launcher_rows(
                     );
                     if expanded_display {
                         let font = Font::ui(12.0);
-                        p.text(font, (LABEL_X, (h - 15.0) * 0.5), "New Tab", fg);
+                        let avail = (w - LABEL_X - 8.0).max(12.0);
+                        let label =
+                            truncate_for_width(&new_tab_label, avail, |s| p.measure(font, s));
+                        p.text(font, (LABEL_X, (h - 15.0) * 0.5), &label, fg);
                     }
                 });
             new_tab_rect = new_tab.rect();
             ui.tooltip(
                 &new_tab,
-                format_args!("New {} (Ctrl+Shift+T)", default_shell.name),
+                t!(
+                    "titlebar.new_shell_tooltip",
+                    shell = default_shell.display_name().as_ref()
+                ),
             );
             if new_tab.clicked() {
                 actions.push(TitlebarAction::NewDefaultTab);
             }
 
             // Row 2: launcher dropdown (shell / SSH profiles).
+            let picker_label = t!("titlebar.rail.select_shell_or_ssh_profile");
+            let session_label = t!("titlebar.rail.new_session");
             let picker = ui
                 .canvas(button_w, RAIL_LAUNCHER_ROW_H as u32)
-                .aria_label("Select Shell or SSH Profile")
+                .aria_label(&picker_label)
                 .paint(|p| {
                     let (w, h) = p.size();
                     let hovered = p.response().hovered();
@@ -1320,11 +1320,17 @@ fn render_rail_launcher_rows(
                     );
                     if expanded_display {
                         let font = Font::ui(12.0);
-                        p.text(font, (LABEL_X, (h - 15.0) * 0.5), "New Session", fg);
+                        let avail = (w - LABEL_X - 8.0).max(12.0);
+                        let label =
+                            truncate_for_width(&session_label, avail, |s| p.measure(font, s));
+                        p.text(font, (LABEL_X, (h - 15.0) * 0.5), &label, fg);
                     }
                 });
             picker_rect = picker.rect();
-            ui.tooltip(&picker, "New Tab with Shell or SSH…");
+            ui.tooltip(
+                &picker,
+                t!("titlebar.rail.new_tab_with_shell_or_ssh_tooltip"),
+            );
             // Always open downward from the trigger's start so the menu never covers the
             // chevron row itself in either rail mode.
             let dropdown_open = ui

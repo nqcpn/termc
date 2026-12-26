@@ -1,9 +1,11 @@
 //! SSH profile create/edit form state, validation, and rendering.
 
+use std::fmt::Display;
 use std::path::PathBuf;
 
 use cpui::{FileDialog, Ui};
 
+use crate::i18n::t;
 use crate::profile::{SshAuthMethod, SshProfile};
 use crate::ui::ChromeColors;
 use crate::ui::profiles::ProfilePanelAction;
@@ -79,11 +81,11 @@ impl ProfileFormState {
     pub fn validate(&self) -> Result<(SshProfile, Option<String>), String> {
         let host = self.host.trim();
         if host.is_empty() {
-            return Err("Host cannot be empty.".to_string());
+            return Err(t!("profiles.validation.host_empty").into_owned());
         }
         let username = self.username.trim();
         if username.is_empty() {
-            return Err("Username cannot be empty.".to_string());
+            return Err(t!("profiles.validation.username_empty").into_owned());
         }
         let port: u16 = self
             .port
@@ -91,17 +93,17 @@ impl ProfileFormState {
             .parse()
             .ok()
             .filter(|&p| p > 0)
-            .ok_or_else(|| "Port must be a number between 1 and 65535.".to_string())?;
+            .ok_or_else(|| t!("profiles.validation.port_invalid").into_owned())?;
         let keepalive_secs: u64 = self
             .keepalive_secs
             .trim()
             .parse()
-            .map_err(|_| "KeepAlive interval must be a non-negative integer.".to_string())?;
+            .map_err(|_| t!("profiles.validation.keepalive_invalid").into_owned())?;
 
         let auth = if self.use_private_key {
             let kp = self.key_path.trim();
             if kp.is_empty() {
-                return Err("Private key path cannot be empty.".to_string());
+                return Err(t!("profiles.validation.key_path_empty").into_owned());
             }
             SshAuthMethod::PrivateKey {
                 key_path: PathBuf::from(kp),
@@ -157,41 +159,55 @@ pub(crate) fn render_profile_form(
     let mut close_form = false;
 
     ui.scroll().fill().gap(10).children(|ui| {
-        labeled_input(ui, "Profile Name", &mut form.name, "e.g. Prod API");
-        labeled_input(ui, "Group (optional)", &mut form.group, "e.g. Production");
+        labeled_input(
+            ui,
+            t!("profiles.form.profile_name"),
+            &mut form.name,
+            &t!("profiles.form.profile_name_placeholder"),
+        );
+        labeled_input(
+            ui,
+            t!("profiles.form.group"),
+            &mut form.group,
+            &t!("profiles.form.group_placeholder"),
+        );
 
         ui.row().w_fill().gap(8).children(|ui| {
             ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("Host").text_size(12).muted();
+                ui.text(t!("profiles.form.host")).text_size(12).muted();
                 ui.text_input(&mut form.host)
-                    .placeholder("192.168.1.10 or example.com")
+                    .placeholder(t!("profiles.form.host_placeholder"))
                     .w_fill();
             });
-            ui.column().w(84).gap(4).children(|ui| {
-                ui.text("Port").text_size(12).muted();
+            ui.column().w(96).gap(4).children(|ui| {
+                ui.text(t!("profiles.form.port")).text_size(12).muted();
                 ui.text_input(&mut form.port).placeholder("22").w_fill();
             });
         });
 
-        labeled_input(ui, "Username", &mut form.username, "root");
+        labeled_input(ui, t!("profiles.form.username"), &mut form.username, "root");
 
         // Auth method selector.
         ui.column().w_fill().gap(4).children(|ui| {
-            ui.text("Authentication").text_size(12).muted();
+            ui.text(t!("profiles.form.authentication"))
+                .text_size(12)
+                .muted();
             ui.row().w_fill().gap(8).children(|ui| {
+                let pw_label = t!("profiles.auth.password");
                 let pw_btn = if !form.use_private_key {
-                    ui.button("Password").small().primary()
+                    ui.button(pw_label).small().primary()
                 } else {
-                    ui.button("Password").small().outline()
+                    ui.button(pw_label).small().outline()
                 };
                 if pw_btn.clicked() {
                     form.use_private_key = false;
                 }
 
+                let key_label = t!("profiles.auth.private_key");
                 let key_btn = if form.use_private_key {
-                    ui.button("Private Key").small().primary()
+                    ui.button(key_label).small().primary()
                 } else {
-                    ui.button("Private Key").small().outline()
+                    ui.button(key_label).small().outline()
                 };
                 if key_btn.clicked() {
                     form.use_private_key = true;
@@ -201,13 +217,19 @@ pub(crate) fn render_profile_form(
 
         if form.use_private_key {
             ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("Private Key Path").text_size(12).muted();
+                ui.text(t!("profiles.form.key_path")).text_size(12).muted();
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     ui.text_input(&mut form.key_path)
                         .placeholder(r"C:\Users\you\.ssh\id_ed25519")
                         .w_fill();
-                    if ui.button("Browse…").small().outline().clicked() {
-                        let mut dlg = FileDialog::open_file().title("Select SSH Private Key");
+                    if ui
+                        .button(t!("profiles.form.browse"))
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        let mut dlg =
+                            FileDialog::open_file().title(t!("profiles.form.select_key_title"));
                         if let Some(ssh_dir) = dirs::home_dir().map(|h| h.join(".ssh"))
                             && ssh_dir.is_dir()
                         {
@@ -219,13 +241,13 @@ pub(crate) fn render_profile_form(
             });
 
             ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("Key Passphrase (saved in Windows Credential Manager)")
+                ui.text(t!("profiles.form.passphrase_label"))
                     .text_size(12)
                     .muted();
                 let ph = if form.editing_id.is_some() {
-                    "Leave blank to keep existing passphrase"
+                    t!("profiles.form.passphrase_edit_placeholder")
                 } else {
-                    "Optional passphrase"
+                    t!("profiles.form.passphrase_new_placeholder")
                 };
                 ui.text_input(&mut form.secret)
                     .password()
@@ -234,13 +256,13 @@ pub(crate) fn render_profile_form(
             });
         } else {
             ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("Password (saved in Windows Credential Manager)")
+                ui.text(t!("profiles.form.password_label"))
                     .text_size(12)
                     .muted();
                 let ph = if form.editing_id.is_some() {
-                    "Leave blank to keep existing or prompt on connect"
+                    t!("profiles.form.password_edit_placeholder")
                 } else {
-                    "Optional — will prompt on connect if blank"
+                    t!("profiles.form.password_new_placeholder")
                 };
                 ui.text_input(&mut form.secret)
                     .password()
@@ -251,7 +273,7 @@ pub(crate) fn render_profile_form(
 
         labeled_input(
             ui,
-            "KeepAlive Interval (seconds, 0 = disabled)",
+            t!("profiles.form.keepalive_label"),
             &mut form.keepalive_secs,
             "30",
         );
@@ -264,10 +286,13 @@ pub(crate) fn render_profile_form(
     });
 
     ui.row().w_fill().gap(8).justify_end().pt(8).children(|ui| {
-        if ui.button("Cancel").outline().clicked() {
+        if ui.button(t!("common.cancel")).outline().clicked() {
             close_form = true;
         }
-        let save_resp = ui.button("Save Profile").primary().response();
+        let save_resp = ui
+            .button(t!("profiles.form.save_profile"))
+            .primary()
+            .response();
         #[cfg(test)]
         {
             form.save_btn_rect = Some(save_resp.rect());
@@ -289,7 +314,7 @@ pub(crate) fn render_profile_form(
     close_form
 }
 
-fn labeled_input(ui: &mut Ui<'_>, label: &str, value: &mut String, placeholder: &str) {
+fn labeled_input(ui: &mut Ui<'_>, label: impl Display, value: &mut String, placeholder: &str) {
     ui.column().w_fill().gap(4).children(|ui| {
         ui.text(label).text_size(12).muted();
         ui.text_input(value).placeholder(placeholder).w_fill();

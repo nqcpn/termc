@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod i18n;
 mod profile;
 mod session;
 mod settings;
@@ -18,6 +19,8 @@ mod windows_sftp_drag;
 use cpui::{Appearance, Bitmap, FontSpec, Options};
 
 use crate::app::TermcApp;
+
+rust_i18n::i18n!("locales", fallback = "en");
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 

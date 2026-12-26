@@ -5,11 +5,12 @@ use std::sync::OnceLock;
 
 use cpui::{Bitmap, Color, IconName, Rect, Shortcut, Sizing, Ui};
 
+use crate::i18n::t;
 use crate::tabs::TabColor;
 use crate::ui::titlebar::drag::{InsertEdge, TabDragPayload};
 use crate::ui::titlebar::group_pill::group_menu_label;
 use crate::ui::titlebar::{
-    TITLEBAR_HEIGHT, TabGroupView, TabItemView, TitlebarAction, WindowTargetView,
+    TITLEBAR_HEIGHT, TabGroupView, TabItemView, TitlebarAction, WindowTargetView, tab_color_label,
 };
 use crate::ui::{ChromeColors, truncate_for_width};
 
@@ -295,7 +296,8 @@ pub(crate) fn render_tab_pill(
                     body_resp_out = Some(body_resp);
 
                     // Tab close button (`×`).
-                    let close_resp = ui.canvas(18, 18).aria_label("Close Tab").paint(|p| {
+                    let close_label = t!("titlebar.close_tab");
+                    let close_resp = ui.canvas(18, 18).aria_label(&close_label).paint(|p| {
                         let hovered = p.response().hovered();
                         if hovered {
                             p.rounded(
@@ -382,42 +384,48 @@ pub(crate) fn render_tab_context_menu(
 ) -> bool {
     ui.context_menu(anchor)
         .children(|ui| {
-            if ui.menu_item("Rename…").icon(IconName::Edit).clicked() {
+            if ui
+                .menu_item(t!("titlebar.menu.rename"))
+                .icon(IconName::Edit)
+                .clicked()
+            {
                 actions.push(TitlebarAction::RequestRenameTab(tab.id));
             }
-            ui.submenu("Color").icon(IconName::Palette).children(|ui| {
-                if ui
-                    .menu_item("Default")
-                    .icon(IconName::Ban)
-                    .checked(tab.color.is_none())
-                    .clicked()
-                {
-                    actions.push(TitlebarAction::SetTabColor(tab.id, None));
-                }
-                ui.menu_separator();
-                for &color in TabColor::ALL {
+            ui.submenu(t!("titlebar.menu.color"))
+                .icon(IconName::Palette)
+                .children(|ui| {
                     if ui
-                        .menu_item(color.label())
-                        .icon(tab_color_swatch(color))
-                        .checked(tab.color == Some(color))
+                        .menu_item(t!("titlebar.menu.color_default"))
+                        .icon(IconName::Ban)
+                        .checked(tab.color.is_none())
                         .clicked()
                     {
-                        actions.push(TitlebarAction::SetTabColor(tab.id, Some(color)));
+                        actions.push(TitlebarAction::SetTabColor(tab.id, None));
                     }
-                }
-            });
+                    ui.menu_separator();
+                    for &color in TabColor::ALL {
+                        if ui
+                            .menu_item(tab_color_label(color))
+                            .icon(tab_color_swatch(color))
+                            .checked(tab.color == Some(color))
+                            .clicked()
+                        {
+                            actions.push(TitlebarAction::SetTabColor(tab.id, Some(color)));
+                        }
+                    }
+                });
             ui.menu_separator();
             match tab.group_id {
                 None => {
                     if ui
-                        .menu_item("Add Tab to New Group")
+                        .menu_item(t!("titlebar.menu.add_tab_to_new_group"))
                         .icon(IconName::FolderPlus)
                         .clicked()
                     {
                         actions.push(TitlebarAction::CreateGroupWithTab(tab.id));
                     }
                     if !groups.is_empty() {
-                        ui.submenu("Add Tab to Group")
+                        ui.submenu(t!("titlebar.menu.add_tab_to_group"))
                             .icon(IconName::Layers)
                             .children(|ui| {
                                 for group in groups {
@@ -436,14 +444,14 @@ pub(crate) fn render_tab_context_menu(
                 }
                 Some(current_gid) => {
                     if ui
-                        .menu_item("Remove from Group")
+                        .menu_item(t!("titlebar.menu.remove_from_group"))
                         .icon(IconName::Layers)
                         .clicked()
                     {
                         actions.push(TitlebarAction::RemoveTabFromGroup(tab.id));
                     }
                     if ui
-                        .menu_item("Add Tab to New Group")
+                        .menu_item(t!("titlebar.menu.add_tab_to_new_group"))
                         .icon(IconName::FolderPlus)
                         .clicked()
                     {
@@ -452,7 +460,7 @@ pub(crate) fn render_tab_context_menu(
                     let other_groups: Vec<&TabGroupView> =
                         groups.iter().filter(|g| g.id != current_gid).collect();
                     if !other_groups.is_empty() {
-                        ui.submenu("Move to Group")
+                        ui.submenu(t!("titlebar.menu.move_to_group"))
                             .icon(IconName::Folder)
                             .children(|ui| {
                                 for group in other_groups {
@@ -472,7 +480,7 @@ pub(crate) fn render_tab_context_menu(
             }
             ui.menu_separator();
             if ui
-                .menu_item("Move to New Window")
+                .menu_item(t!("titlebar.menu.move_to_new_window"))
                 .icon(IconName::ExternalLink)
                 .disabled(tab_count <= 1)
                 .clicked()
@@ -480,7 +488,7 @@ pub(crate) fn render_tab_context_menu(
                 actions.push(TitlebarAction::DetachTab(tab.id));
             }
             if !other_windows.is_empty() {
-                ui.submenu("Merge into Window")
+                ui.submenu(t!("titlebar.menu.merge_into_window"))
                     .icon(IconName::WindowRestore)
                     .children(|ui| {
                         for target in other_windows {
@@ -495,7 +503,7 @@ pub(crate) fn render_tab_context_menu(
             }
             ui.menu_separator();
             if ui
-                .menu_item("Close")
+                .menu_item(t!("titlebar.menu.close"))
                 .icon(IconName::Close)
                 .shortcut(Shortcut::new('w').ctrl().shift())
                 .clicked()
@@ -503,13 +511,17 @@ pub(crate) fn render_tab_context_menu(
                 actions.push(TitlebarAction::CloseTab(tab.id));
             }
             if ui
-                .menu_item("Close Others")
+                .menu_item(t!("titlebar.menu.close_others"))
                 .disabled(tab_count <= 1)
                 .clicked()
             {
                 actions.push(TitlebarAction::CloseOtherTabs(tab.id));
             }
-            if ui.menu_item("Close All").danger().clicked() {
+            if ui
+                .menu_item(t!("titlebar.menu.close_all"))
+                .danger()
+                .clicked()
+            {
                 actions.push(TitlebarAction::CloseAllTabs);
             }
         })

@@ -35,14 +35,14 @@ pub enum SessionTarget {
 impl SessionTarget {
     pub fn display_name(&self) -> String {
         match self {
-            Self::Local(shell) => shell.name.clone(),
+            Self::Local(shell) => shell.display_name().into_owned(),
             Self::Ssh(profile) => profile.name.clone(),
         }
     }
 
     pub fn detail_label(&self) -> String {
         match self {
-            Self::Local(shell) => shell.name.clone(),
+            Self::Local(shell) => shell.display_name().into_owned(),
             Self::Ssh(profile) => {
                 format!(
                     "SSH · {}@{}:{}",
@@ -448,7 +448,7 @@ impl TabManager {
             .map(|pane| pane.terminal.title().to_string())
         {
             Some(title) if !title.is_empty() => title,
-            _ => "Terminal".to_string(),
+            _ => crate::i18n::t!("app.window.default_title").into_owned(),
         }
     }
 

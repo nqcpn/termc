@@ -1,7 +1,10 @@
 //! About settings category: version, stack info, and config file paths.
 
+use std::fmt::Display;
+
 use cpui::{Color, IconName, Ui};
 
+use crate::i18n::t;
 use crate::ui::ChromeColors;
 use crate::ui::settings::{SettingsAction, SettingsViewContext};
 
@@ -42,7 +45,7 @@ pub(super) fn render_about_category(
                     ui.badge(format!("v{}", env!("CARGO_PKG_VERSION")))
                         .primary();
                 });
-                ui.text(env!("CARGO_PKG_DESCRIPTION"))
+                ui.text(t!("settings_pages.about.description"))
                     .text_size(12)
                     .text_color(ChromeColors::TEXT_MUTED);
             });
@@ -54,13 +57,24 @@ pub(super) fn render_about_category(
         .rounded(8)
         .bg(Color::hex(0x161b26))
         .border(1, ChromeColors::BORDER)
-        .overflow_hidden()
         .children(|ui| {
-            section_header(ui, "Runtime & UI Stack");
-            info_kv_row(ui, "Language", "Rust (Edition 2024)");
-            info_kv_row(ui, "UI Framework", "CPUI 0.4.3");
-            info_kv_row(ui, "Terminal Engine", "alacritty_terminal 0.26.0");
-            info_kv_row(ui, "SSH & SFTP", "russh 0.67.1 · russh-sftp 4.0.0");
+            section_header(ui, t!("settings_pages.about.stack_title"));
+            info_kv_row(
+                ui,
+                t!("settings_pages.about.language"),
+                "Rust (Edition 2024)",
+            );
+            info_kv_row(ui, t!("settings_pages.about.ui_framework"), "CPUI 0.4.3");
+            info_kv_row(
+                ui,
+                t!("settings_pages.about.terminal_engine"),
+                "alacritty_terminal 0.26.0",
+            );
+            info_kv_row(
+                ui,
+                t!("settings_pages.about.ssh_sftp"),
+                "russh 0.67.1 · russh-sftp 4.0.0",
+            );
         });
 
     // Config paths card.
@@ -78,20 +92,35 @@ pub(super) fn render_about_category(
         .rounded(8)
         .bg(Color::hex(0x161b26))
         .border(1, ChromeColors::BORDER)
-        .overflow_hidden()
         .children(|ui| {
-            section_header(ui, "Configuration Files");
-            path_row(ui, "Config Directory", &config_dir_display, actions);
-            path_row(ui, "Settings File", &settings_path_display, actions);
-            path_row(ui, "SSH Profiles File", &profiles_path_display, actions);
+            section_header(ui, t!("settings_pages.about.config_files_title"));
+            path_row(
+                ui,
+                t!("settings_pages.about.config_dir"),
+                &config_dir_display,
+                actions,
+            );
+            path_row(
+                ui,
+                t!("settings_pages.about.settings_file"),
+                &settings_path_display,
+                actions,
+            );
+            path_row(
+                ui,
+                t!("settings_pages.about.profiles_file"),
+                &profiles_path_display,
+                actions,
+            );
         });
 }
 
-fn section_header(ui: &mut Ui<'_>, title: &str) {
+fn section_header(ui: &mut Ui<'_>, title: impl Display) {
     ui.row()
         .w_fill()
         .px(16)
         .py(10)
+        .rounded_t(7)
         .bg(ChromeColors::TAB_INACTIVE_BG)
         .items_center()
         .children(|ui| {
@@ -102,7 +131,7 @@ fn section_header(ui: &mut Ui<'_>, title: &str) {
         });
 }
 
-fn info_kv_row(ui: &mut Ui<'_>, label: &str, value: &str) {
+fn info_kv_row(ui: &mut Ui<'_>, label: impl Display, value: &str) {
     ui.row()
         .w_fill()
         .h(1)
@@ -118,7 +147,7 @@ fn info_kv_row(ui: &mut Ui<'_>, label: &str, value: &str) {
             ui.text(label)
                 .text_size(12)
                 .text_color(ChromeColors::TEXT_MUTED)
-                .w(150);
+                .w(170);
             ui.text(value)
                 .mono()
                 .text_size(12)
@@ -126,7 +155,7 @@ fn info_kv_row(ui: &mut Ui<'_>, label: &str, value: &str) {
         });
 }
 
-fn path_row(ui: &mut Ui<'_>, label: &str, path: &str, actions: &mut Vec<SettingsAction>) {
+fn path_row(ui: &mut Ui<'_>, label: impl Display, path: &str, actions: &mut Vec<SettingsAction>) {
     ui.row()
         .w_fill()
         .h(1)
@@ -150,7 +179,7 @@ fn path_row(ui: &mut Ui<'_>, label: &str, path: &str, actions: &mut Vec<Settings
                     .truncate();
             });
             if ui
-                .button("Copy")
+                .button(t!("common.copy"))
                 .icon(IconName::Copy)
                 .small()
                 .outline()
