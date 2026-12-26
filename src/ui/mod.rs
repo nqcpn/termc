@@ -1,7 +1,8 @@
-//! Reusable UI chrome modules for Termc (titlebar, statusbar, notifications, SSH profiles & modals).
+//! Reusable UI chrome modules for Termc (titlebar, statusbar, notifications, settings, SSH profiles & modals).
 
 pub mod notifications;
 pub mod profiles;
+pub mod settings;
 pub mod sftp;
 pub mod statusbar;
 pub mod titlebar;

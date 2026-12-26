@@ -1,14 +1,18 @@
-//! Modal overlays & sheets: SSH Profiles manager, Host Key verification,
-//! runtime Password/Passphrase prompt, and Rename Tab dialog.
+//! Modal overlays & full-workspace Settings view, Host Key verification,
+//! runtime Password/Passphrase prompt, Rename Tab dialog, and Edit Group dialog.
 
-use cpui::Ui;
+use cpui::{Key, KeyCode, Shortcut, Ui};
 
 use crate::profile::{SshImportReport, SshProfile, load_default_ssh_config};
+use crate::settings::AppSettings;
 use crate::tabs::{PaneId, TabColor, TabGroupId, TabId};
 use crate::ui::profiles::{
-    HOST_KEY_DIALOG_KEY, HostKeyModalDecision, PROFILES_SHEET_KEY, ProfileNotice,
-    ProfilePanelAction, ProfilePanelState, SECRET_PROMPT_DIALOG_KEY, SecretPromptDecision,
-    SecretPromptState, render_host_key_dialog, render_profiles_sheet, render_secret_prompt_dialog,
+    HOST_KEY_DIALOG_KEY, HostKeyModalDecision, ProfileNotice, ProfilePanelAction,
+    ProfilePanelState, SECRET_PROMPT_DIALOG_KEY, SecretPromptDecision, SecretPromptState,
+    render_host_key_dialog, render_secret_prompt_dialog,
+};
+use crate::ui::settings::{
+    SettingsAction, SettingsCategory, SettingsViewContext, SettingsViewState, render_settings_view,
 };
 use crate::ui::statusbar::STATUSBAR_HEIGHT;
 use crate::ui::titlebar::{
@@ -18,11 +22,11 @@ use crate::ui::titlebar::{
 
 use super::TermcApp;
 
-/// State for all modal dialogs and sheets hosted by a window.
+/// State for all modal dialogs, sheets, and the Tabby-style Settings view hosted by a window.
 #[derive(Default)]
 pub(super) struct OverlayState {
+    pub(super) settings: SettingsViewState,
     pub(super) profile_panel: ProfilePanelState,
-    pub(super) profiles_sheet_was_open: bool,
     pub(super) secret_prompt: Option<SecretPromptState>,
     pub(super) rename_tab: Option<RenameTabState>,
     pub(super) edit_group: Option<EditGroupState>,
@@ -39,10 +43,10 @@ impl OverlayState {
             || self.active_host_key_pane.is_some()
     }
 
-    /// True when any overlay or sheet should block auto-focusing the terminal.
+    /// True when any overlay or the Settings view should block auto-focusing the terminal.
     pub(super) fn has_blocking_dialog(&self, ui: &Ui<'_>) -> bool {
         self.has_modal_input_capture()
-            || ui.is_dialog_open(PROFILES_SHEET_KEY)
+            || self.settings.open
             || ui.is_dialog_open(RENAME_TAB_DIALOG_KEY)
             || ui.is_dialog_open(EDIT_GROUP_DIALOG_KEY)
     }
@@ -98,7 +102,17 @@ impl OverlayState {
 }
 
 impl TermcApp {
-    pub(super) fn open_profiles_sheet(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn sync_terminal_blur_for_settings(&mut self) {
+        self.window.viewport.terminal_focused = false;
+        self.window.viewport.pending_focus_terminal = false;
+        self.window.viewport.clear_selection_drag();
+        if let Some(pane) = self.window.tabs.active_pane_mut() {
+            pane.terminal.set_focused(false);
+            pane.terminal.set_preedit("");
+        }
+    }
+
+    fn prepare_profiles_panel(&mut self) {
         self.window.overlays.profile_panel.form = None;
         self.window.overlays.profile_panel.notice = None;
         let groups = self.services.profile_store.groups();
@@ -106,7 +120,114 @@ impl TermcApp {
             .overlays
             .profile_panel
             .clear_stale_filters(self.services.profile_store.profiles(), &groups);
-        ui.open_dialog(PROFILES_SHEET_KEY);
+    }
+
+    pub(super) fn open_settings(&mut self, ui: &mut Ui<'_>) {
+        self.window.overlays.settings.open = true;
+        if self.window.overlays.settings.active_category == SettingsCategory::Profiles {
+            self.prepare_profiles_panel();
+            self.window.overlays.profile_panel.focus_search_pending = true;
+        }
+        self.sync_terminal_blur_for_settings();
+        ui.clear_focus();
+        ui.waker().wake();
+    }
+
+    pub(super) fn close_settings(&mut self, ui: &mut Ui<'_>) {
+        if !self.window.overlays.settings.open {
+            return;
+        }
+        self.window.overlays.settings.open = false;
+        self.window.overlays.profile_panel.form = None;
+        self.window.overlays.profile_panel.focus_search_pending = false;
+        self.window.overlays.profile_panel.search_was_focused = false;
+        self.window.overlays.profile_panel.search_select_all_pending = false;
+        if !self.has_blocking_modal(ui) {
+            self.window.viewport.request_focus();
+        }
+        ui.waker().wake();
+    }
+
+    pub(super) fn toggle_settings(&mut self, ui: &mut Ui<'_>) {
+        if self.window.overlays.settings.open {
+            self.close_settings(ui);
+        } else {
+            self.open_settings(ui);
+        }
+    }
+
+    pub(super) fn toggle_settings_from_button(&mut self, ui: &mut Ui<'_>) {
+        if self.window.overlays.settings.open {
+            if self.window.overlays.settings.active_category == SettingsCategory::Profiles {
+                self.window.overlays.settings.active_category =
+                    self.window.overlays.settings.last_non_profiles_category;
+                self.window.overlays.profile_panel.form = None;
+                self.sync_terminal_blur_for_settings();
+                ui.clear_focus();
+                ui.waker().wake();
+            } else {
+                self.close_settings(ui);
+            }
+        } else {
+            if self.window.overlays.settings.active_category == SettingsCategory::Profiles {
+                self.window.overlays.settings.active_category =
+                    self.window.overlays.settings.last_non_profiles_category;
+            }
+            self.open_settings(ui);
+        }
+    }
+
+    pub(super) fn toggle_profiles_from_button(&mut self, ui: &mut Ui<'_>) {
+        if self.window.overlays.settings.open
+            && self.window.overlays.settings.active_category == SettingsCategory::Profiles
+        {
+            self.close_settings(ui);
+        } else {
+            self.open_settings_to_profiles(ui);
+        }
+    }
+
+    pub(super) fn open_settings_to_profiles(&mut self, ui: &mut Ui<'_>) {
+        self.window.overlays.settings.open = true;
+        self.window.overlays.settings.active_category = SettingsCategory::Profiles;
+        self.prepare_profiles_panel();
+        self.window.overlays.profile_panel.focus_search_pending = true;
+        self.sync_terminal_blur_for_settings();
+        ui.clear_focus();
+        ui.waker().wake();
+    }
+
+    pub(super) fn update_settings(&mut self, mutate: impl FnOnce(&mut AppSettings)) {
+        if let Err(err) = self.services.settings_store.update(mutate) {
+            log::warn!("Failed to save settings: {err}");
+            self.window.notifications.error(
+                "Settings Save Failed",
+                err,
+                Some("Settings".to_string()),
+            );
+        }
+        self.services.sync_default_shell();
+    }
+
+    fn sync_font_size_across_windows(&mut self, font_size: f32) {
+        self.window.apply_font_size(font_size);
+        for state in self.inactive_windows.values_mut() {
+            state.apply_font_size(font_size);
+        }
+    }
+
+    fn sync_cursor_blink_across_windows(&mut self, blink: bool) {
+        self.window.apply_cursor_blink(blink);
+        for state in self.inactive_windows.values_mut() {
+            state.apply_cursor_blink(blink);
+        }
+    }
+
+    fn sync_scrollback_lines_across_windows(&mut self, scrollback_lines: usize) {
+        self.window.apply_scrollback_lines(scrollback_lines);
+        for state in self.inactive_windows.values_mut() {
+            state.apply_scrollback_lines(scrollback_lines);
+        }
     }
 
     pub(super) fn apply_ssh_import_result(&mut self, result: Result<Vec<SshProfile>, String>) {
@@ -159,9 +280,130 @@ impl TermcApp {
         }
     }
 
+    pub(super) fn render_settings_workspace(&mut self, ui: &mut Ui<'_>) {
+        let profiles_snapshot: Vec<SshProfile> = self.services.profile_store.profiles().to_vec();
+        let groups = self.services.profile_store.groups();
+        let ctx = SettingsViewContext {
+            settings: self.services.settings_store.settings(),
+            available_shells: &self.services.available_shells,
+            default_shell: &self.services.default_shell,
+            ssh_profiles: &profiles_snapshot,
+            ssh_groups: &groups,
+            settings_path: self.services.settings_store.path(),
+            profiles_path: self.services.profile_store.path(),
+        };
+
+        let actions = render_settings_view(
+            ui,
+            &mut self.window.overlays.settings,
+            &mut self.window.overlays.profile_panel,
+            &ctx,
+        );
+
+        let mut close_requested = false;
+        for action in actions {
+            match action {
+                SettingsAction::Close => close_requested = true,
+                SettingsAction::SelectCategory(category) => {
+                    self.window.overlays.settings.active_category = category;
+                    if category == SettingsCategory::Profiles {
+                        self.prepare_profiles_panel();
+                    } else {
+                        self.window.overlays.settings.last_non_profiles_category = category;
+                    }
+                }
+                SettingsAction::SetDefaultVerticalTabs(vertical) => {
+                    self.update_settings(|s| s.default_vertical_tabs = vertical);
+                    self.window.vertical_tabs = vertical;
+                    self.window.vertical_rail_hover_peek = false;
+                    self.window.vertical_rail_expanded_menu_open = false;
+                    self.window.vertical_rail_peek_suppressed = false;
+                }
+                SettingsAction::SetDefaultVerticalRailCollapsed(collapsed) => {
+                    self.update_settings(|s| s.default_vertical_rail_collapsed = collapsed);
+                    self.window.vertical_rail_collapsed = collapsed;
+                    self.window.vertical_rail_hover_peek = false;
+                    self.window.vertical_rail_expanded_menu_open = false;
+                    self.window.vertical_rail_peek_suppressed = false;
+                }
+                SettingsAction::SetRestorePreviousSession(enabled) => {
+                    self.update_settings(|s| s.restore_previous_session = enabled);
+                    if enabled {
+                        self.save_session_snapshot_if_enabled();
+                    } else {
+                        self.clear_saved_session();
+                    }
+                }
+                SettingsAction::SetDefaultShellId(shell_id) => {
+                    self.update_settings(|s| s.default_shell_id = shell_id);
+                    ui.waker().wake();
+                }
+                SettingsAction::SetFontSize(font_size) => {
+                    self.update_settings(|s| s.font_size = font_size);
+                    let clamped = self.services.settings_store.settings().font_size;
+                    self.sync_font_size_across_windows(clamped);
+                    ui.waker().wake();
+                }
+                SettingsAction::ResetFontSize => {
+                    self.update_settings(|s| s.font_size = crate::settings::DEFAULT_FONT_SIZE);
+                    let clamped = self.services.settings_store.settings().font_size;
+                    self.sync_font_size_across_windows(clamped);
+                    ui.waker().wake();
+                }
+                SettingsAction::SetCursorBlink(blink) => {
+                    self.update_settings(|s| s.cursor_blink = blink);
+                    self.sync_cursor_blink_across_windows(blink);
+                    ui.waker().wake();
+                }
+                SettingsAction::SetScrollbackLines(lines) => {
+                    self.update_settings(|s| s.scrollback_lines = lines);
+                    let clamped = self.services.settings_store.settings().scrollback_lines;
+                    self.sync_scrollback_lines_across_windows(clamped);
+                    ui.waker().wake();
+                }
+                SettingsAction::SetSftpShowHidden(show_hidden) => {
+                    self.update_settings(|s| s.sftp_show_hidden = show_hidden);
+                }
+                SettingsAction::Profile(profile_action) => {
+                    self.handle_profile_panel_action(profile_action, ui);
+                }
+                SettingsAction::CopyText(text) => {
+                    ui.copy_text(text);
+                }
+            }
+        }
+
+        // Let Esc close Settings when not inside an inline profile form, modal dialog,
+        // notification panel, or open popup/select menu.
+        if !close_requested
+            && self.window.overlays.settings.open
+            && self.window.overlays.profile_panel.form.is_none()
+            && !self.has_modal_input_capture()
+            && !self.window.notifications.is_panel_open()
+        {
+            let esc_shortcut = Shortcut::new(Key::Escape);
+            let esc_shortcut_pressed = ui.shortcut_pressed(esc_shortcut);
+            let has_any_esc_shortcut = ui.input().shortcuts.iter().any(|s| {
+                !s.mods.ctrl
+                    && !s.mods.alt
+                    && !s.mods.shift
+                    && !s.mods.cmd
+                    && s.key == KeyCode::Named(Key::Escape)
+            });
+            let raw_esc = !has_any_esc_shortcut && ui.take_key(Key::Escape);
+            if esc_shortcut_pressed || raw_esc {
+                let _ = ui.take_key(Key::Escape);
+                close_requested = true;
+            }
+        }
+
+        if close_requested {
+            self.close_settings(ui);
+        }
+    }
+
     pub(super) fn render_overlays(&mut self, ui: &mut Ui<'_>) {
         self.render_notifications_overlay(ui);
-        self.render_profiles_overlay(ui);
         self.render_host_key_overlay(ui);
         self.render_secret_prompt_overlay(ui);
         self.render_rename_tab_overlay(ui);
@@ -197,73 +439,55 @@ impl TermcApp {
         }
     }
 
-    fn render_profiles_overlay(&mut self, ui: &mut Ui<'_>) {
-        let profiles_snapshot: Vec<SshProfile> = self.services.profile_store.profiles().to_vec();
-        let groups = self.services.profile_store.groups();
-        let actions = render_profiles_sheet(
-            ui,
-            &mut self.window.overlays.profile_panel,
-            &profiles_snapshot,
-            &groups,
-        );
-        let profiles_open = ui.is_dialog_open(PROFILES_SHEET_KEY);
-        if self.window.overlays.profiles_sheet_was_open
-            && !profiles_open
-            && !self.has_blocking_modal(ui)
-        {
-            self.window.viewport.request_focus();
-        }
-        self.window.overlays.profiles_sheet_was_open = profiles_open;
-
-        for action in actions {
-            match action {
-                ProfilePanelAction::Connect(profile) => {
-                    self.begin_ssh_connect(profile, false, ui);
+    fn handle_profile_panel_action(&mut self, action: ProfilePanelAction, ui: &mut Ui<'_>) {
+        match action {
+            ProfilePanelAction::Connect(profile) => {
+                self.close_settings(ui);
+                self.begin_ssh_connect(profile, false, ui);
+            }
+            ProfilePanelAction::Save { profile, secret } => {
+                let profile_name = profile.name.clone();
+                let id = self.services.profile_store.upsert(profile);
+                let mut notices = Vec::new();
+                if let Err(err) = self.services.profile_store.save() {
+                    notices.push(format!("Save failed: {err}"));
                 }
-                ProfilePanelAction::Save { profile, secret } => {
-                    let profile_name = profile.name.clone();
-                    let id = self.services.profile_store.upsert(profile);
-                    let mut notices = Vec::new();
-                    if let Err(err) = self.services.profile_store.save() {
-                        notices.push(format!("Save failed: {err}"));
-                    }
-                    if let Some(secret_val) = secret
-                        && let Err(err) = self.services.credentials.set_secret(&id, &secret_val)
-                    {
-                        notices.push(format!("Credential Manager error: {err}"));
-                    }
-                    if !notices.is_empty() {
-                        self.window.notifications.warning(
-                            "Profile Save Warning",
-                            notices.join(" · "),
-                            Some(profile_name),
-                        );
-                    }
-                    self.window.overlays.profile_panel.notice = if notices.is_empty() {
-                        Some(ProfileNotice::success("Profile saved."))
-                    } else {
-                        Some(ProfileNotice::warning(notices.join(" · ")))
-                    };
+                if let Some(secret_val) = secret
+                    && let Err(err) = self.services.credentials.set_secret(&id, &secret_val)
+                {
+                    notices.push(format!("Credential Manager error: {err}"));
                 }
-                ProfilePanelAction::Delete(id) => {
-                    self.services.profile_store.remove(&id);
-                    let _ = self.services.credentials.delete_secret(&id);
-                    if let Err(err) = self.services.profile_store.save() {
-                        self.window.notifications.error(
-                            "Profile Delete Failed",
-                            err.clone(),
-                            Some("SSH Profiles".to_string()),
-                        );
-                        self.window.overlays.profile_panel.notice =
-                            Some(ProfileNotice::error(format!("Failed to save: {err}")));
-                    } else {
-                        self.window.overlays.profile_panel.notice =
-                            Some(ProfileNotice::info("Profile deleted."));
-                    }
+                if !notices.is_empty() {
+                    self.window.notifications.warning(
+                        "Profile Save Warning",
+                        notices.join(" · "),
+                        Some(profile_name),
+                    );
                 }
-                ProfilePanelAction::ImportSshConfig => {
-                    self.apply_ssh_import_result(load_default_ssh_config());
+                self.window.overlays.profile_panel.notice = if notices.is_empty() {
+                    Some(ProfileNotice::success("Profile saved."))
+                } else {
+                    Some(ProfileNotice::warning(notices.join(" · ")))
+                };
+            }
+            ProfilePanelAction::Delete(id) => {
+                self.services.profile_store.remove(&id);
+                let _ = self.services.credentials.delete_secret(&id);
+                if let Err(err) = self.services.profile_store.save() {
+                    self.window.notifications.error(
+                        "Profile Delete Failed",
+                        err.clone(),
+                        Some("SSH Profiles".to_string()),
+                    );
+                    self.window.overlays.profile_panel.notice =
+                        Some(ProfileNotice::error(format!("Failed to save: {err}")));
+                } else {
+                    self.window.overlays.profile_panel.notice =
+                        Some(ProfileNotice::info("Profile deleted."));
                 }
+            }
+            ProfilePanelAction::ImportSshConfig => {
+                self.apply_ssh_import_result(load_default_ssh_config());
             }
         }
     }

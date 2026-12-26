@@ -11,7 +11,7 @@ use russh::client::Handle;
 
 use crate::session::ssh::SshClientHandler;
 use crate::sftp::{SftpClient, shell_quote_single};
-use crate::tabs::{TabId, TabManager};
+use crate::tabs::{TabGroupId, TabId, TabManager};
 use crate::ui::sftp::{PaneSftpState, SftpSidebarAction, render_sftp_sidebar};
 use crate::ui::statusbar::{STATUSBAR_HEIGHT, StatusbarAction, StatusbarView, render_statusbar};
 use crate::ui::titlebar::drag::rect_contains_half_open;
@@ -213,14 +213,16 @@ pub(super) fn visual_slot_to_full_insert_index(
         .unwrap_or_else(|| tabs.len())
 }
 
-/// Apply an in-window drag drop of `tab_id` onto `visual_slot` (in `0..=visible_rects.len()`),
-/// supporting clean reordering within/across ungrouped tabs and dragging tabs into or out of
-/// tab groups via [`TabManager::move_tab_to_slot`] and [`TabManager::drag_tab`].
-pub(super) fn apply_in_window_tab_drop(
+/// Apply an in-window drag drop of `tab_id` onto `(visual_slot, target_group)`
+/// (where `visual_slot` is in `0..=visible_rects.len()`), supporting clean
+/// reordering within/across ungrouped tabs and Edge-style dragging into, out of,
+/// and between tab groups.
+pub(super) fn apply_in_window_tab_drop_with_group(
     tabs: &mut TabManager,
     visible_rects: &[(TabId, Rect)],
     tab_id: TabId,
     visual_slot: usize,
+    target_group: Option<TabGroupId>,
 ) -> bool {
     let Some(from_full) = tabs.tabs().iter().position(|t| t.id == tab_id) else {
         return false;
@@ -245,6 +247,27 @@ pub(super) fn apply_in_window_tab_drop(
         }
     };
 
+    match target_group {
+        Some(gid) => tabs.drag_tab(tab_id, target_full, Some(gid)),
+        None => {
+            if tabs.tab_group_id(tab_id).is_some() {
+                tabs.drag_tab(tab_id, target_full, None)
+            } else {
+                tabs.move_tab_to_slot(tab_id, target_full)
+            }
+        }
+    }
+}
+
+/// Apply an in-window drag drop of `tab_id` onto `visual_slot` (in `0..=visible_rects.len()`)
+/// when only the visual slot is known (infers group membership strictly from adjacent visible tabs).
+#[cfg(test)]
+pub(super) fn apply_in_window_tab_drop(
+    tabs: &mut TabManager,
+    visible_rects: &[(TabId, Rect)],
+    tab_id: TabId,
+    visual_slot: usize,
+) -> bool {
     let prev_id = (visual_slot > 0)
         .then(|| visible_rects[visual_slot - 1].0)
         .filter(|&id| id != tab_id);
@@ -256,26 +279,19 @@ pub(super) fn apply_in_window_tab_drop(
     let next_group = next_id.and_then(|id| tabs.tab_group_id(id));
     let src_group = tabs.tab_group_id(tab_id);
 
-    if let Some(target_group) = prev_group
+    let inferred_group = if let Some(target_group) = prev_group
         && prev_group == next_group
     {
-        if src_group == Some(target_group) {
-            return tabs.move_tab_to_slot(tab_id, target_full);
-        }
-        return tabs.drag_tab(tab_id, target_full, Some(target_group));
-    }
+        Some(target_group)
+    } else if let Some(sg) = src_group
+        && (prev_group == Some(sg) || next_group == Some(sg))
+    {
+        Some(sg)
+    } else {
+        None
+    };
 
-    if let Some(sg) = src_group {
-        let in_own_span = tabs
-            .group_span(sg)
-            .is_some_and(|(start, end)| (start..=end).contains(&target_full));
-        if in_own_span && (prev_group == Some(sg) || next_group == Some(sg)) {
-            return tabs.move_tab_to_slot(tab_id, target_full);
-        }
-        return tabs.drag_tab(tab_id, target_full, None);
-    }
-
-    tabs.move_tab_to_slot(tab_id, target_full)
+    apply_in_window_tab_drop_with_group(tabs, visible_rects, tab_id, visual_slot, inferred_group)
 }
 
 impl TermcApp {
@@ -318,7 +334,7 @@ impl TermcApp {
             .iter()
             .map(|group| {
                 let members = self.window.tabs.group_tabs(group.id);
-                let contains_active =
+                let contains_active_tab =
                     active_id.is_some_and(|aid| members.iter().any(|t| t.id == aid));
                 TabGroupView {
                     id: group.id,
@@ -326,7 +342,7 @@ impl TermcApp {
                     color: group.color,
                     collapsed: group.collapsed,
                     tab_count: self.window.tabs.group_tab_count(group.id),
-                    contains_active,
+                    contains_active_tab,
                 }
             })
             .collect();
@@ -343,7 +359,7 @@ impl TermcApp {
         }
         // Keep the hover-peek rail (and therefore the menu host containing any open
         // launcher dropdown, tab/group right-click context menu, or nested submenu) alive
-        // while the pointer moves onto menu/submenu items outside the 220px rail.
+        // while the pointer moves onto menu/submenu items outside the 200px rail.
         // Only menus opened from the expanded (peek overlay) render need this: collapsing
         // to the inline compact rail would unmount the overlay and close the menu.
         if self.window.vertical_rail_expanded_menu_open {
@@ -363,8 +379,8 @@ impl TermcApp {
 
         if self.window.vertical_rail_peek_suppressed {
             // The collapse click happens on the collapse button, which sits inside the
-            // collapsed 48px rail. Only lift the suppression once the pointer has left the
-            // collapsed rail region; moving right of it within the old 220px band counts.
+            // collapsed 40px rail. Only lift the suppression once the pointer has left the
+            // collapsed rail region; moving right of it within the old 200px band counts.
             if !over_collapsed_rail {
                 self.window.vertical_rail_peek_suppressed = false;
             }
@@ -388,10 +404,12 @@ impl TermcApp {
             .active_pane()
             .is_some_and(|p| p.target.is_ssh());
         let other_windows = self.other_window_targets();
-        let incoming_drop_slot = self
+        let incoming_drop = self
             .cross_window_hover
             .filter(|h| h.target.target_window == self.active_window)
-            .map(|h| h.target.insert_slot);
+            .map(|h| h.target);
+        let incoming_drop_slot = incoming_drop.map(|t| t.insert_slot);
+        let incoming_drop_group = incoming_drop.and_then(|t| t.target_group);
         let outgoing_merge_target = self
             .cross_window_hover
             .is_some_and(|h| h.source_window == self.active_window);
@@ -401,15 +419,23 @@ impl TermcApp {
             other_windows: &other_windows,
             pending_tab_grab: self.window.pending_tab_grab,
             incoming_drop_slot,
+            incoming_drop_group,
             outgoing_merge_target,
         };
 
         let active_sftp_open = self.window.tabs.active_tab_sftp_open();
+        let settings_open = self.window.overlays.settings.open;
+        let profiles_active = settings_open
+            && self.window.overlays.settings.active_category
+                == crate::ui::settings::SettingsCategory::Profiles;
+        let settings_active = settings_open && !profiles_active;
         let out = render_titlebar(
             ui,
             &tab_views,
             &group_views,
             self.window.vertical_tabs,
+            settings_active,
+            profiles_active,
             active_sftp_open,
             active_is_ssh,
             &drag_ctx,
@@ -417,10 +443,22 @@ impl TermcApp {
             &self.services.default_shell,
             self.services.profile_store.profiles(),
         );
+        #[cfg(test)]
+        {
+            self.window.profiles_button_rect = out.profiles_button_rect;
+            self.window.settings_button_rect = out.settings_button_rect;
+            self.window.titlebar_new_tab_button_rect = out.new_tab_button_rect;
+            self.window.titlebar_close_button_rect = out.close_button_rect;
+        }
         if !self.window.vertical_tabs {
             self.window.tab_strip_rects = out.tab_rects;
             self.window.group_header_rects = out.group_rects;
             self.window.pending_tab_grab = out.pending_tab_grab;
+        }
+        #[cfg(test)]
+        {
+            self.window.titlebar_toggle_slot_rect = Some(out.vertical_toggle_slot_rect);
+            self.window.titlebar_toggle_button_rect = Some(out.vertical_toggle_button_rect);
         }
 
         self.handle_titlebar_actions(out.actions, ui);
@@ -429,10 +467,12 @@ impl TermcApp {
     pub(super) fn render_left_vertical_rail(&mut self, ui: &mut Ui<'_>, is_overlay: bool) {
         let (tab_views, group_views) = self.build_tab_and_group_views();
         let other_windows = self.other_window_targets();
-        let incoming_drop_slot = self
+        let incoming_drop = self
             .cross_window_hover
             .filter(|h| h.target.target_window == self.active_window)
-            .map(|h| h.target.insert_slot);
+            .map(|h| h.target);
+        let incoming_drop_slot = incoming_drop.map(|t| t.insert_slot);
+        let incoming_drop_group = incoming_drop.and_then(|t| t.target_group);
         let outgoing_merge_target = self
             .cross_window_hover
             .is_some_and(|h| h.source_window == self.active_window);
@@ -442,6 +482,7 @@ impl TermcApp {
             other_windows: &other_windows,
             pending_tab_grab: self.window.pending_tab_grab,
             incoming_drop_slot,
+            incoming_drop_group,
             outgoing_merge_target,
         };
 
@@ -466,6 +507,8 @@ impl TermcApp {
         #[cfg(test)]
         {
             self.window.vertical_rail_launcher_button_rect = out.launcher_button_rect;
+            self.window.vertical_rail_new_tab_button_rect = out.new_tab_button_rect;
+            self.window.vertical_rail_toggle_button_rect = Some(out.toggle_button_rect);
         }
         let prev_expanded_menu_open = self.window.vertical_rail_expanded_menu_open;
         self.window.vertical_rail_expanded_menu_open = out.context_menu_open && expanded_display;
@@ -484,7 +527,9 @@ impl TermcApp {
                     self.window.vertical_rail_hover_peek = false;
                     self.window.vertical_rail_expanded_menu_open = false;
                     self.window.vertical_rail_peek_suppressed = false;
-                    self.window.viewport.request_focus();
+                    if !self.has_blocking_modal(ui) {
+                        self.window.viewport.request_focus();
+                    }
                 }
                 TitlebarAction::ToggleVerticalRailCollapsed => {
                     self.window.vertical_rail_collapsed = !self.window.vertical_rail_collapsed;
@@ -495,12 +540,17 @@ impl TermcApp {
                         self.window.vertical_rail_hover_peek = false;
                         self.window.vertical_rail_peek_suppressed = false;
                     }
-                    self.window.viewport.request_focus();
+                    if !self.has_blocking_modal(ui) {
+                        self.window.viewport.request_focus();
+                    }
                 }
                 TitlebarAction::ToggleSftp => {
                     self.toggle_active_tab_sftp();
                 }
                 TitlebarAction::SelectTab(id) => {
+                    if self.window.overlays.settings.open {
+                        self.close_settings(ui);
+                    }
                     if self.window.tabs.select_tab(id) {
                         self.window.viewport.clear_selection_drag();
                         self.reset_cursor_blink();
@@ -530,7 +580,7 @@ impl TermcApp {
                         .inactive_windows
                         .get(&target_window)
                         .map_or(0, |w| w.tabs.len());
-                    self.merge_tab_into_window(id, target_window, append_slot, ui);
+                    self.merge_tab_into_window(id, target_window, append_slot, None, ui);
                 }
                 TitlebarAction::RequestRenameTab(id) => {
                     if let Some(tab) = self.window.tabs.tab(id) {
@@ -580,7 +630,10 @@ impl TermcApp {
                     self.window.viewport.request_focus();
                 }
                 TitlebarAction::NewTabInGroup(group_id) => {
-                    let shell = self.services.default_shell.clone();
+                    if self.window.overlays.settings.open {
+                        self.close_settings(ui);
+                    }
+                    let shell = self.services.default_shell();
                     let waker = ui.waker();
                     if let Some(new_tab_id) = self.spawn_tab(&shell, waker) {
                         self.window.tabs.add_tab_to_group(new_tab_id, group_id);
@@ -597,26 +650,46 @@ impl TermcApp {
                     self.handle_close_group(group_id, ui);
                 }
                 TitlebarAction::NewDefaultTab => {
-                    let shell = self.services.default_shell.clone();
+                    if self.window.overlays.settings.open {
+                        self.close_settings(ui);
+                    }
+                    let shell = self.services.default_shell();
                     let waker = ui.waker();
                     self.spawn_tab(&shell, waker);
                 }
                 TitlebarAction::NewShellTab(shell) => {
+                    if self.window.overlays.settings.open {
+                        self.close_settings(ui);
+                    }
                     let waker = ui.waker();
                     self.spawn_tab(&shell, waker);
                 }
                 TitlebarAction::ConnectSshProfile(profile) => {
+                    if self.window.overlays.settings.open {
+                        self.close_settings(ui);
+                    }
                     self.begin_ssh_connect(profile, false, ui);
                 }
                 TitlebarAction::OpenProfilesManager => {
-                    self.open_profiles_sheet(ui);
+                    self.open_settings_to_profiles(ui);
+                }
+                TitlebarAction::ToggleProfiles => {
+                    self.toggle_profiles_from_button(ui);
+                }
+                TitlebarAction::ToggleSettings => {
+                    self.toggle_settings_from_button(ui);
                 }
                 TitlebarAction::Minimize => ui.minimize_window(),
                 TitlebarAction::ToggleMaximize => {
                     let max = ui.window_maximized();
                     ui.set_window_maximized(!max);
                 }
-                TitlebarAction::RequestClose => ui.request_close(),
+                TitlebarAction::RequestClose => {
+                    if !self.has_other_live_windows() {
+                        self.save_session_snapshot_if_enabled();
+                    }
+                    ui.request_close();
+                }
             }
         }
     }
@@ -641,7 +714,12 @@ impl TermcApp {
             return;
         }
 
-        let sftp_state = self.window.sftp_states.entry(pane_id).or_default();
+        let default_show_hidden = self.services.settings_store.settings().sftp_show_hidden;
+        let sftp_state = self
+            .window
+            .sftp_states
+            .entry(pane_id)
+            .or_insert_with(|| PaneSftpState::with_show_hidden(default_show_hidden));
 
         if ssh_connected
             && sftp_state.client.is_none()
@@ -797,7 +875,7 @@ impl TermcApp {
         let mut entries: Vec<(u64, WindowTargetView)> = self
             .inactive_windows
             .iter()
-            .filter(|(_, state)| !state.closing_after_transfer && !state.tabs.is_empty())
+            .filter(|(_, state)| !state.is_closing() && !state.tabs.is_empty())
             .map(|(&window, state)| {
                 let active_title = state
                     .tabs
@@ -823,11 +901,11 @@ impl TermcApp {
     /// Look up the native Win32 HWND (if any) for an open, non-closing Termc window.
     fn window_native_hwnd(&self, target: Window) -> Option<usize> {
         if target == self.active_window {
-            (!self.window.closing_after_transfer).then_some(self.window.geometry.native_hwnd)
+            (!self.window.is_closing()).then_some(self.window.geometry.native_hwnd)
         } else {
             self.inactive_windows
                 .get(&target)
-                .filter(|s| !s.closing_after_transfer)
+                .filter(|s| !s.is_closing())
                 .map(|s| s.geometry.native_hwnd)
         }
     }
@@ -878,20 +956,26 @@ impl TermcApp {
         #[cfg(windows)]
         if self.window.geometry.native_hwnd != 0 {
             let mut entries = Vec::with_capacity(1 + self.inactive_windows.len());
-            entries.push(crate::windows_hit_test::NativeWindowEntry {
-                window: self.active_window,
-                hwnd: self.window.geometry.native_hwnd,
-                fallback_scale: self.window.geometry.scale,
-                tab_rects: &self.window.tab_strip_rects,
-                drop_zone: self.window.active_drop_zone(),
-            });
+            if !self.window.is_closing() {
+                entries.push(crate::windows_hit_test::NativeWindowEntry {
+                    window: self.active_window,
+                    hwnd: self.window.geometry.native_hwnd,
+                    fallback_scale: self.window.geometry.scale,
+                    tab_rects: &self.window.tab_strip_rects,
+                    group_rects: &self.window.group_header_rects,
+                    tab_groups: self.window.tab_group_memberships(),
+                    drop_zone: self.window.active_drop_zone(),
+                });
+            }
             for (&win, state) in &self.inactive_windows {
-                if !state.closing_after_transfer && state.geometry.native_hwnd != 0 {
+                if !state.is_closing() && state.geometry.native_hwnd != 0 {
                     entries.push(crate::windows_hit_test::NativeWindowEntry {
                         window: win,
                         hwnd: state.geometry.native_hwnd,
                         fallback_scale: state.geometry.scale,
                         tab_rects: &state.tab_strip_rects,
+                        group_rects: &state.group_header_rects,
+                        tab_groups: state.tab_group_memberships(),
                         drop_zone: state.active_drop_zone(),
                     });
                 }
@@ -913,21 +997,27 @@ impl TermcApp {
         let source_bounds = self.window.geometry.bounds;
         let cursor_screen = (source_bounds.x + px, source_bounds.y + py);
         let mut candidates = Vec::with_capacity(1 + self.inactive_windows.len());
-        candidates.push(WindowDropCandidate {
-            window: self.active_window,
-            bounds: source_bounds,
-            scale: 1.0,
-            tab_rects: self.window.tab_strip_rects.clone(),
-            drop_zone: self.window.active_drop_zone(),
-            z_order: self.window.geometry.z_order,
-        });
+        if !self.window.is_closing() {
+            candidates.push(WindowDropCandidate {
+                window: self.active_window,
+                bounds: source_bounds,
+                scale: 1.0,
+                tab_rects: self.window.tab_strip_rects.clone(),
+                group_rects: self.window.group_header_rects.clone(),
+                tab_groups: self.window.tab_group_memberships(),
+                drop_zone: self.window.active_drop_zone(),
+                z_order: self.window.geometry.z_order,
+            });
+        }
         for (&win, state) in &self.inactive_windows {
-            if !state.closing_after_transfer {
+            if !state.is_closing() {
                 candidates.push(WindowDropCandidate {
                     window: win,
                     bounds: state.geometry.bounds,
                     scale: 1.0,
                     tab_rects: state.tab_strip_rects.clone(),
+                    group_rects: state.group_header_rects.clone(),
+                    tab_groups: state.tab_group_memberships(),
                     drop_zone: state.active_drop_zone(),
                     z_order: state.geometry.z_order,
                 });
@@ -981,6 +1071,7 @@ impl TermcApp {
                 was_outside,
                 &self.window.tab_strip_rects,
                 &self.window.group_header_rects,
+                |id| self.window.tabs.tab_group_id(id),
                 self.window.tabs.len(),
                 orientation,
                 rail_width,
@@ -991,6 +1082,7 @@ impl TermcApp {
                     tab_id,
                     target_window,
                     insert_slot,
+                    target_group,
                 } => {
                     let full_slot =
                         self.inactive_windows
@@ -1002,7 +1094,7 @@ impl TermcApp {
                                     insert_slot,
                                 )
                             });
-                    self.merge_tab_into_window(tab_id, target_window, full_slot, ui);
+                    self.merge_tab_into_window(tab_id, target_window, full_slot, target_group, ui);
                 }
                 TabDropOutcome::DropOnGroup { tab_id, group_id } => {
                     // Prepend to the group's start (`0` clamps to `g_start`).
@@ -1016,14 +1108,16 @@ impl TermcApp {
                 TabDropOutcome::Reorder {
                     tab_id,
                     visual_slot,
+                    target_group,
                     ..
                 } => {
                     let visible_rects = self.window.tab_strip_rects.clone();
-                    if apply_in_window_tab_drop(
+                    if apply_in_window_tab_drop_with_group(
                         &mut self.window.tabs,
                         &visible_rects,
                         tab_id,
                         visual_slot,
+                        target_group,
                     ) {
                         self.window.viewport.request_focus();
                     }
@@ -1285,6 +1379,392 @@ mod tests {
     }
 
     #[test]
+    fn apply_in_window_tab_drop_with_group_covers_single_tab_group_ungroup_edges_and_cross_group() {
+        let mut mgr = TabManager::new();
+        let u0 = add_dummy(&mut mgr, "U0");
+        let a0 = add_dummy(&mut mgr, "A0");
+        let b0 = add_dummy(&mut mgr, "B0");
+        let b1 = add_dummy(&mut mgr, "B1");
+        let ga = mgr
+            .create_group_with_tab(a0, "Solo", Some(TabColor::Green))
+            .unwrap();
+        let gb = mgr
+            .create_group_with_tab(b0, "Beta", Some(TabColor::Purple))
+            .unwrap();
+        assert!(mgr.add_tab_to_group(b1, gb));
+        // Order: [u0, a0(GA), b0(GB), b1(GB)]
+
+        // 1. Append ungrouped u0 into 1-tab group GA (visual_slot = 2, target_group = Some(GA)).
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop_with_group(
+            &mut mgr,
+            &vis,
+            u0,
+            2,
+            Some(ga),
+        ));
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![a0, u0, b0, b1]
+        );
+        assert_eq!(mgr.tab_group_id(u0), Some(ga));
+
+        // 2. Drag a0 out past GA's leading edge (visual_slot = 0, target_group = None).
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop_with_group(
+            &mut mgr, &vis, a0, 0, None,
+        ));
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![a0, u0, b0, b1]
+        );
+        assert_eq!(mgr.tab_group_id(a0), None);
+        assert_eq!(mgr.tab_group_id(u0), Some(ga));
+
+        // 3. Drag sole member u0 from GA directly into GB's middle (visual_slot = 3, Some(GB)):
+        //    GA is pruned and u0 lands strictly between b0 and b1!
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop_with_group(
+            &mut mgr,
+            &vis,
+            u0,
+            3,
+            Some(gb),
+        ));
+        assert!(mgr.group(ga).is_none());
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![a0, b0, u0, b1]
+        );
+        assert_eq!(mgr.tab_group_id(u0), Some(gb));
+
+        // 4. Drag last member b1 out past GB's trailing edge (visual_slot = 4, target_group = None).
+        let vis = visible_rects_for(&mgr);
+        assert!(apply_in_window_tab_drop_with_group(
+            &mut mgr, &vis, b1, 4, None,
+        ));
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![a0, b0, u0, b1]
+        );
+        assert_eq!(mgr.tab_group_id(b1), None);
+        assert_eq!(mgr.group_tab_count(gb), 2);
+
+        // 5. Reorder inside GB when a collapsed group follows GB: stays inside GB without sliding GB!
+        let gc = mgr
+            .create_group_with_tab(b1, "Collapsed", Some(TabColor::Red))
+            .unwrap();
+        assert!(mgr.set_group_collapsed(gc, true));
+        assert!(mgr.select_tab(b0));
+        let vis = visible_rects_for(&mgr); // [a0, b0, u0] (b1 hidden)
+        assert_eq!(vis.len(), 3);
+        assert!(apply_in_window_tab_drop_with_group(
+            &mut mgr,
+            &vis,
+            b0,
+            3,
+            Some(gb),
+        ));
+        assert_eq!(
+            mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![a0, u0, b0, b1]
+        );
+        assert_eq!(mgr.tab_group_id(b0), Some(gb));
+        assert_eq!(mgr.tab_group_id(b1), Some(gc));
+    }
+
+    #[test]
+    fn edge_drag_end_to_end_live_bar_color_matches_drop_outcome_for_single_and_multi_tab_groups() {
+        use crate::ui::titlebar::drag::{compute_live_drag_feedback, resolve_in_strip_drag_target};
+
+        let run_drag_and_verify = |mgr: &mut TabManager,
+                                   orientation: TabStripOrientation,
+                                   tab_rects: &[(TabId, Rect)],
+                                   group_rects: &[(TabGroupId, Rect)],
+                                   dragged_id: TabId,
+                                   pointer: (f32, f32)| {
+            let views: Vec<TabItemView> = mgr
+                .tabs()
+                .iter()
+                .filter(|t| !mgr.tab_is_hidden(t))
+                .map(|t| TabItemView {
+                    id: t.id,
+                    title: mgr.tab_title(t),
+                    detail: String::new(),
+                    color: t.color,
+                    group_id: t.group_id,
+                    is_ssh: false,
+                    active: false,
+                    alive: true,
+                    connecting: false,
+                    hidden: false,
+                })
+                .collect();
+            let refs: Vec<&TabItemView> = views.iter().collect();
+            let group_views: Vec<TabGroupView> = mgr
+                .groups()
+                .iter()
+                .map(|g| TabGroupView {
+                    id: g.id,
+                    name: g.name.clone(),
+                    color: g.color,
+                    collapsed: g.collapsed,
+                    tab_count: mgr.group_tab_count(g.id),
+                    contains_active_tab: false,
+                })
+                .collect();
+
+            let target = resolve_in_strip_drag_target(
+                dragged_id,
+                pointer,
+                tab_rects,
+                group_rects,
+                |id| mgr.tab_group_id(id),
+                orientation,
+            )
+            .expect("expected active drag target");
+            let (_, _, bar_color) =
+                compute_live_drag_feedback(&refs, &group_views, None, Some(target), orientation);
+            let payload = TabDragPayload {
+                tab_id: dragged_id,
+                title: "Tab".to_string(),
+                color: None,
+                grab_offset: (20.0, 12.0),
+            };
+            let outcome = evaluate_tab_drop_for_mode(
+                &payload,
+                Some(pointer),
+                (1100.0, 700.0),
+                false,
+                tab_rects,
+                group_rects,
+                |id| mgr.tab_group_id(id),
+                mgr.len(),
+                orientation,
+                200.0,
+                None,
+            );
+            match outcome {
+                TabDropOutcome::Reorder {
+                    tab_id,
+                    visual_slot,
+                    target_group,
+                    ..
+                } => {
+                    assert!(apply_in_window_tab_drop_with_group(
+                        mgr,
+                        tab_rects,
+                        tab_id,
+                        visual_slot,
+                        target_group,
+                    ));
+                }
+                other => panic!("expected Reorder outcome, got {other:?}"),
+            }
+
+            let actual_group = mgr.tab_group_id(dragged_id);
+            let expected_color = actual_group
+                .and_then(|gid| mgr.group(gid))
+                .map(|g| cpui::Color::hex(g.color.hex()));
+            assert_eq!(
+                bar_color, expected_color,
+                "live insertion-bar color must match actual post-drop group membership"
+            );
+            actual_group
+        };
+
+        for orientation in [
+            TabStripOrientation::Horizontal,
+            TabStripOrientation::Vertical,
+        ] {
+            let make_rect = |start: f32, len: f32| match orientation {
+                TabStripOrientation::Horizontal => Rect::new(start, 4.0, len, 28.0),
+                TabStripOrientation::Vertical => Rect::new(4.0, start, 190.0, len),
+            };
+            let pt = |pos: f32| match orientation {
+                TabStripOrientation::Horizontal => (pos, 18.0),
+                TabStripOrientation::Vertical => (60.0, pos),
+            };
+
+            // (a1) Join 1-tab group on trailing half from BEFORE: [U0, GA_hdr, A0(GA), U1]
+            let mut mgr = TabManager::new();
+            let u0 = add_dummy(&mut mgr, "U0");
+            let a0 = add_dummy(&mut mgr, "A0");
+            let u1 = add_dummy(&mut mgr, "U1");
+            let ga = mgr
+                .create_group_with_tab(a0, "Solo", Some(TabColor::Green))
+                .unwrap();
+            let tab_rects = vec![
+                (u0, make_rect(0.0, 100.0)),
+                (a0, make_rect(148.0, 100.0)),
+                (u1, make_rect(252.0, 100.0)),
+            ];
+            let group_rects = vec![(ga, make_rect(104.0, 40.0))];
+            assert_eq!(
+                run_drag_and_verify(
+                    &mut mgr,
+                    orientation,
+                    &tab_rects,
+                    &group_rects,
+                    u0,
+                    pt(225.0)
+                ),
+                Some(ga)
+            );
+            assert_eq!(
+                mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![a0, u0, u1]
+            );
+
+            // (a2) Join 1-tab group on trailing half from immediately AFTER: [U0, GA_hdr, A0(GA), U1]
+            let mut mgr = TabManager::new();
+            let u0 = add_dummy(&mut mgr, "U0");
+            let a0 = add_dummy(&mut mgr, "A0");
+            let u1 = add_dummy(&mut mgr, "U1");
+            let ga = mgr
+                .create_group_with_tab(a0, "Solo", Some(TabColor::Green))
+                .unwrap();
+            let tab_rects = vec![
+                (u0, make_rect(0.0, 100.0)),
+                (a0, make_rect(148.0, 100.0)),
+                (u1, make_rect(252.0, 100.0)),
+            ];
+            let group_rects = vec![(ga, make_rect(104.0, 40.0))];
+            assert_eq!(
+                run_drag_and_verify(
+                    &mut mgr,
+                    orientation,
+                    &tab_rects,
+                    &group_rects,
+                    u1,
+                    pt(225.0)
+                ),
+                Some(ga)
+            );
+            assert_eq!(
+                mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![u0, a0, u1]
+            );
+
+            // (a3) Join 1-tab group on trailing half from further AFTER: [U0, GA_hdr, A0(GA), U1, U2]
+            let mut mgr = TabManager::new();
+            let u0 = add_dummy(&mut mgr, "U0");
+            let a0 = add_dummy(&mut mgr, "A0");
+            let u1 = add_dummy(&mut mgr, "U1");
+            let u2 = add_dummy(&mut mgr, "U2");
+            let ga = mgr
+                .create_group_with_tab(a0, "Solo", Some(TabColor::Green))
+                .unwrap();
+            let tab_rects = vec![
+                (u0, make_rect(0.0, 100.0)),
+                (a0, make_rect(148.0, 100.0)),
+                (u1, make_rect(252.0, 100.0)),
+                (u2, make_rect(356.0, 100.0)),
+            ];
+            let group_rects = vec![(ga, make_rect(104.0, 40.0))];
+            assert_eq!(
+                run_drag_and_verify(
+                    &mut mgr,
+                    orientation,
+                    &tab_rects,
+                    &group_rects,
+                    u2,
+                    pt(225.0)
+                ),
+                Some(ga)
+            );
+            assert_eq!(
+                mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![u0, a0, u2, u1]
+            );
+
+            // (b1) Drag sole 1-tab group member past leading edge AND past trailing edge -> ungroups & prunes group.
+            for exit_pos in [100.0, 270.0] {
+                let mut mgr = TabManager::new();
+                let u0 = add_dummy(&mut mgr, "U0");
+                let a0 = add_dummy(&mut mgr, "A0");
+                let u1 = add_dummy(&mut mgr, "U1");
+                let ga = mgr
+                    .create_group_with_tab(a0, "Solo", Some(TabColor::Green))
+                    .unwrap();
+                let tab_rects = vec![
+                    (u0, make_rect(0.0, 100.0)),
+                    (a0, make_rect(148.0, 100.0)),
+                    (u1, make_rect(252.0, 100.0)),
+                ];
+                let group_rects = vec![(ga, make_rect(104.0, 40.0))];
+                assert_eq!(
+                    run_drag_and_verify(
+                        &mut mgr,
+                        orientation,
+                        &tab_rects,
+                        &group_rects,
+                        a0,
+                        pt(exit_pos),
+                    ),
+                    None
+                );
+                assert!(mgr.group(ga).is_none());
+                assert_eq!(
+                    mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+                    vec![u0, a0, u1]
+                );
+            }
+
+            // (b2) Multi-tab group [U0, GA_hdr, A0(GA), A1(GA), A2(GA), U1]:
+            //      Every member (first, middle, last) dragged past leading edge (< 104)
+            //      OR past trailing edge into adjacent ungrouped U1 (> 456, < 510) ungroups cleanly.
+            for (member_idx, exit_pos, expected_order_fn) in [
+                (0usize, 100.0f32, [0, 1, 2, 3, 4]), // [U0, A0(None), A1, A2, U1]
+                (1, 100.0, [0, 2, 1, 3, 4]),         // [U0, A1(None), A0, A2, U1]
+                (2, 100.0, [0, 3, 1, 2, 4]),         // [U0, A2(None), A0, A1, U1]
+                (0, 470.0, [0, 2, 3, 1, 4]),         // [U0, A1, A2, A0(None), U1]
+                (1, 470.0, [0, 1, 3, 2, 4]),         // [U0, A0, A2, A1(None), U1]
+                (2, 470.0, [0, 1, 2, 3, 4]),         // [U0, A0, A1, A2(None), U1]
+            ] {
+                let mut mgr = TabManager::new();
+                let u0 = add_dummy(&mut mgr, "U0");
+                let a0 = add_dummy(&mut mgr, "A0");
+                let a1 = add_dummy(&mut mgr, "A1");
+                let a2 = add_dummy(&mut mgr, "A2");
+                let u1 = add_dummy(&mut mgr, "U1");
+                let all = [u0, a0, a1, a2, u1];
+                let ga = mgr
+                    .create_group_with_tab(a0, "Team", Some(TabColor::Blue))
+                    .unwrap();
+                assert!(mgr.add_tab_to_group(a1, ga));
+                assert!(mgr.add_tab_to_group(a2, ga));
+                let tab_rects = vec![
+                    (u0, make_rect(0.0, 100.0)),
+                    (a0, make_rect(148.0, 100.0)),
+                    (a1, make_rect(252.0, 100.0)),
+                    (a2, make_rect(356.0, 100.0)),
+                    (u1, make_rect(460.0, 100.0)),
+                ];
+                let group_rects = vec![(ga, make_rect(104.0, 40.0))];
+                let dragged = [a0, a1, a2][member_idx];
+                assert_eq!(
+                    run_drag_and_verify(
+                        &mut mgr,
+                        orientation,
+                        &tab_rects,
+                        &group_rects,
+                        dragged,
+                        pt(exit_pos),
+                    ),
+                    None
+                );
+                let expected: Vec<TabId> = expected_order_fn.iter().map(|&i| all[i]).collect();
+                assert_eq!(
+                    mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(mgr.group_tab_count(ga), 2);
+            }
+        }
+    }
+
+    #[test]
     fn hit_test_hovered_window_covers_full_window_rect_z_order_and_seam_boundaries() {
         use crate::ui::titlebar::TabStripDropZone;
 
@@ -1298,6 +1778,8 @@ mod tests {
                 bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
                 scale: 1.0,
                 tab_rects: Vec::new(),
+                group_rects: Vec::new(),
+                tab_groups: Vec::new(),
                 drop_zone: TabStripDropZone::HorizontalTitlebar,
                 z_order: 3,
             },
@@ -1306,6 +1788,8 @@ mod tests {
                 bounds: Rect::new(500.0, 0.0, 800.0, 600.0),
                 scale: 1.0,
                 tab_rects: Vec::new(),
+                group_rects: Vec::new(),
+                tab_groups: Vec::new(),
                 drop_zone: TabStripDropZone::HorizontalTitlebar,
                 z_order: 2,
             },
@@ -1314,6 +1798,8 @@ mod tests {
                 bounds: Rect::new(1300.0, 0.0, 800.0, 600.0),
                 scale: 1.0,
                 tab_rects: Vec::new(),
+                group_rects: Vec::new(),
+                tab_groups: Vec::new(),
                 drop_zone: TabStripDropZone::HorizontalTitlebar,
                 z_order: 1,
             },
@@ -1323,6 +1809,8 @@ mod tests {
                 bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
                 scale: 1.0,
                 tab_rects: Vec::new(),
+                group_rects: Vec::new(),
+                tab_groups: Vec::new(),
                 drop_zone: TabStripDropZone::HorizontalTitlebar,
                 z_order: 99,
             },

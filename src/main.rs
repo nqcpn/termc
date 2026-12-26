@@ -3,6 +3,7 @@
 mod app;
 mod profile;
 mod session;
+mod settings;
 mod sftp;
 mod tabs;
 mod terminal;

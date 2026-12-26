@@ -389,8 +389,6 @@ impl ProfileStore {
     }
 
     /// The file this store is (or would be) persisted to.
-    // Reserved public store accessor for diagnostics/settings UI and tests.
-    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
     }

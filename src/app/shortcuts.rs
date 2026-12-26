@@ -43,7 +43,7 @@ impl TermcApp {
         }
 
         // Let Esc close the Notification Center panel without leaking `\x1b` to the PTY.
-        if !self.has_blocking_modal(ui) && self.window.notifications.is_panel_open() {
+        if !self.has_modal_input_capture() && self.window.notifications.is_panel_open() {
             let esc_shortcut = ui.input().shortcuts.iter().any(|s| {
                 !s.mods.ctrl
                     && !s.mods.alt
@@ -54,7 +54,9 @@ impl TermcApp {
             if ui.take_key(Key::Escape) || esc_shortcut {
                 self.window.notifications.close_panel();
                 self.window.notification_panel_rect = None;
-                self.window.viewport.request_focus();
+                if !self.has_blocking_modal(ui) {
+                    self.window.viewport.request_focus();
+                }
                 return Some(Shortcut::new(Key::Escape));
             }
         }
@@ -63,6 +65,17 @@ impl TermcApp {
         let mut consumed = None;
 
         for shortcut in shortcuts {
+            // Ctrl+, -> Toggle Settings view (opens to last active category)
+            if shortcut.mods.ctrl
+                && !shortcut.mods.shift
+                && !shortcut.mods.alt
+                && shortcut.key == KeyCode::Char(',')
+            {
+                self.toggle_settings(ui);
+                consumed = Some(shortcut);
+                break;
+            }
+
             // Ctrl+Shift+, -> Toggle Vertical / Horizontal Tabs (Edge shortcut)
             if shortcut.mods.ctrl
                 && shortcut.mods.shift
@@ -73,7 +86,9 @@ impl TermcApp {
                 self.window.vertical_rail_hover_peek = false;
                 self.window.vertical_rail_expanded_menu_open = false;
                 self.window.vertical_rail_peek_suppressed = false;
-                self.window.viewport.request_focus();
+                if !self.has_blocking_modal(ui) {
+                    self.window.viewport.request_focus();
+                }
                 consumed = Some(shortcut);
                 break;
             }
@@ -89,13 +104,13 @@ impl TermcApp {
                 break;
             }
 
-            // Ctrl+Shift+P -> Open SSH Profiles manager
+            // Ctrl+Shift+P -> Open Settings directly to SSH Profiles & Connections
             if shortcut.mods.ctrl
                 && shortcut.mods.shift
                 && !shortcut.mods.alt
                 && shortcut.key == KeyCode::Char('p')
             {
-                self.open_profiles_sheet(ui);
+                self.open_settings_to_profiles(ui);
                 consumed = Some(shortcut);
                 break;
             }
@@ -106,7 +121,7 @@ impl TermcApp {
                 && !shortcut.mods.alt
                 && shortcut.key == KeyCode::Char('t')
             {
-                let shell = self.services.default_shell.clone();
+                let shell = self.services.default_shell();
                 let waker = ui.waker();
                 self.spawn_tab(&shell, waker);
                 consumed = Some(shortcut);

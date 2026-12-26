@@ -189,16 +189,38 @@ pub struct TerminalState {
     pending_output: bool,
     /// Current IME preedit string rendered inline at the terminal cursor.
     preedit: String,
+    /// Scrollback history capacity configured at creation time.
+    #[cfg(test)]
+    scrollback_lines: usize,
 }
 
 impl TerminalState {
+    #[cfg(test)]
     pub fn new(
         default_title: impl Into<String>,
         size: GridSize,
         session: Box<dyn SessionBackend>,
     ) -> Self {
+        Self::with_scrollback(
+            default_title,
+            size,
+            session,
+            crate::settings::DEFAULT_SCROLLBACK_LINES,
+        )
+    }
+
+    pub fn with_scrollback(
+        default_title: impl Into<String>,
+        size: GridSize,
+        session: Box<dyn SessionBackend>,
+        scrollback_lines: usize,
+    ) -> Self {
+        let clamped = scrollback_lines.clamp(
+            crate::settings::MIN_SCROLLBACK_LINES,
+            crate::settings::MAX_SCROLLBACK_LINES,
+        );
         let config = TermConfig {
-            scrolling_history: 10_000,
+            scrolling_history: clamped,
             ..Default::default()
         };
 
@@ -223,7 +245,31 @@ impl TerminalState {
             revision: 1,
             pending_output: false,
             preedit: String::new(),
+            #[cfg(test)]
+            scrollback_lines: clamped,
         }
+    }
+
+    pub fn set_scrollback_lines(&mut self, scrollback_lines: usize) {
+        let clamped = scrollback_lines.clamp(
+            crate::settings::MIN_SCROLLBACK_LINES,
+            crate::settings::MAX_SCROLLBACK_LINES,
+        );
+        let config = TermConfig {
+            scrolling_history: clamped,
+            ..Default::default()
+        };
+        self.term.set_options(config);
+        #[cfg(test)]
+        {
+            self.scrollback_lines = clamped;
+        }
+        self.bump_revision();
+    }
+
+    #[cfg(test)]
+    pub fn scrollback_lines(&self) -> usize {
+        self.scrollback_lines
     }
 
     pub fn title(&self) -> &str {
@@ -891,5 +937,53 @@ mod tests {
         state.close();
         state.scroll_lines(3);
         assert!(written.lock().is_empty());
+    }
+
+    #[test]
+    fn with_scrollback_applies_and_clamps_history_capacity() {
+        let (s_small, _) = RecordingSession::new();
+        let mut small =
+            TerminalState::with_scrollback("Small", GridSize::new(80, 10), Box::new(s_small), 10);
+        assert_eq!(
+            small.scrollback_lines(),
+            crate::settings::MIN_SCROLLBACK_LINES
+        );
+
+        let (s_2k, _) = RecordingSession::new();
+        let mut term_2k =
+            TerminalState::with_scrollback("2k", GridSize::new(80, 10), Box::new(s_2k), 2_000);
+        assert_eq!(term_2k.scrollback_lines(), 2_000);
+
+        let (s_5k, _) = RecordingSession::new();
+        let mut term_5k =
+            TerminalState::with_scrollback("5k", GridSize::new(80, 10), Box::new(s_5k), 5_000);
+        assert_eq!(term_5k.scrollback_lines(), 5_000);
+
+        let (s_huge, _) = RecordingSession::new();
+        let huge = TerminalState::with_scrollback(
+            "Huge",
+            GridSize::new(80, 10),
+            Box::new(s_huge),
+            999_999,
+        );
+        assert_eq!(
+            huge.scrollback_lines(),
+            crate::settings::MAX_SCROLLBACK_LINES
+        );
+
+        let mut payload = Vec::new();
+        for i in 0..2_500 {
+            payload.extend_from_slice(format!("line {i}\r\n").as_bytes());
+        }
+        small.feed_bytes(&payload);
+        term_2k.feed_bytes(&payload);
+        term_5k.feed_bytes(&payload);
+
+        assert_eq!(
+            small.term.grid().history_size(),
+            crate::settings::MIN_SCROLLBACK_LINES
+        );
+        assert_eq!(term_2k.term.grid().history_size(), 2_000);
+        assert!(term_5k.term.grid().history_size() > 2_000);
     }
 }

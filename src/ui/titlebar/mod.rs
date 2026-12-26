@@ -34,14 +34,21 @@ use crate::ui::ChromeColors;
 
 pub const TITLEBAR_HEIGHT: f32 = 38.0;
 
-pub(crate) const BRAND_WIDTH: f32 = 36.0;
-const LAUNCHER_WIDTH: f32 = 88.0;
+pub(crate) const BRAND_WIDTH: f32 = VERTICAL_RAIL_COLLAPSED_WIDTH;
+const LAUNCHER_WIDTH: f32 = 58.0;
+const UTILITY_CLUSTER_WIDTH: f32 = 66.0;
 const MIN_DRAG_SPACE_WIDTH: f32 = 64.0;
 const CAPTION_BUTTON_WIDTH: f32 = 44.0;
 const CAPTION_GROUP_WIDTH: f32 = CAPTION_BUTTON_WIDTH * 3.0;
 const TAB_GAP: f32 = 4.0;
 const MIN_TAB_WIDTH: f32 = 72.0;
 const MAX_TAB_WIDTH: f32 = 190.0;
+const HORIZONTAL_RESERVED_WIDTH: f32 = BRAND_WIDTH
+    + TAB_GAP
+    + LAUNCHER_WIDTH
+    + MIN_DRAG_SPACE_WIDTH
+    + UTILITY_CLUSTER_WIDTH
+    + CAPTION_GROUP_WIDTH;
 
 /// View model for a single tab rendered in the horizontal titlebar or vertical rail.
 pub struct TabItemView {
@@ -54,7 +61,8 @@ pub struct TabItemView {
     pub active: bool,
     pub alive: bool,
     pub connecting: bool,
-    /// True when hidden because its group is collapsed (and it is not active).
+    /// True when hidden because its group is collapsed (Edge behavior hides all members,
+    /// including when the active tab belongs to the collapsed group).
     pub hidden: bool,
 }
 
@@ -66,7 +74,7 @@ pub struct TabGroupView {
     pub color: TabColor,
     pub collapsed: bool,
     pub tab_count: usize,
-    pub contains_active: bool,
+    pub contains_active_tab: bool,
 }
 
 /// Summary of another open Termc window shown in the tab context menu's
@@ -100,6 +108,10 @@ pub struct TitlebarDragContext<'a> {
     /// If another window is currently dragging a tab over *this* window's active
     /// tab strip, the visual insertion slot (`0..=visible_tab_count`) to highlight.
     pub incoming_drop_slot: Option<usize>,
+    /// Resolved target group in *this* window for an incoming cross-window drag
+    /// (`Some(gid)` when hovering a group pill/header or expanded group span,
+    /// `None` when targeting ungrouped space).
+    pub incoming_drop_group: Option<TabGroupId>,
     /// Whether a tab drag originating in *this* window is currently hovering
     /// over another Termc window's active tab strip.
     pub outgoing_merge_target: bool,
@@ -132,6 +144,8 @@ pub enum TitlebarAction {
     NewShellTab(ShellProfile),
     ConnectSshProfile(SshProfile),
     OpenProfilesManager,
+    ToggleProfiles,
+    ToggleSettings,
     Minimize,
     ToggleMaximize,
     RequestClose,
@@ -145,6 +159,20 @@ pub struct TitlebarOutput {
     pub tab_rects: Vec<(TabId, Rect)>,
     pub group_rects: Vec<(TabGroupId, Rect)>,
     pub pending_tab_grab: Option<(TabId, (f32, f32))>,
+    #[cfg(test)]
+    pub profiles_button_rect: Rect,
+    #[cfg(test)]
+    pub settings_button_rect: Rect,
+    #[cfg(test)]
+    pub new_tab_button_rect: Option<Rect>,
+    #[cfg(test)]
+    pub close_button_rect: Rect,
+    /// Screen-space rect of the top-left vertical/horizontal tabs toggle slot.
+    #[allow(dead_code)]
+    pub vertical_toggle_slot_rect: Rect,
+    /// Screen-space rect of the top-left vertical/horizontal tabs toggle button.
+    #[allow(dead_code)]
+    pub vertical_toggle_button_rect: Rect,
 }
 
 /// Compute `(tab_width, tab_strip_width)` so tabs shrink gracefully as more are
@@ -159,8 +187,7 @@ fn compute_tab_layout(
     if visible_tab_count == 0 && group_pills_extra_w <= 0.0 {
         return (MAX_TAB_WIDTH, 0.0);
     }
-    let reserved = BRAND_WIDTH + LAUNCHER_WIDTH + MIN_DRAG_SPACE_WIDTH + CAPTION_GROUP_WIDTH;
-    let max_strip_w = (window_width - reserved).max(MIN_TAB_WIDTH);
+    let max_strip_w = (window_width - HORIZONTAL_RESERVED_WIDTH).max(MIN_TAB_WIDTH);
     if visible_tab_count == 0 {
         return (MAX_TAB_WIDTH, group_pills_extra_w.min(max_strip_w));
     }
@@ -174,13 +201,15 @@ fn compute_tab_layout(
 
 /// Render the top titlebar in either Horizontal Tabs mode (full tab strip with
 /// Edge-style group pills) or Vertical Tabs mode (compact titlebar with active
-/// tab title + Profiles/SFTP buttons + window controls).
+/// tab title + SFTP/Profiles/Settings buttons + window controls).
 #[allow(clippy::too_many_arguments)]
 pub fn render_titlebar(
     ui: &mut Ui<'_>,
     tabs: &[TabItemView],
     groups: &[TabGroupView],
     vertical_tabs: bool,
+    settings_active: bool,
+    profiles_active: bool,
     sftp_open: bool,
     active_is_ssh: bool,
     drag_ctx: &TitlebarDragContext<'_>,
@@ -192,7 +221,13 @@ pub fn render_titlebar(
     let mut tab_rects = Vec::new();
     let mut group_rects = Vec::new();
     let mut pending_tab_grab = drag_ctx.pending_tab_grab;
+    let mut profiles_button_rect = Rect::default();
+    let mut settings_button_rect = Rect::default();
+    let mut new_tab_button_rect = None;
+    let mut close_button_rect = Rect::default();
     let mut popup_trigger_hovered = false;
+    let mut vertical_toggle_slot_rect = Rect::default();
+    let mut vertical_toggle_button_rect = Rect::default();
     let is_maximized = ui.window_maximized();
     let window_size = ui.window_size();
     let window_w = window_size.0;
@@ -220,38 +255,43 @@ pub fn render_titlebar(
         }
     });
 
-    let drag_hovered_group = if !vertical_tabs
+    let in_strip_target = if !vertical_tabs
         && drag_mode == Some(DragFeedbackMode::Reorder)
+        && let Some(ref payload) = active_drag
         && let Some(pt) = ui.pointer()
     {
-        drag::hit_test_group_header(pt, drag_ctx.prev_group_rects)
+        drag::resolve_in_strip_drag_target(
+            payload.tab_id,
+            pt,
+            drag_ctx.prev_tab_rects,
+            drag_ctx.prev_group_rects,
+            |id| {
+                visible_tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.group_id)
+            },
+            TabStripOrientation::Horizontal,
+        )
     } else {
         None
     };
 
-    let reorder_preview = if !vertical_tabs
-        && drag_mode == Some(DragFeedbackMode::Reorder)
-        && drag_hovered_group.is_none()
-        && let Some(ref payload) = active_drag
-        && let Some((px, _)) = ui.pointer()
-        && let Some(from) = visible_tabs.iter().position(|t| t.id == payload.tab_id)
-    {
-        let slot = drag::compute_insert_slot(px, drag_ctx.prev_tab_rects);
-        Some((from, slot))
-    } else {
-        None
-    };
-
-    let (preview_join_group, insert_color) = drag::preview_group_feedback(
+    let incoming_drop = drag_ctx
+        .incoming_drop_slot
+        .map(|slot| (slot, drag_ctx.incoming_drop_group));
+    let (highlighted_group, insert_anchor, insert_color) = drag::compute_live_drag_feedback(
         &visible_tabs,
         groups,
-        drag_ctx.incoming_drop_slot,
-        reorder_preview,
+        incoming_drop,
+        in_strip_target,
+        TabStripOrientation::Horizontal,
     );
 
     let receiving_drop = !vertical_tabs && drag_ctx.incoming_drop_slot.is_some();
+    let drop_accent = insert_color.unwrap_or(ChromeColors::TAB_ACCENT);
     let titlebar_bg = if receiving_drop {
-        ChromeColors::TITLEBAR_BG.mix(ChromeColors::TAB_ACCENT, 0.14)
+        ChromeColors::TITLEBAR_BG.mix(drop_accent, 0.14)
     } else {
         ChromeColors::TITLEBAR_BG
     };
@@ -264,68 +304,86 @@ pub fn render_titlebar(
         .drag_window()
         .children(|ui| {
             // Top-left Edge-style Vertical / Horizontal Tabs toggle button.
-            ui.row()
-                .w(BRAND_WIDTH)
+            // Unified across BOTH horizontal and vertical modes: 40px slot (39px inner + 1px
+            // hairline at x=39..40) with a 32x26 ghost button at x=4..36 centered on x=20.0 so
+            // switching modes produces zero pixel jump and zero style jump.
+            let (_, slot_resp) = ui
+                .row()
+                .w(VERTICAL_RAIL_COLLAPSED_WIDTH)
                 .h_fill()
-                .justify_center()
                 .items_center()
-                .children(|ui| {
-                    let (icon, tip, aria) = if vertical_tabs {
+                .children_with_response(|ui| {
+                    let (tip, aria) = if vertical_tabs {
                         (
-                            IconName::Sidebar,
                             "Switch to Horizontal Tabs (Ctrl+Shift+,)",
                             "Switch to Horizontal Tabs",
                         )
                     } else {
                         (
-                            IconName::Sidebar,
                             "Switch to Vertical Tabs (Ctrl+Shift+,)",
                             "Switch to Vertical Tabs",
                         )
                     };
-                    let toggle_resp = ui.canvas(28, 26).aria_label(aria).paint(|p| {
-                        let (w, h) = p.size();
-                        let hovered = p.response().hovered();
-                        if vertical_tabs {
-                            let bg = if hovered {
-                                ChromeColors::TAB_ACCENT.alpha(0.26)
-                            } else {
-                                ChromeColors::TAB_ACCENT.alpha(0.14)
-                            };
-                            p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, bg);
-                        } else if hovered {
-                            p.rounded(
-                                Rect::new(0.0, 0.0, w, h),
-                                5.0,
-                                ChromeColors::WINDOW_BTN_HOVER,
-                            );
-                        }
-                        let icon_color = if vertical_tabs {
-                            ChromeColors::TAB_ACCENT
-                        } else if hovered {
-                            ChromeColors::TEXT_PRIMARY
-                        } else {
-                            ChromeColors::TEXT_MUTED
-                        };
-                        p.icon(
-                            icon,
-                            Rect::new((w - 15.0) * 0.5, (h - 15.0) * 0.5, 15.0, 15.0),
-                            icon_color,
-                        );
-                    });
-                    ui.tooltip(&toggle_resp, tip);
-                    if toggle_resp.clicked() {
-                        actions.push(TitlebarAction::ToggleVerticalTabs);
-                    }
+                    ui.row()
+                        .w_fill()
+                        .h_fill()
+                        .pl(vertical_rail::RAIL_HEADER_PADDING_X)
+                        .items_center()
+                        .children(|ui| {
+                            let resp = ui
+                                .canvas(vertical_rail::RAIL_TOGGLE_BTN_W as u32, 26)
+                                .aria_label(aria)
+                                .paint(|p| {
+                                    let (w, h) = p.size();
+                                    let active_surface =
+                                        p.response().hovered() || p.response().pressed();
+                                    if active_surface {
+                                        p.rounded(
+                                            Rect::new(0.0, 0.0, w, h),
+                                            5.0,
+                                            ChromeColors::WINDOW_BTN_HOVER,
+                                        );
+                                    }
+                                    let icon_color = if active_surface {
+                                        ChromeColors::TEXT_PRIMARY
+                                    } else {
+                                        ChromeColors::TEXT_MUTED
+                                    };
+                                    p.icon(
+                                        IconName::Sidebar,
+                                        Rect::new(
+                                            (w - 15.0) * 0.5,
+                                            (h - 15.0) * 0.5,
+                                            15.0,
+                                            15.0,
+                                        ),
+                                        icon_color,
+                                    );
+                                });
+                            ui.tooltip(&resp, tip);
+                            if resp.clicked() {
+                                actions.push(TitlebarAction::ToggleVerticalTabs);
+                            }
+                            vertical_toggle_button_rect = resp.rect();
+                        });
+                    ui.row()
+                        .w(1)
+                        .h(18)
+                        .bg(ChromeColors::BORDER.alpha(0.55))
+                        .children(|_| {});
                 });
+            vertical_toggle_slot_rect = slot_resp.rect();
 
             if vertical_tabs {
                 // Compact vertical-mode titlebar: active tab title (draggable) + [Profiles] [SFTP].
+                // 10px left padding aligns the active tab title text cleanly with the terminal
+                // viewport's left text column (`TERMINAL_PADDING_X = 10.0` at x=40+10=50).
                 let active_tab = tabs.iter().find(|t| t.active);
                 ui.row()
                     .w_fill()
                     .h_fill()
-                    .px(6)
+                    .pl(10)
+                    .pr(6)
                     .gap(8)
                     .items_center()
                     .children(|ui| {
@@ -358,25 +416,23 @@ pub fn render_titlebar(
                         ui.spacer();
                     });
 
-                // Compact utility controls: [Profiles] [SFTP].
+                // Compact utility controls: [Profiles] [Settings gear] [SFTP].
+                // Keep [SFTP] as the rightmost button so its position stays anchored
+                // beside the caption controls.
                 ui.row()
                     .h(30)
                     .pr(6)
                     .gap(4)
                     .items_center()
                     .children(|ui| {
-                        let profiles_btn = titlebar_compact_button(
+                        let (p_rect, s_rect, util_hovered) = render_utility_icon_buttons(
                             ui,
-                            IconName::Lock,
-                            "Profiles",
-                            false,
-                            true,
-                            "SSH Profiles",
+                            profiles_active,
+                            settings_active,
+                            &mut actions,
                         );
-                        ui.tooltip(&profiles_btn, "SSH Profiles (Ctrl+Shift+P)");
-                        if profiles_btn.clicked() {
-                            actions.push(TitlebarAction::OpenProfilesManager);
-                        }
+                        profiles_button_rect = p_rect;
+                        settings_button_rect = s_rect;
 
                         let sftp_icon = if sftp_open && active_is_ssh {
                             IconName::PanelRight
@@ -399,13 +455,14 @@ pub fn render_titlebar(
                         } else {
                             ui.tooltip(&sftp_btn, "SFTP Browser (available on SSH tabs)");
                         }
-                        popup_trigger_hovered = profiles_btn.hovered() || sftp_btn.hovered();
+                        popup_trigger_hovered = util_hovered || sftp_btn.hovered();
                     });
             } else {
                 // Horizontal mode: Edge-style tab groups + tab pills + launcher + drag space.
+                ui.row().w(TAB_GAP).h_fill().children(|_| {});
                 let group_pills_extra_w: f32 = groups
                     .iter()
-                    .map(|g| group_pill::estimate_group_pill_width(g) + TAB_GAP)
+                    .map(|g| group_pill::group_pill_width(ui, g) + TAB_GAP)
                     .sum();
                 let (tab_w, strip_w) =
                     compute_tab_layout(window_w, visible_count, group_pills_extra_w);
@@ -440,9 +497,13 @@ pub fn render_titlebar(
                                                 })
                                                 .collect();
                                         let group_color = Color::hex(group.color.hex());
-                                        let is_drop_hovered = drag_hovered_group == Some(gid)
-                                            || preview_join_group == Some(gid);
-                                        let show_underline = !visible_members.is_empty();
+                                        let is_drop_hovered = highlighted_group == Some(gid);
+                                        let insert_before_color = matches!(
+                                            insert_anchor,
+                                            Some(drag::InsertionBarAnchor::BeforeGroupHeader { group_id })
+                                                if group_id == gid
+                                        )
+                                        .then(|| insert_color.unwrap_or(ChromeColors::TAB_ACCENT));
 
                                         ui.key(("hgroup", gid), |ui| {
                                             ui.column()
@@ -459,6 +520,7 @@ pub fn render_titlebar(
                                                                     ui,
                                                                     group,
                                                                     is_drop_hovered,
+                                                                    insert_before_color,
                                                                     &mut actions,
                                                                 );
                                                             group_rects.push((gid, grect));
@@ -469,27 +531,18 @@ pub fn render_titlebar(
                                                                     .is_some_and(|d| {
                                                                         d.tab_id == tab.id
                                                                     });
-                                                                let insert_edge = drag_ctx
-                                                                    .incoming_drop_slot
-                                                                    .and_then(|slot| {
-                                                                        drag::incoming_pill_insert_edge(
-                                                                            *vi,
-                                                                            slot,
-                                                                            visible_count,
-                                                                        )
-                                                                    })
-                                                                    .or_else(|| {
-                                                                        reorder_preview.and_then(
-                                                                            |(from, slot)| {
-                                                                                drag::pill_insert_edge(
-                                                                                    *vi,
-                                                                                    from,
-                                                                                    slot,
-                                                                                    visible_count,
-                                                                                )
-                                                                            },
-                                                                        )
-                                                                    });
+                                                                let insert_edge = match insert_anchor
+                                                                {
+                                                                    Some(
+                                                                        drag::InsertionBarAnchor::Tab {
+                                                                            vis_idx,
+                                                                            edge,
+                                                                        },
+                                                                    ) if vis_idx == *vi => {
+                                                                        Some(edge)
+                                                                    }
+                                                                    _ => None,
+                                                                };
                                                                 let visual =
                                                                     tab_pill::TabPillDragVisual {
                                                                         is_dragged,
@@ -517,9 +570,14 @@ pub fn render_titlebar(
                                                         });
 
                                                     // Continuous Edge-style group accent line connecting
-                                                    // the group pill and all visible member tabs.
-                                                    let line_bg = if show_underline {
+                                                    // the group pill and all visible member tabs, or an
+                                                    // active-accent cue beneath a collapsed active badge.
+                                                    let line_bg = if !visible_members.is_empty() {
                                                         group_color
+                                                    } else if group.collapsed
+                                                        && group.contains_active_tab
+                                                    {
+                                                        ChromeColors::TAB_ACCENT
                                                     } else {
                                                         Color::hex(0x000000).alpha(0.0)
                                                     };
@@ -542,25 +600,13 @@ pub fn render_titlebar(
                                         let is_dragged = active_drag
                                             .as_ref()
                                             .is_some_and(|d| d.tab_id == tab.id);
-                                        let insert_edge = drag_ctx
-                                            .incoming_drop_slot
-                                            .and_then(|slot| {
-                                                drag::incoming_pill_insert_edge(
-                                                    vi,
-                                                    slot,
-                                                    visible_count,
-                                                )
-                                            })
-                                            .or_else(|| {
-                                                reorder_preview.and_then(|(from, slot)| {
-                                                    drag::pill_insert_edge(
-                                                        vi,
-                                                        from,
-                                                        slot,
-                                                        visible_count,
-                                                    )
-                                                })
-                                            });
+                                        let insert_edge = match insert_anchor {
+                                            Some(drag::InsertionBarAnchor::Tab {
+                                                vis_idx,
+                                                edge,
+                                            }) if vis_idx == vi => Some(edge),
+                                            _ => None,
+                                        };
                                         let visual = tab_pill::TabPillDragVisual {
                                             is_dragged,
                                             insert_edge,
@@ -589,6 +635,7 @@ pub fn render_titlebar(
                 }
 
                 // New default tab (+) and Shell picker dropdown (▾), always kept visible.
+                let mut picker_hovered = false;
                 ui.row()
                     .w(LAUNCHER_WIDTH)
                     .h(30)
@@ -598,6 +645,7 @@ pub fn render_titlebar(
                     .children(|ui| {
                         let plus_resp =
                             titlebar_icon_button(ui, IconName::Plus, 26, 26, "New Tab");
+                        new_tab_button_rect = Some(plus_resp.rect());
                         ui.tooltip(
                             &plus_resp,
                             format_args!("New {} (Ctrl+Shift+T)", default_shell.name),
@@ -618,14 +666,7 @@ pub fn render_titlebar(
                                 &mut actions,
                             );
                         });
-
-                        let ssh_btn =
-                            titlebar_icon_button(ui, IconName::Lock, 26, 26, "SSH Profiles");
-                        ui.tooltip(&ssh_btn, "SSH Profiles (Ctrl+Shift+P)");
-                        if ssh_btn.clicked() {
-                            actions.push(TitlebarAction::OpenProfilesManager);
-                        }
-                        popup_trigger_hovered = picker_resp.hovered() || ssh_btn.hovered();
+                        picker_hovered = picker_resp.hovered();
                     });
 
                 // Center: Flexible draggable empty space (guaranteed >= MIN_DRAG_SPACE_WIDTH),
@@ -669,6 +710,25 @@ pub fn render_titlebar(
                                 });
                         }
                     });
+
+                // Right-side utility cluster beside caption controls: [Profiles] [Settings].
+                ui.row()
+                    .w(UTILITY_CLUSTER_WIDTH)
+                    .h(30)
+                    .pr(6)
+                    .gap(4)
+                    .items_center()
+                    .children(|ui| {
+                        let (p_rect, s_rect, util_hovered) = render_utility_icon_buttons(
+                            ui,
+                            profiles_active,
+                            settings_active,
+                            &mut actions,
+                        );
+                        profiles_button_rect = p_rect;
+                        settings_button_rect = s_rect;
+                        popup_trigger_hovered = picker_hovered || util_hovered;
+                    });
             }
 
             // Right: Windows-style caption buttons (Minimize / Maximize / Close), never pushed off.
@@ -697,7 +757,9 @@ pub fn render_titlebar(
                                 .pointer_events_none()
                                 .maximize_button();
                         });
-                    if caption_button(ui, IconName::Close, true, "Close") {
+                    let close_resp = caption_button_response(ui, IconName::Close, true, "Close");
+                    close_button_rect = close_resp.rect();
+                    if close_resp.clicked() {
                         actions.push(TitlebarAction::RequestClose);
                     }
                 });
@@ -705,7 +767,7 @@ pub fn render_titlebar(
 
     // Bottom border separating the titlebar from the main area (accented when receiving drop).
     let border_color = if receiving_drop {
-        ChromeColors::TAB_ACCENT
+        drop_accent
     } else {
         ChromeColors::BORDER
     };
@@ -723,11 +785,29 @@ pub fn render_titlebar(
         actions.push(TitlebarAction::KeepTerminalFocus);
     }
 
+    #[cfg(not(test))]
+    let _ = (
+        profiles_button_rect,
+        settings_button_rect,
+        new_tab_button_rect,
+        close_button_rect,
+    );
+
     TitlebarOutput {
         actions,
         tab_rects,
         group_rects,
         pending_tab_grab,
+        #[cfg(test)]
+        profiles_button_rect,
+        #[cfg(test)]
+        settings_button_rect,
+        #[cfg(test)]
+        new_tab_button_rect,
+        #[cfg(test)]
+        close_button_rect,
+        vertical_toggle_slot_rect,
+        vertical_toggle_button_rect,
     }
 }
 
@@ -775,6 +855,36 @@ pub fn render_tab_drag_preview(ui: &mut Ui<'_>, payload: &TabDragPayload, mode: 
     });
 }
 
+fn render_utility_icon_buttons(
+    ui: &mut Ui<'_>,
+    profiles_active: bool,
+    settings_active: bool,
+    actions: &mut Vec<TitlebarAction>,
+) -> (Rect, Rect, bool) {
+    let profiles_btn = titlebar_toggle_icon_button(
+        ui,
+        IconName::Server,
+        28,
+        26,
+        profiles_active,
+        "Profiles & Connections",
+    );
+    ui.tooltip(&profiles_btn, "Profiles & Connections (Ctrl+Shift+P)");
+    if profiles_btn.clicked() {
+        actions.push(TitlebarAction::ToggleProfiles);
+    }
+
+    let settings_btn =
+        titlebar_toggle_icon_button(ui, IconName::Gear, 28, 26, settings_active, "Settings");
+    ui.tooltip(&settings_btn, "Settings (Ctrl+,)");
+    if settings_btn.clicked() {
+        actions.push(TitlebarAction::ToggleSettings);
+    }
+
+    let hovered = profiles_btn.hovered() || settings_btn.hovered();
+    (profiles_btn.rect(), settings_btn.rect(), hovered)
+}
+
 fn titlebar_icon_button(
     ui: &mut Ui<'_>,
     icon: IconName,
@@ -782,17 +892,37 @@ fn titlebar_icon_button(
     height: u32,
     label: &str,
 ) -> cpui::Response {
+    titlebar_toggle_icon_button(ui, icon, width, height, false, label)
+}
+
+fn titlebar_toggle_icon_button(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    width: u32,
+    height: u32,
+    active: bool,
+    label: &str,
+) -> cpui::Response {
     ui.canvas(width, height).aria_label(label).paint(|p| {
         let (w, h) = p.size();
         let hovered = p.response().hovered();
-        if hovered {
+        if active {
+            let bg = if hovered {
+                ChromeColors::TAB_ACCENT.alpha(0.26)
+            } else {
+                ChromeColors::TAB_ACCENT.alpha(0.18)
+            };
+            p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, bg);
+        } else if hovered {
             p.rounded(
                 Rect::new(0.0, 0.0, w, h),
                 5.0,
                 ChromeColors::WINDOW_BTN_HOVER,
             );
         }
-        let icon_color = if hovered {
+        let icon_color = if active {
+            ChromeColors::TAB_ACCENT
+        } else if hovered {
             ChromeColors::TEXT_PRIMARY
         } else {
             ChromeColors::TEXT_MUTED
@@ -853,13 +983,21 @@ fn titlebar_compact_button(
 }
 
 fn caption_button(ui: &mut Ui<'_>, icon: IconName, is_close: bool, label: &str) -> bool {
+    caption_button_response(ui, icon, is_close, label).clicked()
+}
+
+fn caption_button_response(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    is_close: bool,
+    label: &str,
+) -> cpui::Response {
     let hover_bg = if is_close {
         ChromeColors::CLOSE_BTN_HOVER
     } else {
         ChromeColors::WINDOW_BTN_HOVER
     };
-    let resp = ui
-        .canvas(44, TITLEBAR_HEIGHT as u32)
+    ui.canvas(44, TITLEBAR_HEIGHT as u32)
         .aria_label(label)
         .paint(|p| {
             let (w, h) = p.size();
@@ -883,8 +1021,7 @@ fn caption_button(ui: &mut Ui<'_>, icon: IconName, is_close: bool, label: &str) 
                 ),
                 icon_color,
             );
-        });
-    resp.clicked()
+        })
 }
 
 #[cfg(test)]
@@ -908,7 +1045,7 @@ mod tests {
 
     #[test]
     fn tab_layout_shrinks_and_caps_so_controls_stay_visible() {
-        let reserved = BRAND_WIDTH + LAUNCHER_WIDTH + MIN_DRAG_SPACE_WIDTH + CAPTION_GROUP_WIDTH;
+        let reserved = HORIZONTAL_RESERVED_WIDTH;
 
         let (tab_w, strip_w) = compute_tab_layout(1100.0, 2, 0.0);
         assert_eq!(tab_w, MAX_TAB_WIDTH);
@@ -932,6 +1069,8 @@ mod tests {
             vertical_tabs: bool,
             shell: ShellProfile,
             actions: Vec<TitlebarAction>,
+            toggle_slot_rect: Rect,
+            toggle_button_rect: Rect,
         }
 
         impl App for ToggleHarness {
@@ -945,11 +1084,15 @@ mod tests {
                         self.vertical_tabs,
                         false,
                         false,
+                        false,
+                        false,
                         &drag_ctx,
                         std::slice::from_ref(&self.shell),
                         &self.shell,
                         &[],
                     );
+                    self.toggle_slot_rect = out.vertical_toggle_slot_rect;
+                    self.toggle_button_rect = out.vertical_toggle_button_rect;
                     for a in out.actions {
                         if matches!(a, TitlebarAction::ToggleVerticalTabs) {
                             self.vertical_tabs = !self.vertical_tabs;
@@ -972,14 +1115,61 @@ mod tests {
             vertical_tabs: false,
             shell,
             actions: Vec::new(),
+            toggle_slot_rect: Rect::default(),
+            toggle_button_rect: Rect::default(),
         };
         let mut target = Offscreen::new(900.0, 500.0, 1.0).expect("offscreen");
         let mut ctx = Context::new(Theme::dark());
+
+        let snapshot_toggle_slot = |snap: &cpui::Snapshot| -> Vec<u32> {
+            let w = VERTICAL_RAIL_COLLAPSED_WIDTH as usize;
+            let h = TITLEBAR_HEIGHT as usize;
+            let mut pixels = Vec::with_capacity(w * h);
+            for y in 0..h {
+                let row = y * snap.width as usize;
+                pixels.extend_from_slice(&snap.pixels[row..row + w]);
+            }
+            pixels
+        };
+
+        let assert_unified_geometry = |slot: Rect, btn: Rect, mode: &str| {
+            assert!(
+                (slot.x - 0.0).abs() < 0.01
+                    && (slot.y - 0.0).abs() < 0.01
+                    && (slot.w - VERTICAL_RAIL_COLLAPSED_WIDTH).abs() < 0.01
+                    && (slot.h - TITLEBAR_HEIGHT).abs() < 0.01,
+                "{mode}: toggle slot {slot:?} must be (0, 0, {VERTICAL_RAIL_COLLAPSED_WIDTH}, {TITLEBAR_HEIGHT})"
+            );
+            assert!(
+                (btn.x - 4.0).abs() < 0.01
+                    && (btn.y - 6.0).abs() < 0.01
+                    && (btn.w - 32.0).abs() < 0.01
+                    && (btn.h - 26.0).abs() < 0.01
+                    && (btn.right() - 36.0).abs() < 0.01
+                    && (btn.x + btn.w * 0.5 - vertical_rail::RAIL_ICON_SPINE_X).abs() < 0.01,
+                "{mode}: toggle button {btn:?} must be (4, 6, 32, 26) centered at x=20"
+            );
+        };
+
+        // 1. Unhovered baseline in horizontal mode.
+        ctx.input.pointer = Some((500.0, 200.0));
         ctx.frame(&mut target, &mut app);
         assert!(!app.vertical_tabs);
+        let horiz_slot_rect = app.toggle_slot_rect;
+        let horiz_btn_rect = app.toggle_button_rect;
+        assert_unified_geometry(horiz_slot_rect, horiz_btn_rect, "horizontal idle");
+        let horiz_idle_pixels = snapshot_toggle_slot(target.snapshot());
 
-        // Click top-left toggle button (centered inside BRAND_WIDTH = 36, height = 38).
-        ctx.input.pointer = Some((18.0, 19.0));
+        // 2. Hovered state in horizontal mode (pointer at x=20, y=19).
+        ctx.input.pointer = Some((20.0, 19.0));
+        ctx.frame(&mut target, &mut app);
+        let horiz_hover_pixels = snapshot_toggle_slot(target.snapshot());
+        assert_ne!(
+            horiz_idle_pixels, horiz_hover_pixels,
+            "hovering top-left toggle must show hover surface"
+        );
+
+        // 3. Click top-left toggle button to switch to vertical mode.
         ctx.input.pressed = true;
         ctx.input.down = true;
         ctx.frame(&mut target, &mut app);
@@ -988,9 +1178,33 @@ mod tests {
         ctx.input.down = false;
         ctx.frame(&mut target, &mut app);
         ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
         assert!(app.vertical_tabs);
+        assert_eq!(app.toggle_slot_rect, horiz_slot_rect);
+        assert_eq!(app.toggle_button_rect, horiz_btn_rect);
+        assert_unified_geometry(
+            app.toggle_slot_rect,
+            app.toggle_button_rect,
+            "vertical hovered",
+        );
+        let vert_hover_pixels = snapshot_toggle_slot(target.snapshot());
+        assert_eq!(
+            horiz_hover_pixels, vert_hover_pixels,
+            "hovered top-left toggle slot (40x38) must match pixel-for-pixel between horizontal and vertical modes"
+        );
 
-        // Click again to switch back to horizontal mode.
+        // 4. Unhovered state in vertical mode must match horizontal idle pixel-for-pixel.
+        ctx.input.pointer = Some((500.0, 200.0));
+        ctx.frame(&mut target, &mut app);
+        let vert_idle_pixels = snapshot_toggle_slot(target.snapshot());
+        assert_eq!(
+            horiz_idle_pixels, vert_idle_pixels,
+            "unhovered top-left toggle slot (40x38, including 1px divider at x=39..40) must match pixel-for-pixel between horizontal and vertical modes"
+        );
+
+        // 5. Click again at (20.0, 19.0) to switch back to horizontal mode.
+        ctx.input.pointer = Some((20.0, 19.0));
+        ctx.frame(&mut target, &mut app);
         ctx.input.pressed = true;
         ctx.input.down = true;
         ctx.frame(&mut target, &mut app);
@@ -999,7 +1213,10 @@ mod tests {
         ctx.input.down = false;
         ctx.frame(&mut target, &mut app);
         ctx.input.released = false;
+        ctx.frame(&mut target, &mut app);
         assert!(!app.vertical_tabs);
+        assert_eq!(app.toggle_slot_rect, horiz_slot_rect);
+        assert_eq!(app.toggle_button_rect, horiz_btn_rect);
     }
 
     #[test]
@@ -1024,6 +1241,8 @@ mod tests {
                         ui,
                         &self.tabs,
                         &[],
+                        false,
+                        false,
                         false,
                         false,
                         false,
@@ -1107,6 +1326,8 @@ mod tests {
                         ui,
                         &self.tabs,
                         &[],
+                        false,
+                        false,
                         false,
                         false,
                         false,
@@ -1230,6 +1451,8 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
+                        false,
                         &drag_ctx,
                         std::slice::from_ref(&self.shell),
                         &self.shell,
@@ -1320,6 +1543,8 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
+                        false,
                         &drag_ctx,
                         std::slice::from_ref(&self.shell),
                         &self.shell,
@@ -1352,7 +1577,7 @@ mod tests {
                 color: TabColor::Green,
                 collapsed: false,
                 tab_count: 2,
-                contains_active: true,
+                contains_active_tab: true,
             }],
             group_rects: Vec::new(),
             shell,
@@ -1369,7 +1594,7 @@ mod tests {
         let cx = pill_rect.x + pill_rect.w * 0.5;
         let cy = pill_rect.y + pill_rect.h * 0.5;
 
-        // Left-click pill -> ToggleGroupCollapsed(gid).
+        // Left-click expanded pill -> ToggleGroupCollapsed(gid), collapsing it to 24x24 square.
         ctx.input.pointer = Some((cx, cy));
         ctx.input.pressed = true;
         ctx.input.down = true;
@@ -1387,15 +1612,42 @@ mod tests {
             app.actions
         );
 
-        // Right-click pill -> click first menu item ("Rename Group…") -> RequestEditGroup(gid).
+        app.groups[0].collapsed = true;
         app.actions.clear();
-        ctx.input.pointer = Some((cx, cy));
+        ctx.frame(&mut target, &mut app);
+        let collapsed_rect = app.group_rects[0].1;
+        assert_eq!(collapsed_rect.w, 24.0);
+        assert_eq!(collapsed_rect.h, 24.0);
+        let ccx = collapsed_rect.x + collapsed_rect.w * 0.5;
+        let ccy = collapsed_rect.y + collapsed_rect.h * 0.5;
+
+        // Left-click collapsed 24x24 square -> ToggleGroupCollapsed(gid) to expand.
+        ctx.input.pointer = Some((ccx, ccy));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = false;
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, TitlebarAction::ToggleGroupCollapsed(id) if *id == gid)),
+            "clicking collapsed 24x24 group square should emit ToggleGroupCollapsed, got {:?}",
+            app.actions
+        );
+
+        // Right-click collapsed square -> click first menu item ("Rename Group…") -> RequestEditGroup(gid).
+        app.actions.clear();
+        ctx.input.pointer = Some((ccx, ccy));
         ctx.input.secondary = true;
         ctx.frame(&mut target, &mut app);
         ctx.input.secondary = false;
         ctx.frame(&mut target, &mut app);
 
-        ctx.input.pointer = Some((cx + 30.0, cy + 16.0));
+        ctx.input.pointer = Some((ccx + 30.0, ccy + 16.0));
         ctx.input.pressed = true;
         ctx.input.down = true;
         ctx.frame(&mut target, &mut app);
@@ -1411,5 +1663,333 @@ mod tests {
             "right-clicking group pill and choosing Rename Group… should emit RequestEditGroup, got {:?}",
             app.actions
         );
+    }
+
+    #[test]
+    fn settings_and_profiles_titlebar_buttons_emit_toggles_and_highlight_in_both_modes() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        struct UtilityBtnsHarness {
+            tabs: Vec<TabItemView>,
+            vertical_tabs: bool,
+            settings_active: bool,
+            profiles_active: bool,
+            profiles_rect: Rect,
+            settings_rect: Rect,
+            shell: ShellProfile,
+            actions: Vec<TitlebarAction>,
+        }
+
+        impl App for UtilityBtnsHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    let drag_ctx = TitlebarDragContext::default();
+                    let out = render_titlebar(
+                        ui,
+                        &self.tabs,
+                        &[],
+                        self.vertical_tabs,
+                        self.settings_active,
+                        self.profiles_active,
+                        false,
+                        true,
+                        &drag_ctx,
+                        std::slice::from_ref(&self.shell),
+                        &self.shell,
+                        &[],
+                    );
+                    self.profiles_rect = out.profiles_button_rect;
+                    self.settings_rect = out.settings_button_rect;
+                    self.actions.extend(out.actions);
+                });
+            }
+        }
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+
+        let has_accent = |snap: &cpui::Snapshot, rect: Rect| -> bool {
+            let x0 = rect.x.max(0.0) as usize;
+            let x1 = rect.right().min(snap.width as f32) as usize;
+            let y0 = rect.y.max(0.0) as usize;
+            let y1 = rect.bottom().min(snap.height as f32) as usize;
+            (y0..y1).any(|y| {
+                (x0..x1).any(|x| {
+                    let px = snap.pixels[y * snap.width as usize + x];
+                    let r = ((px >> 16) & 0xff) as i32;
+                    let g = ((px >> 8) & 0xff) as i32;
+                    let b = (px & 0xff) as i32;
+                    (r - 0x61).abs() <= 20 && (g - 0xaf).abs() <= 20 && (b - 0xef).abs() <= 20
+                })
+            })
+        };
+
+        for vertical in [false, true] {
+            let mut app = UtilityBtnsHarness {
+                tabs: vec![make_tab(1, "SSH", true)],
+                vertical_tabs: vertical,
+                settings_active: false,
+                profiles_active: false,
+                profiles_rect: Rect::default(),
+                settings_rect: Rect::default(),
+                shell: shell.clone(),
+                actions: Vec::new(),
+            };
+            let mut target = Offscreen::new(1100.0, 400.0, 1.0).expect("offscreen");
+            let mut ctx = Context::new(Theme::dark());
+            ctx.frame(&mut target, &mut app);
+            let p_rect = app.profiles_rect;
+            let s_rect = app.settings_rect;
+            assert_eq!((p_rect.w, p_rect.h), (28.0, 26.0));
+            assert_eq!((s_rect.w, s_rect.h), (28.0, 26.0));
+            assert!(
+                p_rect.right() < s_rect.x && (p_rect.y - s_rect.y).abs() < 0.01,
+                "vertical={vertical}: Profiles {p_rect:?} should sit directly left of Settings {s_rect:?}"
+            );
+            assert!(
+                s_rect.right() <= 1100.0 - CAPTION_GROUP_WIDTH + 0.01,
+                "vertical={vertical}: Settings {s_rect:?} must sit left of caption buttons"
+            );
+
+            assert!(!has_accent(target.snapshot(), p_rect));
+            assert!(!has_accent(target.snapshot(), s_rect));
+
+            // Click Profiles button -> emits ToggleProfiles.
+            ctx.input.pointer = Some((p_rect.x + p_rect.w * 0.5, p_rect.y + p_rect.h * 0.5));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            assert!(
+                app.actions
+                    .iter()
+                    .any(|a| matches!(a, TitlebarAction::ToggleProfiles)),
+                "vertical={vertical}: clicking Profiles button must emit ToggleProfiles, got {:?}",
+                app.actions
+            );
+
+            // Click Settings gear -> emits ToggleSettings.
+            app.actions.clear();
+            ctx.input.pointer = Some((s_rect.x + s_rect.w * 0.5, s_rect.y + s_rect.h * 0.5));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            assert!(
+                app.actions
+                    .iter()
+                    .any(|a| matches!(a, TitlebarAction::ToggleSettings)),
+                "vertical={vertical}: clicking Settings gear must emit ToggleSettings, got {:?}",
+                app.actions
+            );
+
+            // Profiles active highlights ONLY Profiles; Settings active highlights ONLY Settings.
+            app.profiles_active = true;
+            app.settings_active = false;
+            ctx.input.pointer = Some((500.0, 200.0));
+            ctx.frame(&mut target, &mut app);
+            assert!(has_accent(target.snapshot(), p_rect));
+            assert!(!has_accent(target.snapshot(), s_rect));
+
+            app.profiles_active = false;
+            app.settings_active = true;
+            ctx.frame(&mut target, &mut app);
+            assert!(!has_accent(target.snapshot(), p_rect));
+            assert!(has_accent(target.snapshot(), s_rect));
+        }
+    }
+
+    #[test]
+    fn horizontal_collapsed_group_hides_active_tab_and_renders_active_ring_and_live_drag_bar_colors()
+     {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        struct DragTitlebarHarness {
+            tabs: Vec<TabItemView>,
+            groups: Vec<TabGroupView>,
+            tab_rects: Vec<(TabId, Rect)>,
+            group_rects: Vec<(TabGroupId, Rect)>,
+            shell: ShellProfile,
+        }
+
+        impl App for DragTitlebarHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    let drag_ctx = TitlebarDragContext {
+                        prev_tab_rects: &self.tab_rects,
+                        prev_group_rects: &self.group_rects,
+                        ..Default::default()
+                    };
+                    let out = render_titlebar(
+                        ui,
+                        &self.tabs,
+                        &self.groups,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        &drag_ctx,
+                        std::slice::from_ref(&self.shell),
+                        &self.shell,
+                        &[],
+                    );
+                    self.tab_rects = out.tab_rects;
+                    self.group_rects = out.group_rects;
+                });
+            }
+        }
+
+        let count_near = |snap: &cpui::Snapshot, rect: Rect, color: Color, tol: i32| -> usize {
+            let tr = (color.r * 255.0).round() as i32;
+            let tg = (color.g * 255.0).round() as i32;
+            let tb = (color.b * 255.0).round() as i32;
+            let x0 = rect.x.floor().max(0.0) as u32;
+            let y0 = rect.y.floor().max(0.0) as u32;
+            let x1 = (rect.x + rect.w).ceil().min(snap.width as f32) as u32;
+            let y1 = (rect.y + rect.h).ceil().min(snap.height as f32) as u32;
+            let mut count = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let px = snap.pixels[(y * snap.width + x) as usize];
+                    let r = ((px >> 16) & 0xff) as i32;
+                    let g = ((px >> 8) & 0xff) as i32;
+                    let b = (px & 0xff) as i32;
+                    if (r - tr).abs() <= tol && (g - tg).abs() <= tol && (b - tb).abs() <= tol {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let gid = TabGroupId(1);
+        let group_color = Color::hex(TabColor::Green.hex());
+
+        // Part 1: Collapsed group hides its active tab and renders crisp active ring + bottom accent cue.
+        let mut t1 = make_tab(1, "API", true);
+        t1.group_id = Some(gid);
+        t1.hidden = true;
+        let mut t2 = make_tab(2, "DB", false);
+        t2.group_id = Some(gid);
+        t2.hidden = true;
+        let t3 = make_tab(3, "Logs", false);
+
+        let mut app = DragTitlebarHarness {
+            tabs: vec![t1, t2, t3],
+            groups: vec![TabGroupView {
+                id: gid,
+                name: "Prod".to_string(),
+                color: TabColor::Green,
+                collapsed: true,
+                tab_count: 2,
+                contains_active_tab: true,
+            }],
+            tab_rects: Vec::new(),
+            group_rects: Vec::new(),
+            shell,
+        };
+        let mut target = Offscreen::new(960.0, 200.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        assert_eq!(
+            app.tab_rects.len(),
+            1,
+            "collapsed group must hide ALL members including active tab"
+        );
+        assert_eq!(app.tab_rects[0].0, TabId(3));
+        let sq = app.group_rects[0].1;
+        assert_eq!((sq.w, sq.h), (24.0, 24.0));
+        let snap = target.snapshot();
+        let top_ring = Rect::new(sq.x + 5.0, sq.y, sq.w - 10.0, 2.0);
+        let underline = Rect::new(sq.x, sq.bottom(), sq.w, 5.0);
+        assert!(
+            count_near(snap, top_ring, ChromeColors::TEXT_PRIMARY, 28) >= 12,
+            "collapsed active horizontal square must show crisp highlight ring"
+        );
+        assert!(
+            count_near(snap, underline, ChromeColors::TAB_ACCENT, 28) >= 16,
+            "collapsed active horizontal square must show active accent underline cue"
+        );
+
+        // Part 2: Expanded 1-tab group live drag insertion bar switches from green (inside group)
+        // to neutral TAB_ACCENT (outside group into ungrouped space).
+        app.groups[0].collapsed = false;
+        app.groups[0].tab_count = 1;
+        app.groups[0].contains_active_tab = false;
+        let u0 = make_tab(10, "Shell", true);
+        let mut g0 = make_tab(11, "API", false);
+        g0.group_id = Some(gid);
+        let u1 = make_tab(12, "Logs", false);
+        app.tabs = vec![u0, g0, u1];
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        let ru0 = app.tab_rects[0].1;
+        let rg0 = app.tab_rects[1].1;
+        let ru1 = app.tab_rects[2].1;
+
+        // Start dragging u0.
+        ctx.input.pointer = Some((ru0.x + ru0.w * 0.5, ru0.y + ru0.h * 0.5));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+
+        // Hover trailing half of 1-tab group's member g0 -> green insertion bar on g0's right edge!
+        ctx.input.pointer = Some((rg0.x + rg0.w * 0.75, rg0.y + rg0.h * 0.5));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let g0_right_edge = Rect::new(rg0.right() - 3.0, rg0.y + 2.0, 4.0, rg0.h - 4.0);
+        assert!(
+            count_near(target.snapshot(), g0_right_edge, group_color, 28) >= 16,
+            "dragging into 1-tab group trailing half must paint insertion bar in target group's color"
+        );
+
+        // Move outside g0 onto u1's left edge -> neutral TAB_ACCENT bar on u1's left edge!
+        ctx.input.pointer = Some((ru1.x + 20.0, ru1.y + ru1.h * 0.5));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let u1_left_edge = Rect::new(ru1.x, ru1.y + 2.0, 4.0, ru1.h - 4.0);
+        assert!(
+            count_near(
+                target.snapshot(),
+                u1_left_edge,
+                ChromeColors::TAB_ACCENT,
+                28
+            ) >= 16,
+            "moving outside group into ungrouped space must immediately switch insertion bar to neutral TAB_ACCENT"
+        );
+        assert_eq!(
+            count_near(target.snapshot(), u1_left_edge, group_color, 28),
+            0,
+            "neutral ungrouped insertion bar must not keep group color"
+        );
+
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
     }
 }
