@@ -129,8 +129,6 @@ impl AppServices {
             profile_store,
             credentials,
             known_hosts_path,
-            #[cfg(test)]
-            false,
         )
     }
 
@@ -168,7 +166,6 @@ impl AppServices {
             profile_store,
             credentials,
             known_hosts_path,
-            true,
         )
     }
 
@@ -178,7 +175,6 @@ impl AppServices {
         profile_store: ProfileStore,
         credentials: Arc<dyn CredentialStore>,
         known_hosts_path: std::path::PathBuf,
-        #[cfg(test)] use_mock_local_pty: bool,
     ) -> Self {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -211,7 +207,7 @@ impl AppServices {
             host_keys,
             app_icon,
             #[cfg(test)]
-            use_mock_local_pty,
+            use_mock_local_pty: true,
         }
     }
 
