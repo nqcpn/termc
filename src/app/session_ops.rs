@@ -493,9 +493,7 @@ fn restore_saved_window_into(
 
     window.vertical_tabs = saved.vertical_tabs;
     window.vertical_rail_collapsed = saved.vertical_rail_collapsed;
-    window.vertical_rail_hover_peek = false;
-    window.vertical_rail_expanded_menu_open = false;
-    window.vertical_rail_peek_suppressed = false;
+    window.reset_vertical_rail_peek();
     window.viewport.on_session_started();
     restored.len()
 }
@@ -793,14 +791,7 @@ impl TermcApp {
                         {
                             self.next_window_id += 1;
                             extra_window_count += 1;
-                            let win_title = match new_state
-                                .tabs
-                                .active_tab()
-                                .map(|t| new_state.tabs.tab_title(t))
-                            {
-                                Some(title) if !title.is_empty() => format!("{title} — Termc"),
-                                _ => "Termc".to_string(),
-                            };
+                            let win_title = new_state.window_title();
                             let offset = 32.0 * extra_window_count as f32;
                             let position = base_pos.map(|(x, y)| (x + offset, y + offset));
                             let options = crate::build_window_options(
@@ -1152,14 +1143,7 @@ impl TermcApp {
 
         self.window.viewport.on_tab_switched();
 
-        let win_title = match new_state
-            .tabs
-            .active_tab()
-            .map(|t| new_state.tabs.tab_title(t))
-        {
-            Some(title) if !title.is_empty() => format!("{title} — Termc"),
-            _ => "Termc".to_string(),
-        };
+        let win_title = new_state.window_title();
         let (cur_w, cur_h) = ui.window_size();
         let win_size = (
             cur_w.max(crate::MIN_WINDOW_WIDTH),

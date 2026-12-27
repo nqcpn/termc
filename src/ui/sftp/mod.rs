@@ -15,7 +15,7 @@ use crate::i18n::t;
 use crate::sftp::{
     SftpClient, SftpEntry, SftpEvent, SftpSortKey, TransferDirection, TransferItem, TransferStatus,
 };
-use crate::ui::ChromeColors;
+use crate::ui::{ChromeColors, ChromeIconButton, chrome_icon_button};
 
 use self::drag::{
     DirRowHitRect, SftpDragOutState, UploadDropTarget, UploadQueueSink, enqueue_dropped_paths,
@@ -421,24 +421,19 @@ pub(super) fn sidebar_icon_button(
     label: &str,
     disabled: bool,
 ) -> bool {
-    let resp = ui.canvas(24, 24).aria_label(label).paint(|p| {
-        let hovered = !disabled && p.response().hovered();
-        if hovered {
-            p.rounded(
-                Rect::new(0.0, 0.0, 24.0, 24.0),
-                4.0,
-                ChromeColors::WINDOW_BTN_HOVER,
-            );
-        }
-        let color = if disabled {
-            ChromeColors::TEXT_MUTED.alpha(0.35)
-        } else if hovered {
-            ChromeColors::TEXT_PRIMARY
-        } else {
-            ChromeColors::TEXT_MUTED
-        };
-        p.icon(icon, Rect::new(5.0, 5.0, 14.0, 14.0), color);
-    });
+    let resp = chrome_icon_button(
+        ui,
+        icon,
+        24,
+        24,
+        label,
+        ChromeIconButton {
+            icon_size: 14.0,
+            radius: 4.0,
+            active: false,
+            disabled,
+        },
+    );
     ui.tooltip(&resp, label);
     !disabled && resp.clicked()
 }
@@ -618,7 +613,7 @@ mod tests {
         );
 
         // Clearing cached hit rects (used on tab detach/merge) resets all geometry and drag state.
-        harness.state.last_sidebar_rect = Some(Rect::new(0.0, 0.0, 360.0, 400.0));
+        harness.state.last_sidebar_rect = Some(Rect::new(0.0, 0.0, SFTP_SIDEBAR_WIDTH, 400.0));
         harness.state.clear_cached_hit_rects();
         assert!(harness.state.last_sidebar_rect.is_none());
         assert!(harness.state.last_file_list_rect.is_none());

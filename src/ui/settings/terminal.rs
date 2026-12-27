@@ -1,6 +1,6 @@
 //! Terminal settings category: default shell, font size, cursor blink, and scrollback.
 
-use cpui::{Color, Font, IconName, Ui};
+use cpui::{Font, IconName, Ui};
 
 use crate::i18n::t;
 use crate::settings::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
@@ -49,7 +49,7 @@ pub(super) fn render_terminal_category(
             .iter()
             .map(|(_, label)| fs.measure(font, label))
             .fold(0.0_f32, f32::max);
-        (widest + 58.0).ceil().max(260.0)
+        (widest + 58.0).ceil().clamp(260.0, 420.0)
     };
 
     setting_row(
@@ -101,7 +101,7 @@ pub(super) fn render_terminal_category(
                 .w(64)
                 .h(26)
                 .rounded(5)
-                .bg(Color::hex(0x10141c))
+                .bg(ChromeColors::TAB_INACTIVE_BG)
                 .border(1, ChromeColors::TAB_BORDER)
                 .items_center()
                 .justify_center()

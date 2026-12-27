@@ -7,22 +7,33 @@
 
 ## 特性
 
-- **原生轻量界面**：无边框多标签页标题栏、深色主题、状态栏与高帧率终端渲染（基于 `alacritty_terminal`）
-- **本地终端**：基于 `portable-pty`（Windows ConPTY），自动检测本机可用 Shell
-- **SSH 客户端**：基于 `russh` 的异步 SSH 会话，支持 `~/.ssh/config` 导入、`known_hosts` 校验与系统凭据库（`keyring`）
-- **内置 SFTP 侧边栏**：SSH 会话下可一键展开 SFTP 文件浏览器（基于 `russh-sftp`）
-- **配置管理**：内置 SSH Profile 管理面板，支持快速连接与凭据管理
+- **原生轻量界面**：无边框多标签页标题栏、深色主题与高帧率终端渲染（基于 `alacritty_terminal`）
+- **本地终端**：基于 `portable-pty`（Windows ConPTY），自动检测本机可用 Shell（含基于 Windows 注册表的 WSL 发行版发现）
+- **SSH 客户端**：基于 `russh` 的异步 SSH 会话，支持 `known_hosts` 主机密钥校验与系统凭据库（`keyring`）
+- **`~/.ssh/config` 导入**：支持 `Include`、`Match`、UTF-8 BOM、通配符默认配置继承及精确去重
+- **Tabby 风格设置面板**：按 `Ctrl+,` 打开统一设置视图，集成 SSH Profiles 管理（`Ctrl+Shift+P`），支持字体大小、光标闪烁、滚动缓冲区、默认 Shell 实时调整以及可选的启动时恢复上次窗口与标签会话
+- **Edge 风格水平 / 垂直标签页与分组**：支持 `Ctrl+Shift+,` 一键切换水平 / 垂直标签栏、40px/200px 可折叠垂直侧边栏，以及 Tab Groups（24×24 折叠态首字母徽标、折叠态当前激活高亮环、拖入 / 拖出分组）
+- **跨窗口标签页拖放**：Chrome 风格跨窗口标签页撕离成独立窗口、Win32 悬停自动置顶目标窗口与跨窗口拖放合并
+- **终端 VT 鼠标事件上报**：支持 SGR 1006 / X10 / 拖拽 / 滚轮事件上报，并支持按住 `Shift` 绕过应用上报以进行本地文本选择与复制粘贴
+- **内置 SFTP 侧边栏**：按标签页独立开关的 SFTP 文件浏览器（`Ctrl+Shift+E`，基于 `russh-sftp`），支持双向拖放上传与下载
+- **状态栏与通知中心**：左下角精简连接状态指示，搭配 VS Code 风格通知中心与实时 Toast 提示
+- **多语言国际化**：内置英文 / 简体中文界面（基于 `rust-i18n`），支持自动跟随系统语言与设置中即时切换
 
 ## 快捷键
 
 | 快捷键 | 功能 |
 | --- | --- |
+| `Ctrl+,` | 打开或关闭设置面板 |
+| `Ctrl+Shift+P` | 打开设置中的 SSH Profiles 管理页面 |
 | `Ctrl+Shift+T` | 新建默认 Shell 标签页 |
 | `Ctrl+Shift+W` | 关闭当前标签页 |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切换到下一个 / 上一个标签页 |
 | `Ctrl+1` .. `Ctrl+9` | 跳转到指定标签页（`Ctrl+9` 跳转到最后一个） |
-| `Ctrl+Shift+P` | 打开 SSH Profiles 管理面板 |
-| `Ctrl+Shift+E` | 切换 SFTP 侧边栏（仅 SSH 会话） |
+| `Ctrl+Shift+,` | 切换垂直 / 水平标签页布局 |
+| `Ctrl+Shift+E` | 切换当前标签页的 SFTP 侧边栏（仅 SSH 会话） |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | 放大 / 缩小 / 重置终端字体大小 |
+| `Shift+Click / Drag` | 绕过终端 VT 鼠标上报，进行本地文本选择 |
+| `Shift+PageUp / PageDown`、`Shift+Home / End` | 按页或跳转到滚动缓冲区顶部 / 底部 |
 
 ## 安装与构建
 

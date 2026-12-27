@@ -1,7 +1,7 @@
 //! Appearance settings category: language, default tab bar mode, vertical rail
 //! collapse, and session restore on startup.
 
-use cpui::{Color, Ui};
+use cpui::Ui;
 
 use crate::i18n::{LanguagePreference, t};
 use crate::settings::AppSettings;
@@ -23,7 +23,7 @@ pub(super) fn render_appearance_category(
                 .p(3)
                 .gap(2)
                 .rounded(6)
-                .bg(Color::hex(0x10141c))
+                .bg(ChromeColors::TAB_INACTIVE_BG)
                 .border(1, ChromeColors::TAB_BORDER)
                 .items_center()
                 .children(|ui| {

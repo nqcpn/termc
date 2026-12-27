@@ -7,7 +7,7 @@ pub mod sftp;
 pub mod statusbar;
 pub mod titlebar;
 
-use cpui::Color;
+use cpui::{Color, IconName, Rect, Ui};
 
 /// Palette for the frameless Tabby-style window chrome.
 pub struct ChromeColors;
@@ -28,11 +28,102 @@ impl ChromeColors {
     pub const STATUS_EXITED: Color = Color::hex(0xf87171);
     pub const WINDOW_BTN_HOVER: Color = Color::hex(0x232938);
     pub const CLOSE_BTN_HOVER: Color = Color::hex(0xdc2626);
+
+    // Shared surface, semantic banner, and contrast tokens across settings,
+    // notifications, SFTP, dialogs, and tab chrome.
+    pub const CARD_BG: Color = Color::hex(0x161b26);
+    pub const PANEL_BG: Color = Color::hex(0x141821);
+    pub const ELEVATED_CARD_BG: Color = Color::hex(0x181d27);
+    pub const ELEVATED_CARD_HOVER: Color = Color::hex(0x1e2432);
+    pub const SFTP_SUBHEADER_BG: Color = Color::hex(0x0f131b);
+    pub const SFTP_NOTICE_BG: Color = Color::hex(0x162233);
+    pub const SYMLINK_ACCENT: Color = Color::hex(0xc678dd);
+    pub const SUCCESS_BG: Color = Color::hex(0x13261d);
+    pub const SUCCESS_BORDER: Color = Color::hex(0x234d37);
+    pub const INFO_BG: Color = Color::hex(0x1b2434);
+    pub const WARNING_BG: Color = Color::hex(0x2d2212);
+    pub const WARNING_BORDER: Color = Color::hex(0x5c421c);
+    pub const DANGER_BG: Color = Color::hex(0x3a181c);
+    pub const DANGER_BORDER: Color = Color::hex(0x6b2830);
+    pub const DARK_CONTRAST_TEXT: Color = Color::hex(0x0b0f17);
+    pub const WHITE: Color = Color::hex(0xffffff);
+    pub const BLACK: Color = Color::hex(0x000000);
+    pub const TRANSPARENT: Color = Color::hex(0x000000).alpha(0.0);
+}
+
+/// Visual options for [`chrome_icon_button`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChromeIconButton {
+    pub icon_size: f32,
+    pub radius: f32,
+    pub active: bool,
+    pub disabled: bool,
+}
+
+impl Default for ChromeIconButton {
+    fn default() -> Self {
+        Self {
+            icon_size: 14.0,
+            radius: 4.0,
+            active: false,
+            disabled: false,
+        }
+    }
+}
+
+/// Render a compact icon-only chrome button with consistent hover, active,
+/// disabled, and accessible label styling.
+pub(crate) fn chrome_icon_button(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    width: u32,
+    height: u32,
+    label: impl std::fmt::Display,
+    opts: ChromeIconButton,
+) -> cpui::Response {
+    ui.canvas(width, height).aria_label(label).paint(|p| {
+        let (w, h) = p.size();
+        let hovered = !opts.disabled && p.response().hovered();
+        if opts.active {
+            let bg = if hovered {
+                ChromeColors::TAB_ACCENT.alpha(0.26)
+            } else {
+                ChromeColors::TAB_ACCENT.alpha(0.18)
+            };
+            p.rounded(Rect::new(0.0, 0.0, w, h), opts.radius, bg);
+        } else if hovered {
+            p.rounded(
+                Rect::new(0.0, 0.0, w, h),
+                opts.radius,
+                ChromeColors::WINDOW_BTN_HOVER,
+            );
+        }
+        let icon_color = if opts.disabled {
+            ChromeColors::TEXT_MUTED.alpha(0.35)
+        } else if opts.active {
+            ChromeColors::TAB_ACCENT
+        } else if hovered {
+            ChromeColors::TEXT_PRIMARY
+        } else {
+            ChromeColors::TEXT_MUTED
+        };
+        let icon_size = opts.icon_size;
+        p.icon(
+            icon,
+            Rect::new(
+                (w - icon_size) * 0.5,
+                (h - icon_size) * 0.5,
+                icon_size,
+                icon_size,
+            ),
+            icon_color,
+        );
+    })
 }
 
 /// Truncate `text` with a trailing `…` so its measured width does not exceed `max_width`.
 ///
-/// Shared across the titlebar tab pills, SFTP file list, and future vertical tab rail.
+/// Shared across the titlebar tab pills, vertical tab rail, settings sidebar, and SFTP file list.
 pub(crate) fn truncate_for_width(
     text: &str,
     max_width: f32,

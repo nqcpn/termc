@@ -209,9 +209,9 @@ pub(crate) fn render_tab_pill(
                 (true, Some(tag), _) => tag,
                 (false, Some(tag), _) => tag.alpha(0.75),
                 (true, None, Some(grp)) => grp,
-                (false, None, Some(_)) => Color::hex(0x000000).alpha(0.0),
+                (false, None, Some(_)) => ChromeColors::TRANSPARENT,
                 (true, None, None) => ChromeColors::TAB_ACCENT,
-                (false, None, None) => Color::hex(0x000000).alpha(0.0),
+                (false, None, None) => ChromeColors::TRANSPARENT,
             };
             ui.row().w_fill().h(2).bg(accent_bg).children(|_| {});
 

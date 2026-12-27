@@ -91,8 +91,8 @@ pub const fn resolve_lang_id(lang_id: u16) -> ResolvedLocale {
     }
 }
 
-/// Map a POSIX locale environment value (`LC_ALL` / `LANG`) to a
-/// [`ResolvedLocale`].
+/// Map a POSIX locale environment value (`LC_ALL` / `LC_MESSAGES` / `LANG`) to
+/// a [`ResolvedLocale`].
 #[cfg(any(not(windows), test))]
 pub(crate) fn resolve_posix_locale(value: &str) -> ResolvedLocale {
     ResolvedLocale::from_code(value)
@@ -118,7 +118,7 @@ pub fn detect_system_locale() -> ResolvedLocale {
 
     #[cfg(all(not(test), not(windows)))]
     {
-        for key in ["LC_ALL", "LANG"] {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(value) = std::env::var(key)
                 && !value.trim().is_empty()
             {
@@ -140,6 +140,7 @@ pub fn apply_locale(pref: LanguagePreference) -> ResolvedLocale {
     let resolved = pref.resolve();
     #[cfg(test)]
     TEST_LOCALE.with(|slot| slot.set(resolved));
+    #[cfg(not(test))]
     rust_i18n::set_locale(resolved.as_str());
     resolved
 }

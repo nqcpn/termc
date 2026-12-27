@@ -1,7 +1,7 @@
 //! SFTP sidebar header, path input, breadcrumbs, status banners, sort bar,
 //! and directory listing rows.
 
-use cpui::{Color, CursorIcon, IconName, Rect, Sizing, Ui};
+use cpui::{CursorIcon, IconName, Rect, Sizing, Ui};
 
 use crate::i18n::t;
 use crate::sftp::{
@@ -160,7 +160,7 @@ pub(super) fn render_banners(
             .px(10)
             .py(6)
             .gap(6)
-            .bg(Color::hex(0x3a181c))
+            .bg(ChromeColors::DANGER_BG)
             .items_center()
             .children(|ui| {
                 ui.text(&err)
@@ -178,7 +178,7 @@ pub(super) fn render_banners(
             .px(10)
             .py(5)
             .gap(6)
-            .bg(Color::hex(0x162233))
+            .bg(ChromeColors::SFTP_NOTICE_BG)
             .items_center()
             .children(|ui| {
                 ui.text(&notice)
@@ -200,7 +200,7 @@ pub(super) fn render_sort_bar(ui: &mut Ui<'_>, state: &mut PaneSftpState) {
         .h(30)
         .px(10)
         .gap(6)
-        .bg(Color::hex(0x0f131b))
+        .bg(ChromeColors::SFTP_SUBHEADER_BG)
         .items_center()
         .children(|ui| {
             let name = t!("sftp.sort.name");
@@ -407,7 +407,7 @@ fn render_file_row(
     let mut row_pressed = false;
     let (icon, icon_color) = match entry.kind {
         SftpEntryKind::Dir => (IconName::Folder, ChromeColors::TAB_ACCENT),
-        SftpEntryKind::Symlink => (IconName::ExternalLink, Color::hex(0xc678dd)),
+        SftpEntryKind::Symlink => (IconName::ExternalLink, ChromeColors::SYMLINK_ACCENT),
         SftpEntryKind::File | SftpEntryKind::Other => (IconName::File, ChromeColors::TEXT_MUTED),
     };
     let meta_text = if entry.kind == SftpEntryKind::Dir {
