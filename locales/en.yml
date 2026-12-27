@@ -377,7 +377,6 @@ statusbar:
   tab_meta: "Tab %{index}/%{count} · %{target}"
   scrollback: "Scrollback +%{lines} (Shift+End)"
   reconnect: "Reconnect (Enter)"
-  sftp: "SFTP"
   notifications: "Notifications"
   notifications_unread: "Notifications (%{count} unread)"
 

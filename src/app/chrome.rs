@@ -191,6 +191,7 @@ impl TermcApp {
         );
         #[cfg(test)]
         {
+            self.window.sftp_button_rect = out.sftp_button_rect;
             self.window.profiles_button_rect = out.profiles_button_rect;
             self.window.settings_button_rect = out.settings_button_rect;
             self.window.titlebar_new_tab_button_rect = out.new_tab_button_rect;
@@ -527,7 +528,6 @@ impl TermcApp {
             let view = StatusbarView {
                 target_label: &target_label,
                 is_ssh: pane.target.is_ssh(),
-                sftp_open: self.window.tabs.active_tab_sftp_open(),
                 tab_index: self.window.tabs.active_index(),
                 tab_count: self.window.tabs.len(),
                 cols: sz.cols,
@@ -547,7 +547,6 @@ impl TermcApp {
             let view = StatusbarView {
                 target_label: &default_shell_name,
                 is_ssh: false,
-                sftp_open: false,
                 tab_index: 0,
                 tab_count: 0,
                 cols: 0,
@@ -577,9 +576,6 @@ impl TermcApp {
                         pane.terminal.scroll_to_bottom();
                     }
                     self.window.viewport.request_focus();
-                }
-                StatusbarAction::ToggleSftp => {
-                    self.toggle_active_tab_sftp();
                 }
                 StatusbarAction::ToggleNotifications => {
                     let opened = self.window.notifications.toggle_panel();

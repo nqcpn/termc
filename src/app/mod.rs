@@ -309,6 +309,8 @@ struct WindowState {
     #[cfg(test)]
     vertical_rail_launcher_button_rect: Option<Rect>,
     #[cfg(test)]
+    sftp_button_rect: Rect,
+    #[cfg(test)]
     profiles_button_rect: Rect,
     #[cfg(test)]
     settings_button_rect: Rect,
@@ -360,6 +362,8 @@ impl WindowState {
             vertical_rail_rect: None,
             #[cfg(test)]
             vertical_rail_launcher_button_rect: None,
+            #[cfg(test)]
+            sftp_button_rect: Rect::default(),
             #[cfg(test)]
             profiles_button_rect: Rect::default(),
             #[cfg(test)]

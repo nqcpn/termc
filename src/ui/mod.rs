@@ -375,7 +375,6 @@ mod tests {
                     )
                     + fs.measure(Font::ui(11.0), &t!("statusbar.scrollback", lines = 120))
                     + fs.measure(Font::ui(11.0), &t!("statusbar.reconnect"))
-                    + fs.measure(Font::ui(11.0), &t!("statusbar.sftp"))
                     + fs.measure(Font::ui(11.0), "100x30 · 14px")
                     + 180.0;
                 assert!(
@@ -575,7 +574,6 @@ mod tests {
                         let view = StatusbarView {
                             target_label: "SSH · deploy@prod.example.com:22",
                             is_ssh: true,
-                            sftp_open: true,
                             tab_index: 0,
                             tab_count: 1,
                             cols: 100,

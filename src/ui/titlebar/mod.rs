@@ -57,7 +57,16 @@ pub const TITLEBAR_HEIGHT: f32 = 38.0;
 
 pub(crate) const BRAND_WIDTH: f32 = VERTICAL_RAIL_COLLAPSED_WIDTH;
 const LAUNCHER_WIDTH: f32 = 58.0;
-const UTILITY_CLUSTER_WIDTH: f32 = 66.0;
+const UTILITY_CLUSTER_WIDTH: f32 = SFTP_BUTTON_MIN_WIDTH
+    + UTILITY_BUTTON_GAP
+    + UTILITY_ICON_BUTTON_WIDTH
+    + UTILITY_BUTTON_GAP
+    + UTILITY_ICON_BUTTON_WIDTH
+    + UTILITY_CLUSTER_PAD_RIGHT;
+const SFTP_BUTTON_MIN_WIDTH: f32 = 58.0;
+const UTILITY_ICON_BUTTON_WIDTH: f32 = 28.0;
+const UTILITY_BUTTON_GAP: f32 = 4.0;
+const UTILITY_CLUSTER_PAD_RIGHT: f32 = 6.0;
 const MIN_DRAG_SPACE_WIDTH: f32 = 64.0;
 const CAPTION_BUTTON_WIDTH: f32 = 44.0;
 const CAPTION_GROUP_WIDTH: f32 = CAPTION_BUTTON_WIDTH * 3.0;
@@ -181,6 +190,8 @@ pub struct TitlebarOutput {
     pub group_rects: Vec<(TabGroupId, Rect)>,
     pub pending_tab_grab: Option<(TabId, (f32, f32))>,
     #[cfg(test)]
+    pub sftp_button_rect: Rect,
+    #[cfg(test)]
     pub profiles_button_rect: Rect,
     #[cfg(test)]
     pub settings_button_rect: Rect,
@@ -198,17 +209,18 @@ pub struct TitlebarOutput {
 
 /// Compute `(tab_width, tab_strip_width)` so tabs shrink gracefully as more are
 /// opened and cap at `max_strip_w`, accounting for any horizontal group pills so
-/// the `+ ▾` launcher, draggable grab zone, and window caption buttons can never
-/// be pushed off-screen.
-fn compute_tab_layout(
+/// the `+ ▾` launcher, draggable grab zone, utility cluster, and window caption
+/// buttons can never be pushed off-screen.
+fn compute_tab_layout_with_reserved(
     window_width: f32,
     visible_tab_count: usize,
     group_pills_extra_w: f32,
+    reserved_width: f32,
 ) -> (f32, f32) {
     if visible_tab_count == 0 && group_pills_extra_w <= 0.0 {
         return (MAX_TAB_WIDTH, 0.0);
     }
-    let max_strip_w = (window_width - HORIZONTAL_RESERVED_WIDTH).max(MIN_TAB_WIDTH);
+    let max_strip_w = (window_width - reserved_width).max(MIN_TAB_WIDTH);
     if visible_tab_count == 0 {
         return (MAX_TAB_WIDTH, group_pills_extra_w.min(max_strip_w));
     }
@@ -220,9 +232,23 @@ fn compute_tab_layout(
     (tab_w, strip_w)
 }
 
+#[cfg(test)]
+fn compute_tab_layout(
+    window_width: f32,
+    visible_tab_count: usize,
+    group_pills_extra_w: f32,
+) -> (f32, f32) {
+    compute_tab_layout_with_reserved(
+        window_width,
+        visible_tab_count,
+        group_pills_extra_w,
+        HORIZONTAL_RESERVED_WIDTH,
+    )
+}
+
 /// Render the top titlebar in either Horizontal Tabs mode (full tab strip with
-/// Edge-style group pills) or Vertical Tabs mode (compact titlebar with active
-/// tab title + SFTP/Profiles/Settings buttons + window controls).
+/// Edge-style group pills + [SFTP] [Profiles] [Settings]) or Vertical Tabs mode
+/// (compact titlebar with active tab title + [SFTP] [Profiles] [Settings] + window controls).
 #[allow(clippy::too_many_arguments)]
 pub fn render_titlebar(
     ui: &mut Ui<'_>,
@@ -242,6 +268,7 @@ pub fn render_titlebar(
     let mut tab_rects = Vec::new();
     let mut group_rects = Vec::new();
     let mut pending_tab_grab = drag_ctx.pending_tab_grab;
+    let mut sftp_button_rect = Rect::default();
     let mut profiles_button_rect = Rect::default();
     let mut settings_button_rect = Rect::default();
     let mut new_tab_button_rect = None;
@@ -396,7 +423,7 @@ pub fn render_titlebar(
             vertical_toggle_slot_rect = slot_resp.rect();
 
             if vertical_tabs {
-                // Compact vertical-mode titlebar: active tab title (draggable) + [Profiles] [SFTP].
+                // Compact vertical-mode titlebar: active tab title (draggable) + [SFTP] [Profiles] [Settings].
                 // 10px left padding aligns the active tab title text cleanly with the terminal
                 // viewport's left text column (`TERMINAL_PADDING_X = 10.0` at x=40+10=50).
                 let active_tab = tabs.iter().find(|t| t.active);
@@ -438,54 +465,25 @@ pub fn render_titlebar(
                         ui.spacer();
                     });
 
-                // Compact utility controls: [Profiles] [Settings gear] [SFTP].
-                // Keep [SFTP] as the rightmost button so its position stays anchored
-                // beside the caption controls.
+                // Compact utility controls: [SFTP] [Profiles] [Settings].
                 ui.row()
                     .h(30)
-                    .pr(6)
-                    .gap(4)
+                    .pr(UTILITY_CLUSTER_PAD_RIGHT)
+                    .gap(UTILITY_BUTTON_GAP)
                     .items_center()
                     .children(|ui| {
-                        let (p_rect, s_rect, util_hovered) = render_utility_icon_buttons(
+                        let util = render_utility_cluster(
                             ui,
+                            sftp_open,
+                            active_is_ssh,
                             profiles_active,
                             settings_active,
                             &mut actions,
                         );
-                        profiles_button_rect = p_rect;
-                        settings_button_rect = s_rect;
-
-                        let sftp_icon = if sftp_open && active_is_ssh {
-                            IconName::PanelRight
-                        } else {
-                            IconName::PanelRightCollapsed
-                        };
-                        let sftp_label = t!("titlebar.sftp");
-                        let sftp_aria = t!("titlebar.toggle_sftp_sidebar");
-                        let sftp_btn = titlebar_compact_button(
-                            ui,
-                            sftp_icon,
-                            &sftp_label,
-                            sftp_open && active_is_ssh,
-                            active_is_ssh,
-                            &sftp_aria,
-                        );
-                        if active_is_ssh {
-                            ui.tooltip(
-                                &sftp_btn,
-                                t!("titlebar.toggle_sftp_sidebar_tooltip"),
-                            );
-                            if sftp_btn.clicked() {
-                                actions.push(TitlebarAction::ToggleSftp);
-                            }
-                        } else {
-                            ui.tooltip(
-                                &sftp_btn,
-                                t!("titlebar.sftp_browser_ssh_only_tooltip"),
-                            );
-                        }
-                        popup_trigger_hovered = util_hovered || sftp_btn.hovered();
+                        sftp_button_rect = util.sftp_rect;
+                        profiles_button_rect = util.profiles_rect;
+                        settings_button_rect = util.settings_rect;
+                        popup_trigger_hovered = util.hovered;
                     });
             } else {
                 // Horizontal mode: Edge-style tab groups + tab pills + launcher + drag space.
@@ -494,8 +492,16 @@ pub fn render_titlebar(
                     .iter()
                     .map(|g| group_pill::group_pill_width(ui, g) + TAB_GAP)
                     .sum();
-                let (tab_w, strip_w) =
-                    compute_tab_layout(window_w, visible_count, group_pills_extra_w);
+                let sftp_label = t!("titlebar.sftp");
+                let sftp_w = sftp_compact_button_width(ui, &sftp_label) as f32;
+                let utility_w = utility_cluster_width_for_sftp(sftp_w).max(UTILITY_CLUSTER_WIDTH);
+                let reserved_w = HORIZONTAL_RESERVED_WIDTH + (utility_w - UTILITY_CLUSTER_WIDTH);
+                let (tab_w, strip_w) = compute_tab_layout_with_reserved(
+                    window_w,
+                    visible_count,
+                    group_pills_extra_w,
+                    reserved_w,
+                );
 
                 if strip_w > 0.0 {
                     ui.scroll()
@@ -749,23 +755,26 @@ pub fn render_titlebar(
                         }
                     });
 
-                // Right-side utility cluster beside caption controls: [Profiles] [Settings].
+                // Right-side utility cluster beside caption controls: [SFTP] [Profiles] [Settings].
                 ui.row()
-                    .w(UTILITY_CLUSTER_WIDTH)
+                    .w(utility_w)
                     .h(30)
-                    .pr(6)
-                    .gap(4)
+                    .pr(UTILITY_CLUSTER_PAD_RIGHT)
+                    .gap(UTILITY_BUTTON_GAP)
                     .items_center()
                     .children(|ui| {
-                        let (p_rect, s_rect, util_hovered) = render_utility_icon_buttons(
+                        let util = render_utility_cluster(
                             ui,
+                            sftp_open,
+                            active_is_ssh,
                             profiles_active,
                             settings_active,
                             &mut actions,
                         );
-                        profiles_button_rect = p_rect;
-                        settings_button_rect = s_rect;
-                        popup_trigger_hovered = picker_hovered || util_hovered;
+                        sftp_button_rect = util.sftp_rect;
+                        profiles_button_rect = util.profiles_rect;
+                        settings_button_rect = util.settings_rect;
+                        popup_trigger_hovered = picker_hovered || util.hovered;
                     });
             }
 
@@ -834,6 +843,7 @@ pub fn render_titlebar(
 
     #[cfg(not(test))]
     let _ = (
+        sftp_button_rect,
         profiles_button_rect,
         settings_button_rect,
         new_tab_button_rect,
@@ -847,6 +857,8 @@ pub fn render_titlebar(
         tab_rects,
         group_rects,
         pending_tab_grab,
+        #[cfg(test)]
+        sftp_button_rect,
         #[cfg(test)]
         profiles_button_rect,
         #[cfg(test)]
@@ -908,16 +920,64 @@ pub fn render_tab_drag_preview(ui: &mut Ui<'_>, payload: &TabDragPayload, mode: 
     });
 }
 
-fn render_utility_icon_buttons(
+struct UtilityClusterOutput {
+    sftp_rect: Rect,
+    profiles_rect: Rect,
+    settings_rect: Rect,
+    hovered: bool,
+}
+
+fn sftp_compact_button_width(ui: &mut Ui<'_>, text: &str) -> u32 {
+    let font = Font::ui(11.5);
+    let text_w = ui.font_system().measure(font, text);
+    (24.0 + text_w + 10.0).ceil().max(SFTP_BUTTON_MIN_WIDTH) as u32
+}
+
+fn utility_cluster_width_for_sftp(sftp_w: f32) -> f32 {
+    sftp_w
+        + UTILITY_BUTTON_GAP
+        + UTILITY_ICON_BUTTON_WIDTH
+        + UTILITY_BUTTON_GAP
+        + UTILITY_ICON_BUTTON_WIDTH
+        + UTILITY_CLUSTER_PAD_RIGHT
+}
+
+fn render_utility_cluster(
     ui: &mut Ui<'_>,
+    sftp_open: bool,
+    active_is_ssh: bool,
     profiles_active: bool,
     settings_active: bool,
     actions: &mut Vec<TitlebarAction>,
-) -> (Rect, Rect, bool) {
+) -> UtilityClusterOutput {
+    let sftp_icon = if sftp_open && active_is_ssh {
+        IconName::PanelRight
+    } else {
+        IconName::PanelRightCollapsed
+    };
+    let sftp_label = t!("titlebar.sftp");
+    let sftp_aria = t!("titlebar.toggle_sftp_sidebar");
+    let sftp_btn = titlebar_compact_button(
+        ui,
+        sftp_icon,
+        &sftp_label,
+        sftp_open && active_is_ssh,
+        active_is_ssh,
+        &sftp_aria,
+    );
+    if active_is_ssh {
+        ui.tooltip(&sftp_btn, t!("titlebar.toggle_sftp_sidebar_tooltip"));
+        if sftp_btn.clicked() {
+            actions.push(TitlebarAction::ToggleSftp);
+        }
+    } else {
+        ui.tooltip(&sftp_btn, t!("titlebar.sftp_browser_ssh_only_tooltip"));
+    }
+
     let profiles_btn = titlebar_toggle_icon_button(
         ui,
         IconName::Server,
-        28,
+        UTILITY_ICON_BUTTON_WIDTH as u32,
         26,
         profiles_active,
         &t!("titlebar.profiles_and_connections"),
@@ -933,7 +993,7 @@ fn render_utility_icon_buttons(
     let settings_btn = titlebar_toggle_icon_button(
         ui,
         IconName::Gear,
-        28,
+        UTILITY_ICON_BUTTON_WIDTH as u32,
         26,
         settings_active,
         &t!("titlebar.settings"),
@@ -943,8 +1003,13 @@ fn render_utility_icon_buttons(
         actions.push(TitlebarAction::ToggleSettings);
     }
 
-    let hovered = profiles_btn.hovered() || settings_btn.hovered();
-    (profiles_btn.rect(), settings_btn.rect(), hovered)
+    let hovered = sftp_btn.hovered() || profiles_btn.hovered() || settings_btn.hovered();
+    UtilityClusterOutput {
+        sftp_rect: sftp_btn.rect(),
+        profiles_rect: profiles_btn.rect(),
+        settings_rect: settings_btn.rect(),
+        hovered,
+    }
 }
 
 fn titlebar_icon_button(
@@ -989,8 +1054,7 @@ fn titlebar_compact_button(
     aria: impl std::fmt::Display,
 ) -> cpui::Response {
     let font = Font::ui(11.5);
-    let text_w = ui.font_system().measure(font, text);
-    let width = (24.0 + text_w + 10.0).ceil().max(58.0) as u32;
+    let width = sftp_compact_button_width(ui, text);
     let label = text.to_string();
     ui.canvas(width, 26).aria_label(aria).paint(|p| {
         let (w, h) = p.size();
@@ -1091,6 +1155,9 @@ mod tests {
 
     #[test]
     fn tab_layout_shrinks_and_caps_so_controls_stay_visible() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        assert_eq!(UTILITY_CLUSTER_WIDTH, 128.0);
         let reserved = HORIZONTAL_RESERVED_WIDTH;
 
         let (tab_w, strip_w) = compute_tab_layout(1100.0, 2, 0.0);
@@ -1104,6 +1171,73 @@ mod tests {
         let (tab_w, strip_w) = compute_tab_layout(520.0, 12, 80.0);
         assert_eq!(tab_w, MIN_TAB_WIDTH);
         assert!(strip_w + reserved <= 520.0 + f32::EPSILON);
+
+        struct CrowdedBarHarness {
+            tabs: Vec<TabItemView>,
+            shell: ShellProfile,
+            sftp_rect: Rect,
+            profiles_rect: Rect,
+            settings_rect: Rect,
+            new_tab_rect: Option<Rect>,
+        }
+        impl App for CrowdedBarHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    let drag_ctx = TitlebarDragContext::default();
+                    let out = render_titlebar(
+                        ui,
+                        &self.tabs,
+                        &[],
+                        false,
+                        false,
+                        false,
+                        false,
+                        true,
+                        &drag_ctx,
+                        std::slice::from_ref(&self.shell),
+                        &self.shell,
+                        &[],
+                    );
+                    self.sftp_rect = out.sftp_button_rect;
+                    self.profiles_rect = out.profiles_button_rect;
+                    self.settings_rect = out.settings_button_rect;
+                    self.new_tab_rect = out.new_tab_button_rect;
+                });
+            }
+        }
+
+        let shell = ShellProfile {
+            id: "pwsh".to_string(),
+            name: "PowerShell".to_string(),
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let tabs = (1..=16)
+            .map(|i| make_tab(i, &format!("Tab {i}"), i == 1))
+            .collect();
+        let mut harness = CrowdedBarHarness {
+            tabs,
+            shell,
+            sftp_rect: Rect::default(),
+            profiles_rect: Rect::default(),
+            settings_rect: Rect::default(),
+            new_tab_rect: None,
+        };
+        let mut target = Offscreen::new(900.0, 120.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+        ctx.frame(&mut target, &mut harness);
+        let new_tab = harness.new_tab_rect.expect("new tab rect");
+        assert!(
+            new_tab.right() + MIN_DRAG_SPACE_WIDTH <= harness.sftp_rect.x + 1.0,
+            "crowded horizontal tabs launcher {new_tab:?} must leave drag space before SFTP {:?}",
+            harness.sftp_rect
+        );
+        assert!(
+            harness.sftp_rect.right() < harness.profiles_rect.x
+                && harness.profiles_rect.right() < harness.settings_rect.x
+                && harness.settings_rect.right() <= 900.0 - CAPTION_GROUP_WIDTH + 0.01
+        );
     }
 
     #[test]
@@ -1720,6 +1854,9 @@ mod tests {
             vertical_tabs: bool,
             settings_active: bool,
             profiles_active: bool,
+            sftp_open: bool,
+            active_is_ssh: bool,
+            sftp_rect: Rect,
             profiles_rect: Rect,
             settings_rect: Rect,
             shell: ShellProfile,
@@ -1737,13 +1874,14 @@ mod tests {
                         self.vertical_tabs,
                         self.settings_active,
                         self.profiles_active,
-                        false,
-                        true,
+                        self.sftp_open,
+                        self.active_is_ssh,
                         &drag_ctx,
                         std::slice::from_ref(&self.shell),
                         &self.shell,
                         &[],
                     );
+                    self.sftp_rect = out.sftp_button_rect;
                     self.profiles_rect = out.profiles_button_rect;
                     self.settings_rect = out.settings_button_rect;
                     self.actions.extend(out.actions);
@@ -1781,6 +1919,9 @@ mod tests {
                 vertical_tabs: vertical,
                 settings_active: false,
                 profiles_active: false,
+                sftp_open: false,
+                active_is_ssh: true,
+                sftp_rect: Rect::default(),
                 profiles_rect: Rect::default(),
                 settings_rect: Rect::default(),
                 shell: shell.clone(),
@@ -1789,23 +1930,51 @@ mod tests {
             let mut target = Offscreen::new(1100.0, 400.0, 1.0).expect("offscreen");
             let mut ctx = Context::new(Theme::dark());
             ctx.frame(&mut target, &mut app);
+            let sftp_rect = app.sftp_rect;
             let p_rect = app.profiles_rect;
             let s_rect = app.settings_rect;
+            assert!(sftp_rect.w >= SFTP_BUTTON_MIN_WIDTH && sftp_rect.h == 26.0);
             assert_eq!((p_rect.w, p_rect.h), (28.0, 26.0));
             assert_eq!((s_rect.w, s_rect.h), (28.0, 26.0));
             assert!(
-                p_rect.right() < s_rect.x && (p_rect.y - s_rect.y).abs() < 0.01,
-                "vertical={vertical}: Profiles {p_rect:?} should sit directly left of Settings {s_rect:?}"
+                sftp_rect.right() < p_rect.x
+                    && p_rect.right() < s_rect.x
+                    && (sftp_rect.y - p_rect.y).abs() < 0.01
+                    && (p_rect.y - s_rect.y).abs() < 0.01,
+                "vertical={vertical}: expected [SFTP] {sftp_rect:?} < [Profiles] {p_rect:?} < [Settings] {s_rect:?}"
             );
             assert!(
                 s_rect.right() <= 1100.0 - CAPTION_GROUP_WIDTH + 0.01,
                 "vertical={vertical}: Settings {s_rect:?} must sit left of caption buttons"
             );
 
+            assert!(!has_accent(target.snapshot(), sftp_rect));
             assert!(!has_accent(target.snapshot(), p_rect));
             assert!(!has_accent(target.snapshot(), s_rect));
 
+            // Click SFTP button on SSH tab -> emits ToggleSftp.
+            ctx.input.pointer = Some((
+                sftp_rect.x + sftp_rect.w * 0.5,
+                sftp_rect.y + sftp_rect.h * 0.5,
+            ));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            assert!(
+                app.actions
+                    .iter()
+                    .any(|a| matches!(a, TitlebarAction::ToggleSftp)),
+                "vertical={vertical}: clicking SFTP button on SSH tab must emit ToggleSftp, got {:?}",
+                app.actions
+            );
+
             // Click Profiles button -> emits ToggleProfiles.
+            app.actions.clear();
             ctx.input.pointer = Some((p_rect.x + p_rect.w * 0.5, p_rect.y + p_rect.h * 0.5));
             ctx.input.pressed = true;
             ctx.input.down = true;
@@ -1855,6 +2024,61 @@ mod tests {
             ctx.frame(&mut target, &mut app);
             assert!(!has_accent(target.snapshot(), p_rect));
             assert!(has_accent(target.snapshot(), s_rect));
+
+            // SFTP open on SSH tab highlights ONLY SFTP.
+            app.settings_active = false;
+            app.sftp_open = true;
+            app.active_is_ssh = true;
+            ctx.frame(&mut target, &mut app);
+            assert!(has_accent(target.snapshot(), sftp_rect));
+            assert!(!has_accent(target.snapshot(), p_rect));
+            assert!(!has_accent(target.snapshot(), s_rect));
+
+            // On non-SSH (local) tabs, SFTP stays muted (no accent, no hover surface, click is a no-op).
+            app.active_is_ssh = false;
+            app.sftp_open = true;
+            app.actions.clear();
+            ctx.input.pointer = Some((500.0, 200.0));
+            ctx.frame(&mut target, &mut app);
+            assert!(!has_accent(target.snapshot(), sftp_rect));
+            let snapshot_rect = |snap: &cpui::Snapshot, r: Rect| -> Vec<u32> {
+                let x0 = r.x.max(0.0) as usize;
+                let x1 = r.right().min(snap.width as f32) as usize;
+                let y0 = r.y.max(0.0) as usize;
+                let y1 = r.bottom().min(snap.height as f32) as usize;
+                let mut px = Vec::new();
+                for y in y0..y1 {
+                    let row = y * snap.width as usize;
+                    px.extend_from_slice(&snap.pixels[row + x0..row + x1]);
+                }
+                px
+            };
+            let local_idle = snapshot_rect(target.snapshot(), sftp_rect);
+            ctx.input.pointer = Some((
+                sftp_rect.x + sftp_rect.w * 0.5,
+                sftp_rect.y + sftp_rect.h * 0.5,
+            ));
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(
+                local_idle,
+                snapshot_rect(target.snapshot(), sftp_rect),
+                "vertical={vertical}: disabled SFTP on non-SSH tab must not show hover highlight"
+            );
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(&mut target, &mut app);
+            ctx.input.released = false;
+            assert!(
+                !app.actions
+                    .iter()
+                    .any(|a| matches!(a, TitlebarAction::ToggleSftp)),
+                "vertical={vertical}: clicking disabled SFTP on non-SSH tab must be a no-op, got {:?}",
+                app.actions
+            );
         }
     }
 
@@ -2224,6 +2448,10 @@ mod tests {
 
         let zh_horizontal = render_labels(crate::i18n::LanguagePreference::ZhCn, false);
         assert!(
+            zh_horizontal.iter().any(|s| s == "切换 SFTP 侧边栏"),
+            "labels: {zh_horizontal:?}"
+        );
+        assert!(
             zh_horizontal.iter().any(|s| s == "新建标签页"),
             "labels: {zh_horizontal:?}"
         );
@@ -2234,6 +2462,20 @@ mod tests {
         assert!(
             zh_horizontal.iter().any(|s| s == "关闭标签页"),
             "labels: {zh_horizontal:?}"
+        );
+
+        let en_horizontal = render_labels(crate::i18n::LanguagePreference::En, false);
+        assert!(
+            en_horizontal.iter().any(|s| s == "Toggle SFTP Sidebar"),
+            "labels: {en_horizontal:?}"
+        );
+        assert!(
+            en_horizontal.iter().any(|s| s == "Profiles & Connections"),
+            "labels: {en_horizontal:?}"
+        );
+        assert!(
+            en_horizontal.iter().any(|s| s == "Settings"),
+            "labels: {en_horizontal:?}"
         );
     }
 }

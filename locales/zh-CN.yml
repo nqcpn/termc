@@ -377,7 +377,6 @@ statusbar:
   tab_meta: "标签页 %{index}/%{count} · %{target}"
   scrollback: "回滚 +%{lines} (Shift+End)"
   reconnect: "重新连接 (Enter)"
-  sftp: "SFTP"
   notifications: "通知"
   notifications_unread: "通知 (%{count} 条未读)"
 
