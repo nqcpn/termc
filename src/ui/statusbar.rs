@@ -1,5 +1,5 @@
 //! Bottom statusbar displaying concise connection state, session metadata,
-//! scrollback/reconnect controls, SFTP toggle, grid info, and notification bell.
+//! scrollback/reconnect controls, grid info, and notification bell.
 
 use std::borrow::Cow;
 
@@ -80,7 +80,6 @@ pub fn format_connection_status(
 pub struct StatusbarView<'a> {
     pub target_label: &'a str,
     pub is_ssh: bool,
-    pub sftp_open: bool,
     pub tab_index: usize,
     pub tab_count: usize,
     pub cols: usize,
@@ -100,7 +99,6 @@ pub struct StatusbarView<'a> {
 pub enum StatusbarAction {
     Reconnect,
     ScrollToBottom,
-    ToggleSftp,
     ToggleNotifications,
     OpenNotifications,
 }
@@ -192,31 +190,19 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
 
             if view.scroll_offset > 0 {
                 let jump_label = t!("statusbar.scrollback", lines = view.scroll_offset);
-                if statusbar_pill_button(ui, None, &jump_label, false) {
+                if statusbar_pill_button(ui, None, &jump_label) {
                     output.action = Some(StatusbarAction::ScrollToBottom);
                 }
             }
 
             if !view.alive {
                 let reconnect_label = t!("statusbar.reconnect");
-                if statusbar_pill_button(ui, Some(IconName::Refresh), &reconnect_label, false) {
+                if statusbar_pill_button(ui, Some(IconName::Refresh), &reconnect_label) {
                     output.action = Some(StatusbarAction::Reconnect);
                 }
             }
 
             ui.spacer();
-
-            if view.is_ssh {
-                let sftp_icon = if view.sftp_open {
-                    IconName::PanelRight
-                } else {
-                    IconName::PanelRightCollapsed
-                };
-                let sftp_label = t!("statusbar.sftp");
-                if statusbar_pill_button(ui, Some(sftp_icon), &sftp_label, view.sftp_open) {
-                    output.action = Some(StatusbarAction::ToggleSftp);
-                }
-            }
 
             ui.text(format_args!(
                 "{}x{} · {:.0}px",
@@ -302,12 +288,7 @@ pub fn render_statusbar(ui: &mut Ui<'_>, view: &StatusbarView<'_>) -> StatusbarO
 
 /// Compact 20px-tall pill button sized to the measured width of `label` so
 /// statusbar actions never clip vertically or horizontally inside the 24px bar.
-fn statusbar_pill_button(
-    ui: &mut Ui<'_>,
-    icon: Option<IconName>,
-    label: &str,
-    primary: bool,
-) -> bool {
+fn statusbar_pill_button(ui: &mut Ui<'_>, icon: Option<IconName>, label: &str) -> bool {
     let font = Font::ui(11.0);
     let text_w = ui.font_system().measure(font, label);
     let icon_space = if icon.is_some() { 16.0 } else { 0.0 };
@@ -318,23 +299,14 @@ fn statusbar_pill_button(
     let resp = ui.canvas(width, 20).aria_label(&label_owned).paint(|p| {
         let (w, h) = p.size();
         let hovered = p.response().hovered();
-        let bg = if primary {
-            if hovered {
-                ChromeColors::TAB_ACCENT.alpha(0.32)
-            } else {
-                ChromeColors::TAB_ACCENT.alpha(0.22)
-            }
-        } else if hovered {
-            ChromeColors::WINDOW_BTN_HOVER
-        } else {
-            ChromeColors::STATUSBAR_BG
-        };
-        if primary || hovered {
-            p.rounded(Rect::new(0.0, 0.0, w, h), 4.0, bg);
+        if hovered {
+            p.rounded(
+                Rect::new(0.0, 0.0, w, h),
+                4.0,
+                ChromeColors::WINDOW_BTN_HOVER,
+            );
         }
-        let fg = if primary {
-            ChromeColors::TAB_ACCENT
-        } else if hovered {
+        let fg = if hovered {
             ChromeColors::TEXT_PRIMARY
         } else {
             ChromeColors::TEXT_MUTED
@@ -462,7 +434,6 @@ mod tests {
                     let view = StatusbarView {
                         target_label: "SSH · root@10.0.0.5:22",
                         is_ssh: true,
-                        sftp_open: false,
                         tab_index: 0,
                         tab_count: 1,
                         cols: 80,
@@ -492,6 +463,21 @@ mod tests {
         let mut ctx = Context::new(Theme::dark());
         ctx.frame(&mut target, &mut harness);
         ctx.frame(&mut target, &mut harness);
+
+        let labels: Vec<String> = ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .filter_map(|(_, node)| node.label().map(str::to_string))
+            .collect();
+        assert!(
+            !labels.iter().any(|l| l.contains("SFTP")),
+            "bottom statusbar must no longer render an SFTP button, got labels: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l == "Notifications"),
+            "bottom statusbar must keep the notification bell, got labels: {labels:?}"
+        );
 
         let bell = harness.out.bell_rect;
         assert!(
