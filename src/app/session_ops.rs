@@ -16,7 +16,7 @@ use crate::session::{LocalPtySession, PtySize, SessionBackend, SessionEvent, She
 use crate::settings::{SavedTab, SavedTabGroup, SavedTabTarget, SavedWindow, SessionSnapshot};
 use crate::sftp::TransferDirection;
 use crate::tabs::{PaneId, SessionTarget, TabGroupId, TabId};
-use crate::terminal::state::{TerminalNotice, TerminalState};
+use crate::terminal::state::{GridSize, TerminalNotice, TerminalState};
 use crate::ui::notifications::{NotificationCenter, classify_session_error};
 use crate::ui::sftp::SftpNotice;
 use crate::ui::titlebar::compute_detached_window_position;
@@ -292,6 +292,43 @@ impl SessionBackend for MockLocalSessionBackend {
     }
 }
 
+fn create_local_terminal_state(
+    services: &AppServices,
+    shell: &ShellProfile,
+    size: GridSize,
+    waker: Waker,
+) -> Result<TerminalState, String> {
+    let scrollback = services.settings_store.settings().scrollback_lines;
+    #[cfg(test)]
+    if services.use_mock_local_pty {
+        return Ok(TerminalState::with_scrollback(
+            shell.display_name().into_owned(),
+            size,
+            Box::new(MockLocalSessionBackend::new()),
+            scrollback,
+        ));
+    }
+    let on_event: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        waker.wake();
+    });
+    let session = LocalPtySession::spawn(shell, size.to_pty_size(), on_event)?;
+    Ok(TerminalState::with_scrollback(
+        shell.display_name().into_owned(),
+        size,
+        Box::new(session),
+        scrollback,
+    ))
+}
+
+fn record_local_spawn_error(window: &mut WindowState, shell: &ShellProfile, err: String) {
+    window.notifications.error(
+        t!("app.notifications.shell_launch_failed"),
+        err.clone(),
+        Some(shell.display_name().into_owned()),
+    );
+    window.spawn_error = Some(err);
+}
+
 fn spawn_local_tab_into(
     services: &AppServices,
     window: &mut WindowState,
@@ -299,34 +336,9 @@ fn spawn_local_tab_into(
     waker: Waker,
 ) -> Option<TabId> {
     let size = window.viewport.last_grid_size;
-    #[cfg(test)]
-    if services.use_mock_local_pty {
-        window.spawn_error = None;
-        let scrollback = services.settings_store.settings().scrollback_lines;
-        let term = TerminalState::with_scrollback(
-            shell.display_name().into_owned(),
-            size,
-            Box::new(MockLocalSessionBackend::new()),
-            scrollback,
-        );
-        let id = window.tabs.add_tab(shell.clone(), term);
-        window.note_tab_added();
-        window.viewport.on_session_started();
-        return Some(id);
-    }
-    let on_event: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        waker.wake();
-    });
-    match LocalPtySession::spawn(shell, size.to_pty_size(), on_event) {
-        Ok(session) => {
+    match create_local_terminal_state(services, shell, size, waker) {
+        Ok(term) => {
             window.spawn_error = None;
-            let scrollback = services.settings_store.settings().scrollback_lines;
-            let term = TerminalState::with_scrollback(
-                shell.display_name().into_owned(),
-                size,
-                Box::new(session),
-                scrollback,
-            );
             let id = window.tabs.add_tab(shell.clone(), term);
             window.note_tab_added();
             window.viewport.on_session_started();
@@ -334,12 +346,7 @@ fn spawn_local_tab_into(
         }
         Err(err) => {
             log::error!("Failed to spawn local shell {}: {err}", shell.name);
-            window.notifications.error(
-                t!("app.notifications.shell_launch_failed"),
-                err.clone(),
-                Some(shell.display_name().into_owned()),
-            );
-            window.spawn_error = Some(err);
+            record_local_spawn_error(window, shell, err);
             None
         }
     }
@@ -832,20 +839,9 @@ impl TermcApp {
         match target {
             SessionTarget::Local(shell) => {
                 let size = self.window.viewport.last_grid_size;
-                let waker = ui.waker();
-                let on_event: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    waker.wake();
-                });
-                match LocalPtySession::spawn(&shell, size.to_pty_size(), on_event) {
-                    Ok(session) => {
+                match create_local_terminal_state(&self.services, &shell, size, ui.waker()) {
+                    Ok(term) => {
                         self.window.spawn_error = None;
-                        let scrollback = self.services.settings_store.settings().scrollback_lines;
-                        let term = TerminalState::with_scrollback(
-                            shell.display_name().into_owned(),
-                            size,
-                            Box::new(session),
-                            scrollback,
-                        );
                         if self.window.tabs.active_pane().is_some() {
                             self.window.tabs.replace_active_pane_terminal(shell, term);
                         } else {
@@ -856,12 +852,7 @@ impl TermcApp {
                     }
                     Err(err) => {
                         log::error!("Failed to reconnect local shell {}: {err}", shell.name);
-                        self.window.notifications.error(
-                            t!("app.notifications.shell_launch_failed"),
-                            err.clone(),
-                            Some(shell.display_name().into_owned()),
-                        );
-                        self.window.spawn_error = Some(err);
+                        record_local_spawn_error(&mut self.window, &shell, err);
                     }
                 }
             }

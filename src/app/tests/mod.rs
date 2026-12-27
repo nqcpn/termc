@@ -557,3 +557,46 @@ fn single_esc_closes_notification_center_above_settings_and_second_esc_closes_se
 
     app.window.tabs.close_all();
 }
+
+#[test]
+fn test_app_constructors_and_local_reconnect_use_mock_local_pty() {
+    let fake_shell = ShellProfile {
+        id: "nonexistent-test-shell".to_string(),
+        name: "Mock Shell".to_string(),
+        program: "definitely-nonexistent-shell-binary-for-test".to_string(),
+        args: Vec::new(),
+        cwd: None,
+    };
+
+    for mut app in [
+        TermcApp::new(),
+        TermcApp::new_with_settings_store(SettingsStore::in_memory()),
+    ] {
+        assert!(app.services.use_mock_local_pty);
+        app.services.available_shells = vec![fake_shell.clone()];
+        app.services.sync_default_shell();
+
+        let mut target = Offscreen::new(800.0, 500.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(Theme::dark());
+
+        // Frame 1 spawns the initial local tab with the mock backend (never ConPTY).
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.window.tabs.len(), 1);
+        assert!(app.window.spawn_error.is_none());
+        assert!(app.window.tabs.active_pane().unwrap().terminal.is_alive());
+        assert!(app.window.viewport.terminal_focused);
+
+        // Simulate session exit and press Enter to trigger reconnect_active_tab via mock backend.
+        app.window.tabs.active_pane_mut().unwrap().terminal.close();
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.window.tabs.active_pane().unwrap().terminal.is_alive());
+
+        ctx.input.push_shortcut(Shortcut::new(Key::Enter));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.window.spawn_error.is_none());
+        assert!(app.window.tabs.active_pane().unwrap().terminal.is_alive());
+
+        app.window.tabs.close_all();
+    }
+}
