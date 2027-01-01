@@ -20,6 +20,7 @@
     <!-- Per-User / Per-Machine installation scope -->
     <Property Id="ApplicationFolderName" Value="Termc" />
     <Property Id="WixAppFolder" Value="WixPerUserFolder" />
+    <Property Id="WIXUI_INSTALLDIR" Value="APPLICATIONFOLDER" />
     <Property Id="APPLICATIONFOLDER" Secure="yes" />
 
     <!-- Remember previous install directory per scope for MajorUpgrade -->
@@ -44,34 +45,121 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/nqcpn/termc" />
     <Property Id="ARPHELPLINK" Value="https://github.com/nqcpn/termc/issues" />
 
+    <!-- Custom wizard exposing InstallScopeDlg directly in the main flow:
+         WelcomeDlg -> LicenseAgreementDlg -> InstallScopeDlg -> InstallDirDlg
+         -> CustomizeDlg -> VerifyReadyDlg -> ProgressDlg -> ExitDialog -->
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfPath)" />
-    <ui:WixUI Id="WixUI_Advanced" />
+    <WixVariable Id="WixUISupportPerUser" Value="1" />
+    <WixVariable Id="WixUISupportPerMachine" Value="1" />
 
-    <!-- Synchronize MSIINSTALLPERUSER when the user toggles scope in InstallScopeDlg -->
-    <UI>
-      <Publish Dialog="InstallScopeDlg" Control="Next"
-               Property="MSIINSTALLPERUSER" Value="1" Order="2"
-               Condition='WixAppFolder = "WixPerUserFolder"' />
-      <Publish Dialog="InstallScopeDlg" Control="Next"
-               Property="MSIINSTALLPERUSER" Value="{}" Order="3"
-               Condition='WixAppFolder = "WixPerMachineFolder"' />
+    <UIRef Id="WixUI_Common" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+
+    <UI Id="TermcWixUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <TextStyle Id="WixUI_Font_Emphasized" FaceName="Tahoma" Size="8" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="WelcomeDlg" />
+      <DialogRef Id="LicenseAgreementDlg" />
+      <DialogRef Id="InstallScopeDlg" />
+      <DialogRef Id="InstallDirDlg" />
+      <DialogRef Id="CustomizeDlg" />
+      <DialogRef Id="VerifyReadyDlg" />
+      <DialogRef Id="MaintenanceWelcomeDlg" />
+      <DialogRef Id="MaintenanceTypeDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="BrowseDlg" />
+      <DialogRef Id="InvalidDirDlg" />
+      <DialogRef Id="DiskCostDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="ExitDialog" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" Condition="1" />
+
+      <!-- WelcomeDlg -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="LicenseAgreementDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+
+      <!-- LicenseAgreementDlg -->
+      <Publish Dialog="LicenseAgreementDlg" Control="Print" Event="DoAction" Value="WixUIPrintEula_X64" Condition="1" />
+      <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="1" />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="InstallScopeDlg" Condition='LicenseAccepted = "1"' />
+
+      <!-- InstallScopeDlg (directly in main flow; defaults to WixPerUserFolder) -->
+      <Publish Dialog="InstallScopeDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg" Condition="1" />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="WixAppFolder" Value="WixPerUserFolder" Order="1" Condition="1 AND NOT Privileged" />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="ALLUSERS" Value="{}" Order="2" Condition='WixAppFolder = "WixPerUserFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="MSIINSTALLPERUSER" Value="1" Order="2" Condition='WixAppFolder = "WixPerUserFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="ALLUSERS" Value="1" Order="3" Condition='WixAppFolder = "WixPerMachineFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="MSIINSTALLPERUSER" Value="{}" Order="3" Condition='WixAppFolder = "WixPerMachineFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="APPLICATIONFOLDER" Value="[WixPerUserFolder]" Order="4" Condition='WixAppFolder = "WixPerUserFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="APPLICATIONFOLDER" Value="[WixPerMachineFolder]" Order="5" Condition='WixAppFolder = "WixPerMachineFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="6" Condition="1" />
+
+      <!-- InstallDirDlg -->
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="InstallScopeDlg" Condition="1" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1" Condition="1" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="DoAction" Value="WixUIValidatePath_X64" Order="2" Condition="NOT WIXUI_DONTVALIDATEPATH" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SpawnDialog" Value="InvalidDirDlg" Order="3" Condition='NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;"1"' />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="CustomizeDlg" Order="4" Condition='WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1" Condition="1" />
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Event="SpawnDialog" Value="BrowseDlg" Order="2" Condition="1" />
+
+      <!-- CustomizeDlg -->
+      <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="InstallDirDlg" Condition="NOT Installed" />
+      <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="Installed" />
+      <Publish Dialog="CustomizeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="1" />
+
+      <!-- VerifyReadyDlg (action/Cancel events are built into VerifyReadyDlg.wxs) -->
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="CustomizeDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="CustomizeDlg" Order="2" Condition='Installed AND WixUI_InstallMode = "Change"' />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="3" Condition='Installed AND NOT PATCH AND WixUI_InstallMode &lt;&gt; "Change"' />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="4" Condition="Installed AND PATCH" />
+
+      <!-- Maintenance flow ([WixUI_InstallMode] events are built into MaintenanceTypeDlg.wxs) -->
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="1" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Event="NewDialog" Value="CustomizeDlg" Order="2" Condition="1" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2" Condition="1" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2" Condition="1" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" Condition="1" />
     </UI>
 
     <!-- Clear ALLUSERS during interactive UI startup when defaulting to per-user
          (Scope="perUserOrMachine" sets ALLUSERS=2 and MSIINSTALLPERUSER=1).
-         This keeps AdvancedWelcomeEulaDlg showing DescriptionPerUser + InstallNoShield
-         and ensures Privileged users still default to WixPerUserFolder unless they switch.
+         This ensures Privileged users default to per-user and VerifyReadyDlg shows
+         InstallNoShield unless the user selects per-machine in InstallScopeDlg.
          Silent installs skip InstallUISequence and respect ALLUSERS/MSIINSTALLPERUSER directly. -->
     <CustomAction Id="InitPerUserUiAllUsers"
                   Property="ALLUSERS"
                   Value=""
                   Execute="immediate" />
 
-    <!-- WiX v5 WixUI_Advanced defaults WixPerMachineFolder to [ProgramFilesFolder] (x86).
-         Override it to [ProgramFiles64Folder] for x64 per-machine installations. -->
-    <CustomAction Id="FixWixPerMachineFolder"
+    <!-- Default scope folders (using ProgramFiles64Folder for x64 per-machine installs).
+         Use Termc-prefixed IDs to avoid pulling in WixUI_Advanced's fragment. -->
+    <CustomAction Id="TermcSetDefaultPerUserFolder"
+                  Property="WixPerUserFolder"
+                  Value="[LocalAppDataFolder]Apps\[ApplicationFolderName]"
+                  Execute="immediate" />
+    <CustomAction Id="TermcSetDefaultPerMachineFolder"
                   Property="WixPerMachineFolder"
                   Value="[ProgramFiles64Folder][ApplicationFolderName]"
+                  Execute="immediate" />
+
+    <!-- Backfill saved custom directories into WixPerUserFolder / WixPerMachineFolder for GUI upgrades -->
+    <CustomAction Id="RestoreSavedPerUserFolder"
+                  Property="WixPerUserFolder"
+                  Value="[SAVED_INSTALLDIR_USER]"
+                  Execute="immediate" />
+    <CustomAction Id="RestoreSavedPerMachineFolder"
+                  Property="WixPerMachineFolder"
+                  Value="[SAVED_INSTALLDIR_MACHINE]"
                   Execute="immediate" />
 
     <!-- Restore remembered install directory for matching scope before default folder assignment -->
@@ -84,29 +172,60 @@
                   Value="[SAVED_INSTALLDIR_MACHINE]"
                   Execute="immediate" />
 
+    <CustomAction Id="TermcSetPerUserFolder"
+                  Property="APPLICATIONFOLDER"
+                  Value="[WixPerUserFolder]"
+                  Execute="immediate" />
+    <CustomAction Id="TermcSetPerMachineFolder"
+                  Property="APPLICATIONFOLDER"
+                  Value="[WixPerMachineFolder]"
+                  Execute="immediate" />
+
     <InstallUISequence>
       <Custom Action="InitPerUserUiAllUsers"
               After="AppSearch"
               Condition="NOT Installed AND ALLUSERS=2 AND MSIINSTALLPERUSER=1" />
+      <Custom Action="TermcSetDefaultPerUserFolder"
+              Before="TermcSetDefaultPerMachineFolder" />
+      <Custom Action="TermcSetDefaultPerMachineFolder"
+              Before="RestoreSavedPerUserFolder" />
+      <Custom Action="RestoreSavedPerUserFolder"
+              Before="RestoreSavedPerMachineFolder"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_USER' />
+      <Custom Action="RestoreSavedPerMachineFolder"
+              Before="RestorePerUserInstallDir"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_MACHINE' />
       <Custom Action="RestorePerUserInstallDir"
-              Before="WixSetPerUserFolder"
+              Before="RestorePerMachineInstallDir"
               Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_USER AND ($(var.IsPerUser))' />
       <Custom Action="RestorePerMachineInstallDir"
-              Before="WixSetPerUserFolder"
+              Before="TermcSetPerUserFolder"
               Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_MACHINE AND ($(var.IsPerMachine))' />
-      <Custom Action="FixWixPerMachineFolder"
-              After="WixSetDefaultPerMachineFolder" />
+      <Custom Action="TermcSetPerUserFolder"
+              Before="TermcSetPerMachineFolder"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND ($(var.IsPerUser))' />
+      <Custom Action="TermcSetPerMachineFolder"
+              Before="CostFinalize"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND ($(var.IsPerMachine))' />
     </InstallUISequence>
 
     <InstallExecuteSequence>
+      <Custom Action="TermcSetDefaultPerUserFolder"
+              Before="TermcSetDefaultPerMachineFolder" />
+      <Custom Action="TermcSetDefaultPerMachineFolder"
+              Before="RestorePerUserInstallDir" />
       <Custom Action="RestorePerUserInstallDir"
-              Before="WixSetPerUserFolder"
+              Before="RestorePerMachineInstallDir"
               Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_USER AND ($(var.IsPerUser))' />
       <Custom Action="RestorePerMachineInstallDir"
-              Before="WixSetPerUserFolder"
+              Before="TermcSetPerUserFolder"
               Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_MACHINE AND ($(var.IsPerMachine))' />
-      <Custom Action="FixWixPerMachineFolder"
-              After="WixSetDefaultPerMachineFolder" />
+      <Custom Action="TermcSetPerUserFolder"
+              Before="TermcSetPerMachineFolder"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND ($(var.IsPerUser))' />
+      <Custom Action="TermcSetPerMachineFolder"
+              Before="CostFinalize"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND ($(var.IsPerMachine))' />
     </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -180,7 +299,7 @@
       </Component>
     </ComponentGroup>
 
-    <Feature Id="MainFeature" Title="Termc" Level="1" AllowAbsent="no">
+    <Feature Id="MainFeature" Title="Termc" Level="1" AllowAbsent="no" ConfigurableDirectory="APPLICATIONFOLDER">
       <ComponentGroupRef Id="MainComponents" />
     </Feature>
 
