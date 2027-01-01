@@ -41,7 +41,7 @@
 
 前往 [Releases](https://github.com/nqcpn/termc/releases) 下载对应版本：
 
-- **Windows 安装包（`.msi`）**：推荐下载 `termc-<tag>-x86_64-pc-windows-msvc.msi`。安装向导会在主流程中直接提供安装作用域选择：默认免 UAC 每用户安装（`%LocalAppData%\Apps\Termc`），也可直接切换为“为所有用户安装”（`C:\Program Files\Termc`）；随后可选择安装目录，并按需调整 **Add to PATH** 与 **Desktop Shortcut**（默认勾选，卸载时自动清理），同时自动创建开始菜单快捷方式。若需切换安装作用域，请先卸载旧作用域下的版本。
+- **Windows 安装包（`.msi`）**：推荐下载 `termc-<tag>-x86_64-pc-windows-msvc.msi`。安装向导会在主流程中直接提供安装作用域选择：默认免 UAC 每用户安装（`%LocalAppData%\Apps\Termc`），也可直接切换为“为所有用户安装”（`C:\Program Files\Termc`）；随后在同一页设置安装目录，并通过复选框选择 **Add Termc to PATH** 与 **Create Desktop shortcut**（默认勾选，卸载时自动清理），同时自动创建开始菜单快捷方式。静默安装也支持传入 `INSTALL_ADD_TO_PATH=0` 或 `INSTALL_DESKTOP_SHORTCUT=0` 禁用对应选项；若需切换安装作用域，请先卸载旧作用域下的版本。
 - **便携版压缩包（`.zip`）**：下载 `termc-<tag>-x86_64-pc-windows-msvc.zip`，解压后直接运行 `termc.exe`。
 
 ### 本地构建 MSI 安装包

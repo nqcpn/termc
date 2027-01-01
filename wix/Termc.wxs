@@ -23,6 +23,8 @@
     <Property Id="TERMC_ACTIVE_SCOPE" Value="WixPerUserFolder" />
     <Property Id="WIXUI_INSTALLDIR" Value="APPLICATIONFOLDER" />
     <Property Id="APPLICATIONFOLDER" Secure="yes" />
+    <Property Id="INSTALL_ADD_TO_PATH" Value="1" Secure="yes" />
+    <Property Id="INSTALL_DESKTOP_SHORTCUT" Value="1" Secure="yes" />
 
     <!-- Remember previous install directory per scope for MajorUpgrade -->
     <Property Id="SAVED_INSTALLDIR_USER" Secure="yes">
@@ -46,9 +48,9 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/nqcpn/termc" />
     <Property Id="ARPHELPLINK" Value="https://github.com/nqcpn/termc/issues" />
 
-    <!-- Custom wizard exposing InstallScopeDlg directly in the main flow:
-         WelcomeDlg -> LicenseAgreementDlg -> InstallScopeDlg -> InstallDirDlg
-         -> CustomizeDlg -> VerifyReadyDlg -> ProgressDlg -> ExitDialog -->
+    <!-- Custom 5-step wizard exposing scope and native option checkboxes directly:
+         WelcomeDlg -> LicenseAgreementDlg -> InstallScopeDlg (Privileged only)
+         -> TermcOptionsDlg -> VerifyReadyDlg -> ProgressDlg -> ExitDialog -->
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfPath)" />
     <WixVariable Id="WixUISupportPerUser" Value="1" />
     <WixVariable Id="WixUISupportPerMachine" Value="1" />
@@ -67,15 +69,11 @@
       <DialogRef Id="WelcomeDlg" />
       <DialogRef Id="LicenseAgreementDlg" />
       <DialogRef Id="InstallScopeDlg" />
-      <DialogRef Id="InstallDirDlg" />
-      <DialogRef Id="CustomizeDlg" />
       <DialogRef Id="VerifyReadyDlg" />
       <DialogRef Id="MaintenanceWelcomeDlg" />
       <DialogRef Id="MaintenanceTypeDlg" />
       <DialogRef Id="ResumeDlg" />
-      <DialogRef Id="BrowseDlg" />
       <DialogRef Id="InvalidDirDlg" />
-      <DialogRef Id="DiskCostDlg" />
       <DialogRef Id="FatalError" />
       <DialogRef Id="FilesInUse" />
       <DialogRef Id="MsiRMFilesInUse" />
@@ -92,7 +90,7 @@
       <Publish Dialog="LicenseAgreementDlg" Control="Print" Event="DoAction" Value="WixUIPrintEula_X64" Condition="1" />
       <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="1" />
       <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="InstallScopeDlg" Condition='LicenseAccepted = "1" AND Privileged' />
-      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Condition='LicenseAccepted = "1" AND NOT Privileged' />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="TermcOptionsDlg" Condition='LicenseAccepted = "1" AND NOT Privileged' />
 
       <!-- InstallScopeDlg (directly in main flow for Privileged users; defaults to WixPerUserFolder) -->
       <Publish Dialog="InstallScopeDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg" Condition="1" />
@@ -103,20 +101,53 @@
       <Publish Dialog="InstallScopeDlg" Control="Next" Property="APPLICATIONFOLDER" Value="[WixPerUserFolder]" Order="3" Condition='WixAppFolder = "WixPerUserFolder" AND WixAppFolder &lt;&gt; TERMC_ACTIVE_SCOPE' />
       <Publish Dialog="InstallScopeDlg" Control="Next" Property="APPLICATIONFOLDER" Value="[WixPerMachineFolder]" Order="4" Condition='WixAppFolder = "WixPerMachineFolder" AND WixAppFolder &lt;&gt; TERMC_ACTIVE_SCOPE' />
       <Publish Dialog="InstallScopeDlg" Control="Next" Property="TERMC_ACTIVE_SCOPE" Value="[WixAppFolder]" Order="5" Condition="WixAppFolder &lt;&gt; TERMC_ACTIVE_SCOPE" />
-      <Publish Dialog="InstallScopeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="6" Condition="1" />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Event="NewDialog" Value="TermcOptionsDlg" Order="6" Condition="1" />
 
-      <!-- InstallDirDlg -->
-      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="InstallScopeDlg" Condition="Privileged" />
-      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg" Condition="NOT Privileged" />
-      <Publish Dialog="InstallDirDlg" Control="Next" Event="DoAction" Value="WixUIValidatePath_X64" Order="1" Condition="NOT WIXUI_DONTVALIDATEPATH" />
-      <Publish Dialog="InstallDirDlg" Control="Next" Event="SpawnDialog" Value="InvalidDirDlg" Order="2" Condition='NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;"1"' />
-      <Publish Dialog="InstallDirDlg" Control="Next" Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="3" Condition='WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
-      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="CustomizeDlg" Order="4" Condition='WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
-      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1" Condition="1" />
-      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Event="SpawnDialog" Value="TermcBrowseDlg" Order="2" Condition="1" />
+      <!-- Combined destination folder + native checkbox options dialog (replaces InstallDirDlg + CustomizeDlg) -->
+      <Dialog Id="TermcOptionsDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="260" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Destination Folder and Options" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="Choose the destination folder and optional setup tasks." />
+
+        <Control Id="FolderLabel" Type="Text" X="25" Y="62" Width="320" Height="12" Text="Install [ProductName] to:" HideCondition="Installed" />
+        <Control Id="Folder" Type="PathEdit" X="25" Y="78" Width="254" Height="18" Property="WIXUI_INSTALLDIR" Indirect="yes" HideCondition="Installed" DisableCondition="Installed" />
+        <Control Id="ChangeFolder" Type="PushButton" X="287" Y="78" Width="58" Height="18" Text="&amp;Change..." HideCondition="Installed" DisableCondition="Installed">
+          <Publish Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1" Condition="1" />
+          <Publish Event="SpawnDialog" Value="TermcBrowseDlg" Order="2" Condition="1" />
+        </Control>
+
+        <Control Id="MaintenanceFolderNote" Type="Text" X="25" Y="68" Width="320" Height="24" Text="Choose which optional PATH integration and shortcut to keep installed:" HideCondition="NOT Installed" ShowCondition="Installed" />
+
+        <Control Id="OptionsLabel" Type="Text" X="25" Y="114" Width="320" Height="12" Text="{\WixUI_Font_Emphasized}Options" />
+        <Control Id="AddToPathCheckBox" Type="CheckBox" X="25" Y="134" Width="320" Height="17" Property="INSTALL_ADD_TO_PATH" CheckBoxValue="1" Text="Add &amp;Termc to PATH" />
+        <Control Id="AddToPathHint" Type="Text" X="41" Y="151" Width="304" Height="13" Text="Allows launching termc from PowerShell, Command Prompt, or Windows Terminal." />
+        <Control Id="DesktopShortcutCheckBox" Type="CheckBox" X="25" Y="174" Width="320" Height="17" Property="INSTALL_DESKTOP_SHORTCUT" CheckBoxValue="1" Text="Create &amp;Desktop shortcut" />
+        <Control Id="DesktopShortcutHint" Type="Text" X="41" Y="191" Width="304" Height="13" Text="Adds a Termc shortcut icon to the desktop." />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="InstallScopeDlg" Order="1" Condition="NOT Installed AND Privileged" />
+          <Publish Event="NewDialog" Value="LicenseAgreementDlg" Order="2" Condition="NOT Installed AND NOT Privileged" />
+          <Publish Event="NewDialog" Value="MaintenanceTypeDlg" Order="3" Condition="Installed" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="240" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Event="DoAction" Value="WixUIValidatePath_X64" Order="1" Condition="NOT Installed AND NOT WIXUI_DONTVALIDATEPATH" />
+          <Publish Event="SpawnDialog" Value="InvalidDirDlg" Order="2" Condition='NOT Installed AND NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;"1"' />
+          <Publish Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="3" Condition='NOT Installed AND (WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1")' />
+          <Publish Event="AddLocal" Value="PathFeature" Order="4" Condition='(Installed OR WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1") AND INSTALL_ADD_TO_PATH = "1"' />
+          <Publish Event="Remove" Value="PathFeature" Order="5" Condition='(Installed OR WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1") AND NOT INSTALL_ADD_TO_PATH' />
+          <Publish Event="AddLocal" Value="DesktopFeature" Order="6" Condition='(Installed OR WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1") AND INSTALL_DESKTOP_SHORTCUT = "1"' />
+          <Publish Event="Remove" Value="DesktopFeature" Order="7" Condition='(Installed OR WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1") AND NOT INSTALL_DESKTOP_SHORTCUT' />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="8" Condition='Installed OR WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" Order="1" Condition="1" />
+        </Control>
+      </Dialog>
 
       <!-- Custom BrowseDlg clone without built-in unconditioned SetTargetPath/EndDialog rows,
-           guaranteeing strict validate-before-commit ordering for InstallDirDlg.ChangeFolder. -->
+           guaranteeing strict validate-before-commit ordering for TermcOptionsDlg.ChangeFolder. -->
       <Dialog Id="TermcBrowseDlg" Width="370" Height="270" Title="[ProductName] Setup">
         <Control Id="PathEdit" Type="PathEdit" X="25" Y="202" Width="320" Height="18" Property="_BrowseProperty" Indirect="yes" />
         <Control Id="OK" Type="PushButton" X="240" Y="243" Width="56" Height="17" Default="yes" Text="OK">
@@ -148,22 +179,19 @@
         <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Change destination folder" />
       </Dialog>
 
-      <!-- CustomizeDlg -->
-      <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="InstallDirDlg" Condition="NOT Installed" />
-      <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="Installed" />
-      <Publish Dialog="CustomizeDlg" Control="Next" Event="DoAction" Value="WixUIValidatePath_X64" Order="1" Condition="NOT Installed AND NOT WIXUI_DONTVALIDATEPATH" />
-      <Publish Dialog="CustomizeDlg" Control="Next" Event="SpawnDialog" Value="InvalidDirDlg" Order="2" Condition='NOT Installed AND NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;"1"' />
-      <Publish Dialog="CustomizeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="3" Condition='Installed OR WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
-
       <!-- VerifyReadyDlg (action/Cancel events are built into VerifyReadyDlg.wxs) -->
-      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="CustomizeDlg" Order="1" Condition="NOT Installed" />
-      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="CustomizeDlg" Order="2" Condition='Installed AND WixUI_InstallMode = "Change"' />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="TermcOptionsDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="TermcOptionsDlg" Order="2" Condition='Installed AND WixUI_InstallMode = "Change"' />
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="3" Condition='Installed AND NOT PATCH AND WixUI_InstallMode &lt;&gt; "Change"' />
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="4" Condition="Installed AND PATCH" />
 
       <!-- Maintenance flow ([WixUI_InstallMode] events are built into MaintenanceTypeDlg.wxs) -->
       <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="1" />
-      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Event="NewDialog" Value="CustomizeDlg" Order="2" Condition="1" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Property="INSTALL_ADD_TO_PATH" Value="1" Order="2" Condition="!PathFeature = 3" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Property="INSTALL_ADD_TO_PATH" Value="{}" Order="2" Condition="!PathFeature &lt;&gt; 3" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Property="INSTALL_DESKTOP_SHORTCUT" Value="1" Order="3" Condition="!DesktopFeature = 3" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Property="INSTALL_DESKTOP_SHORTCUT" Value="{}" Order="3" Condition="!DesktopFeature &lt;&gt; 3" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Event="NewDialog" Value="TermcOptionsDlg" Order="4" Condition="1" />
       <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2" Condition="1" />
       <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2" Condition="1" />
       <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" Condition="1" />
@@ -358,10 +386,12 @@
     </Feature>
 
     <Feature Id="PathFeature" Title="Add to PATH" Level="1">
+      <Level Value="0" Condition='INSTALL_ADD_TO_PATH = "0"' />
       <ComponentGroupRef Id="PathComponents" />
     </Feature>
 
     <Feature Id="DesktopFeature" Title="Desktop Shortcut" Level="1">
+      <Level Value="0" Condition='INSTALL_DESKTOP_SHORTCUT = "0"' />
       <ComponentGroupRef Id="DesktopComponents" />
     </Feature>
 
