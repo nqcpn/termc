@@ -2,6 +2,9 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
 
+  <?define IsPerUser = "NOT ALLUSERS OR (ALLUSERS=2 AND MSIINSTALLPERUSER=1)" ?>
+  <?define IsPerMachine = "ALLUSERS=1 OR (ALLUSERS=2 AND NOT MSIINSTALLPERUSER)" ?>
+
   <Package Name="Termc"
            Manufacturer="nqcpn"
            Version="$(var.ProductVersion)"
@@ -17,6 +20,23 @@
     <!-- Per-User / Per-Machine installation scope -->
     <Property Id="ApplicationFolderName" Value="Termc" />
     <Property Id="WixAppFolder" Value="WixPerUserFolder" />
+    <Property Id="APPLICATIONFOLDER" Secure="yes" />
+
+    <!-- Remember previous install directory per scope for MajorUpgrade -->
+    <Property Id="SAVED_INSTALLDIR_USER" Secure="yes">
+      <RegistrySearch Id="SavedInstallDirUserSearch"
+                      Root="HKCU"
+                      Key="Software\nqcpn\Termc"
+                      Name="InstallDir"
+                      Type="raw" />
+    </Property>
+    <Property Id="SAVED_INSTALLDIR_MACHINE" Secure="yes">
+      <RegistrySearch Id="SavedInstallDirMachineSearch"
+                      Root="HKLM"
+                      Key="Software\nqcpn\Termc"
+                      Name="InstallDir"
+                      Type="raw" />
+    </Property>
 
     <!-- Control Panel (ARP) metadata -->
     <Icon Id="TermcIcon.ico" SourceFile="$(var.IconPath)" />
@@ -27,17 +47,66 @@
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfPath)" />
     <ui:WixUI Id="WixUI_Advanced" />
 
+    <!-- Synchronize MSIINSTALLPERUSER when the user toggles scope in InstallScopeDlg -->
+    <UI>
+      <Publish Dialog="InstallScopeDlg" Control="Next"
+               Property="MSIINSTALLPERUSER" Value="1" Order="2"
+               Condition='WixAppFolder = "WixPerUserFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next"
+               Property="MSIINSTALLPERUSER" Value="{}" Order="3"
+               Condition='WixAppFolder = "WixPerMachineFolder"' />
+    </UI>
+
+    <!-- Clear ALLUSERS during interactive UI startup when defaulting to per-user
+         (Scope="perUserOrMachine" sets ALLUSERS=2 and MSIINSTALLPERUSER=1).
+         This keeps AdvancedWelcomeEulaDlg showing DescriptionPerUser + InstallNoShield
+         and ensures Privileged users still default to WixPerUserFolder unless they switch.
+         Silent installs skip InstallUISequence and respect ALLUSERS/MSIINSTALLPERUSER directly. -->
+    <CustomAction Id="InitPerUserUiAllUsers"
+                  Property="ALLUSERS"
+                  Value=""
+                  Execute="immediate" />
+
     <!-- WiX v5 WixUI_Advanced defaults WixPerMachineFolder to [ProgramFilesFolder] (x86).
          Override it to [ProgramFiles64Folder] for x64 per-machine installations. -->
     <CustomAction Id="FixWixPerMachineFolder"
                   Property="WixPerMachineFolder"
                   Value="[ProgramFiles64Folder][ApplicationFolderName]"
                   Execute="immediate" />
+
+    <!-- Restore remembered install directory for matching scope before default folder assignment -->
+    <CustomAction Id="RestorePerUserInstallDir"
+                  Property="APPLICATIONFOLDER"
+                  Value="[SAVED_INSTALLDIR_USER]"
+                  Execute="immediate" />
+    <CustomAction Id="RestorePerMachineInstallDir"
+                  Property="APPLICATIONFOLDER"
+                  Value="[SAVED_INSTALLDIR_MACHINE]"
+                  Execute="immediate" />
+
     <InstallUISequence>
-      <Custom Action="FixWixPerMachineFolder" After="WixSetDefaultPerMachineFolder" />
+      <Custom Action="InitPerUserUiAllUsers"
+              After="AppSearch"
+              Condition="NOT Installed AND ALLUSERS=2 AND MSIINSTALLPERUSER=1" />
+      <Custom Action="RestorePerUserInstallDir"
+              Before="WixSetPerUserFolder"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_USER AND ($(var.IsPerUser))' />
+      <Custom Action="RestorePerMachineInstallDir"
+              Before="WixSetPerUserFolder"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_MACHINE AND ($(var.IsPerMachine))' />
+      <Custom Action="FixWixPerMachineFolder"
+              After="WixSetDefaultPerMachineFolder" />
     </InstallUISequence>
+
     <InstallExecuteSequence>
-      <Custom Action="FixWixPerMachineFolder" After="WixSetDefaultPerMachineFolder" />
+      <Custom Action="RestorePerUserInstallDir"
+              Before="WixSetPerUserFolder"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_USER AND ($(var.IsPerUser))' />
+      <Custom Action="RestorePerMachineInstallDir"
+              Before="WixSetPerUserFolder"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_MACHINE AND ($(var.IsPerMachine))' />
+      <Custom Action="FixWixPerMachineFolder"
+              After="WixSetDefaultPerMachineFolder" />
     </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -46,7 +115,15 @@
 
     <ComponentGroup Id="MainComponents">
       <Component Id="TermcExe" Guid="*" Directory="APPLICATIONFOLDER">
-        <File Id="TermcExeFile" Source="$(var.ExePath)" KeyPath="yes" />
+        <File Id="TermcExeFile" Source="$(var.ExePath)" KeyPath="yes">
+          <!-- Advertised shortcut binds directly to TermcExeFile with no HKCU KeyPath residue
+               and works cleanly in both per-user and per-machine scopes (0 ICE38/43/57/69/105). -->
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Termc"
+                    Description="Termc - Native Terminal Emulator"
+                    Icon="TermcIcon.ico"
+                    WorkingDirectory="APPLICATIONFOLDER"
+                    Advertise="yes" />
+        </File>
       </Component>
       <Component Id="LicenseFile" Guid="*" Directory="APPLICATIONFOLDER">
         <File Id="LicenseFile" Source="$(var.LicensePath)" KeyPath="yes" />
@@ -54,23 +131,16 @@
       <Component Id="ReadmeFile" Guid="*" Directory="APPLICATIONFOLDER">
         <File Id="ReadmeFile" Source="$(var.ReadmePath)" KeyPath="yes" />
       </Component>
-    </ComponentGroup>
-
-    <ComponentGroup Id="StartMenuComponents">
-      <Component Id="StartMenuShortcut" Guid="*" Directory="ProgramMenuFolder">
-        <Shortcut Id="StartMenuShortcut" Name="Termc"
-                  Description="Termc - Native Terminal Emulator"
-                  Target="[APPLICATIONFOLDER]termc.exe"
-                  Icon="TermcIcon.ico"
-                  WorkingDirectory="APPLICATIONFOLDER" />
-        <RegistryValue Root="HKCU" Key="Software\nqcpn\Termc"
-                       Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      <Component Id="InstallDirRegistry" Guid="*" Directory="APPLICATIONFOLDER">
+        <RegistryValue Root="HKMU" Key="Software\nqcpn\Termc"
+                       Name="InstallDir" Type="string" Value="[APPLICATIONFOLDER]" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
     <ComponentGroup Id="DesktopComponents">
-      <Component Id="DesktopShortcut" Guid="*" Directory="DesktopFolder">
-        <Shortcut Id="DesktopShortcut" Name="Termc"
+      <Component Id="DesktopShortcutUser" Guid="*" Directory="DesktopFolder"
+                 Condition="$(var.IsPerUser)">
+        <Shortcut Id="DesktopShortcutUser" Name="Termc"
                   Description="Termc - Native Terminal Emulator"
                   Target="[APPLICATIONFOLDER]termc.exe"
                   Icon="TermcIcon.ico"
@@ -78,26 +148,40 @@
         <RegistryValue Root="HKCU" Key="Software\nqcpn\Termc"
                        Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
+      <Component Id="DesktopShortcutMachine" Guid="*" Directory="DesktopFolder"
+                 Condition="$(var.IsPerMachine)">
+        <!-- Uses HKMU (resolves to HKLM in per-machine scope) to avoid HKCU residue on
+             multi-user/cross-admin uninstall. Target uses [APPLICATIONFOLDER]termc.exe
+             because cross-feature [#TermcExeFile] triggers a hard ICE69 error. -->
+        <Shortcut Id="DesktopShortcutMachine" Name="Termc"
+                  Description="Termc - Native Terminal Emulator"
+                  Target="[APPLICATIONFOLDER]termc.exe"
+                  Icon="TermcIcon.ico"
+                  WorkingDirectory="APPLICATIONFOLDER" />
+        <RegistryValue Root="HKMU" Key="Software\nqcpn\Termc"
+                       Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <ComponentGroup Id="PathComponents">
-      <Component Id="PathUserComponent" Guid="*" Directory="APPLICATIONFOLDER" Condition="NOT ALLUSERS">
+      <Component Id="PathUserComponent" Guid="*" Directory="APPLICATIONFOLDER"
+                 Condition="$(var.IsPerUser)">
         <Environment Id="TermcUserPath" Name="PATH" Value="[APPLICATIONFOLDER]"
                      Permanent="no" Part="last" Action="set" System="no" />
         <RegistryValue Root="HKCU" Key="Software\nqcpn\Termc"
                        Name="PathUserEntry" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="PathMachineComponent" Guid="*" Directory="APPLICATIONFOLDER" Condition="ALLUSERS">
+      <Component Id="PathMachineComponent" Guid="*" Directory="APPLICATIONFOLDER"
+                 Condition="$(var.IsPerMachine)">
         <Environment Id="TermcMachinePath" Name="PATH" Value="[APPLICATIONFOLDER]"
                      Permanent="no" Part="last" Action="set" System="yes" />
-        <RegistryValue Root="HKLM" Key="Software\nqcpn\Termc"
+        <RegistryValue Root="HKMU" Key="Software\nqcpn\Termc"
                        Name="PathMachineEntry" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
     <Feature Id="MainFeature" Title="Termc" Level="1" AllowAbsent="no">
       <ComponentGroupRef Id="MainComponents" />
-      <ComponentGroupRef Id="StartMenuComponents" />
     </Feature>
 
     <Feature Id="PathFeature" Title="Add to PATH" Level="1">

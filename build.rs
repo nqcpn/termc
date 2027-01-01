@@ -11,6 +11,8 @@ fn main() {
             .set("FileDescription", "Termc - Native Terminal Emulator")
             .set("CompanyName", "nqcpn")
             .set("LegalCopyright", "Copyright (c) 2026 nqcpn")
+            .set("OriginalFilename", "termc.exe")
+            .set("InternalName", "termc")
             .set("FileVersion", &version)
             .set("ProductVersion", &version);
         res.compile()
