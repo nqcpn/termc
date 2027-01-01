@@ -131,7 +131,7 @@
           <Publish Event="NewDialog" Value="LicenseAgreementDlg" Order="2" Condition="NOT Installed AND NOT Privileged" />
           <Publish Event="NewDialog" Value="MaintenanceTypeDlg" Order="3" Condition="Installed" />
         </Control>
-        <Control Id="Next" Type="PushButton" X="240" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
           <Publish Event="DoAction" Value="WixUIValidatePath_X64" Order="1" Condition="NOT Installed AND NOT WIXUI_DONTVALIDATEPATH" />
           <Publish Event="SpawnDialog" Value="InvalidDirDlg" Order="2" Condition='NOT Installed AND NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;"1"' />
           <Publish Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="3" Condition='NOT Installed AND (WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1")' />
@@ -217,6 +217,16 @@
                   Value="WixPerMachineFolder"
                   Execute="immediate" />
 
+    <!-- Normalize CLI "0" values to empty string during interactive UI startup so CheckBoxes render unchecked -->
+    <CustomAction Id="NormalizeUiAddToPath"
+                  Property="INSTALL_ADD_TO_PATH"
+                  Value=""
+                  Execute="immediate" />
+    <CustomAction Id="NormalizeUiDesktopShortcut"
+                  Property="INSTALL_DESKTOP_SHORTCUT"
+                  Value=""
+                  Execute="immediate" />
+
     <!-- Default scope folders (using ProgramFiles64Folder for x64 per-machine installs).
          Use Termc-prefixed IDs to avoid pulling in WixUI_Advanced's fragment. -->
     <CustomAction Id="TermcSetDefaultPerUserFolder"
@@ -289,6 +299,12 @@
       <Custom Action="TermcSetPerMachineFolder"
               Before="CostFinalize"
               Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND ($(var.IsPerMachine))' />
+      <Custom Action="NormalizeUiAddToPath"
+              Before="CostFinalize"
+              Condition='INSTALL_ADD_TO_PATH = "0"' />
+      <Custom Action="NormalizeUiDesktopShortcut"
+              Before="CostFinalize"
+              Condition='INSTALL_DESKTOP_SHORTCUT = "0"' />
     </InstallUISequence>
 
     <InstallExecuteSequence>
@@ -386,12 +402,12 @@
     </Feature>
 
     <Feature Id="PathFeature" Title="Add to PATH" Level="1">
-      <Level Value="0" Condition='INSTALL_ADD_TO_PATH = "0"' />
+      <Level Value="2" Condition='NOT INSTALL_ADD_TO_PATH OR INSTALL_ADD_TO_PATH = "0"' />
       <ComponentGroupRef Id="PathComponents" />
     </Feature>
 
     <Feature Id="DesktopFeature" Title="Desktop Shortcut" Level="1">
-      <Level Value="0" Condition='INSTALL_DESKTOP_SHORTCUT = "0"' />
+      <Level Value="2" Condition='NOT INSTALL_DESKTOP_SHORTCUT OR INSTALL_DESKTOP_SHORTCUT = "0"' />
       <ComponentGroupRef Id="DesktopComponents" />
     </Feature>
 
