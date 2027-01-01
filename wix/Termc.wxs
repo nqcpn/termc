@@ -1,0 +1,415 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <?define IsPerUser = "NOT ALLUSERS OR (ALLUSERS=2 AND MSIINSTALLPERUSER=1)" ?>
+  <?define IsPerMachine = "ALLUSERS=1 OR (ALLUSERS=2 AND NOT MSIINSTALLPERUSER)" ?>
+
+  <Package Name="Termc"
+           Manufacturer="nqcpn"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="C7227A25-CAEF-4436-A100-5E942DB46F52"
+           Scope="perUserOrMachine"
+           InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+                  AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Per-User / Per-Machine installation scope -->
+    <Property Id="ApplicationFolderName" Value="Termc" />
+    <Property Id="WixAppFolder" Value="WixPerUserFolder" />
+    <Property Id="TERMC_ACTIVE_SCOPE" Value="WixPerUserFolder" />
+    <Property Id="WIXUI_INSTALLDIR" Value="APPLICATIONFOLDER" />
+    <Property Id="APPLICATIONFOLDER" Secure="yes" />
+    <Property Id="INSTALL_ADD_TO_PATH" Value="1" Secure="yes" />
+    <Property Id="INSTALL_DESKTOP_SHORTCUT" Value="1" Secure="yes" />
+
+    <!-- Remember previous install directory per scope for MajorUpgrade -->
+    <Property Id="SAVED_INSTALLDIR_USER" Secure="yes">
+      <RegistrySearch Id="SavedInstallDirUserSearch"
+                      Root="HKCU"
+                      Key="Software\nqcpn\Termc"
+                      Name="InstallDir"
+                      Type="raw" />
+    </Property>
+    <Property Id="SAVED_INSTALLDIR_MACHINE" Secure="yes">
+      <RegistrySearch Id="SavedInstallDirMachineSearch"
+                      Root="HKLM"
+                      Key="Software\nqcpn\Termc"
+                      Name="InstallDir"
+                      Type="raw" />
+    </Property>
+
+    <!-- Control Panel (ARP) metadata -->
+    <Icon Id="TermcIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="TermcIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/nqcpn/termc" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/nqcpn/termc/issues" />
+
+    <!-- Custom 5-step wizard exposing scope and native option checkboxes directly:
+         WelcomeDlg -> LicenseAgreementDlg -> InstallScopeDlg (Privileged only)
+         -> TermcOptionsDlg -> VerifyReadyDlg -> ProgressDlg -> ExitDialog -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfPath)" />
+    <WixVariable Id="WixUISupportPerUser" Value="1" />
+    <WixVariable Id="WixUISupportPerMachine" Value="1" />
+
+    <UIRef Id="WixUI_Common" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+
+    <UI Id="TermcWixUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <TextStyle Id="WixUI_Font_Emphasized" FaceName="Tahoma" Size="8" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="WelcomeDlg" />
+      <DialogRef Id="LicenseAgreementDlg" />
+      <DialogRef Id="InstallScopeDlg" />
+      <DialogRef Id="VerifyReadyDlg" />
+      <DialogRef Id="MaintenanceWelcomeDlg" />
+      <DialogRef Id="MaintenanceTypeDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="InvalidDirDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="ExitDialog" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" Condition="1" />
+
+      <!-- WelcomeDlg -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="LicenseAgreementDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+
+      <!-- LicenseAgreementDlg -->
+      <Publish Dialog="LicenseAgreementDlg" Control="Print" Event="DoAction" Value="WixUIPrintEula_X64" Condition="1" />
+      <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="1" />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="InstallScopeDlg" Condition='LicenseAccepted = "1" AND Privileged' />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="TermcOptionsDlg" Condition='LicenseAccepted = "1" AND NOT Privileged' />
+
+      <!-- InstallScopeDlg (directly in main flow for Privileged users; defaults to WixPerUserFolder) -->
+      <Publish Dialog="InstallScopeDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg" Condition="1" />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="ALLUSERS" Value="{}" Order="1" Condition='WixAppFolder = "WixPerUserFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="MSIINSTALLPERUSER" Value="1" Order="1" Condition='WixAppFolder = "WixPerUserFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="ALLUSERS" Value="1" Order="2" Condition='WixAppFolder = "WixPerMachineFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="MSIINSTALLPERUSER" Value="{}" Order="2" Condition='WixAppFolder = "WixPerMachineFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="APPLICATIONFOLDER" Value="[WixPerUserFolder]" Order="3" Condition='WixAppFolder = "WixPerUserFolder" AND WixAppFolder &lt;&gt; TERMC_ACTIVE_SCOPE' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="APPLICATIONFOLDER" Value="[WixPerMachineFolder]" Order="4" Condition='WixAppFolder = "WixPerMachineFolder" AND WixAppFolder &lt;&gt; TERMC_ACTIVE_SCOPE' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="TERMC_ACTIVE_SCOPE" Value="[WixAppFolder]" Order="5" Condition="WixAppFolder &lt;&gt; TERMC_ACTIVE_SCOPE" />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Event="NewDialog" Value="TermcOptionsDlg" Order="6" Condition="1" />
+
+      <!-- Combined destination folder + native checkbox options dialog (replaces InstallDirDlg + CustomizeDlg) -->
+      <Dialog Id="TermcOptionsDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="260" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Destination Folder and Options" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="Choose the destination folder and optional setup tasks." />
+
+        <Control Id="FolderLabel" Type="Text" X="25" Y="62" Width="320" Height="12" Text="Install [ProductName] to:" HideCondition="Installed" />
+        <Control Id="Folder" Type="PathEdit" X="25" Y="78" Width="254" Height="18" Property="WIXUI_INSTALLDIR" Indirect="yes" HideCondition="Installed" DisableCondition="Installed" />
+        <Control Id="ChangeFolder" Type="PushButton" X="287" Y="78" Width="58" Height="18" Text="&amp;Change..." HideCondition="Installed" DisableCondition="Installed">
+          <Publish Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1" Condition="1" />
+          <Publish Event="SpawnDialog" Value="TermcBrowseDlg" Order="2" Condition="1" />
+        </Control>
+
+        <Control Id="MaintenanceFolderNote" Type="Text" X="25" Y="68" Width="320" Height="24" Text="Choose which optional PATH integration and shortcut to keep installed:" HideCondition="NOT Installed" ShowCondition="Installed" />
+
+        <Control Id="OptionsLabel" Type="Text" X="25" Y="114" Width="320" Height="12" Text="{\WixUI_Font_Emphasized}Options" />
+        <Control Id="AddToPathCheckBox" Type="CheckBox" X="25" Y="134" Width="320" Height="17" Property="INSTALL_ADD_TO_PATH" CheckBoxValue="1" Text="Add &amp;Termc to PATH" />
+        <Control Id="AddToPathHint" Type="Text" X="41" Y="151" Width="304" Height="13" Text="Allows launching termc from PowerShell, Command Prompt, or Windows Terminal." />
+        <Control Id="DesktopShortcutCheckBox" Type="CheckBox" X="25" Y="174" Width="320" Height="17" Property="INSTALL_DESKTOP_SHORTCUT" CheckBoxValue="1" Text="Create &amp;Desktop shortcut" />
+        <Control Id="DesktopShortcutHint" Type="Text" X="41" Y="191" Width="304" Height="13" Text="Adds a Termc shortcut icon to the desktop." />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="InstallScopeDlg" Order="1" Condition="NOT Installed AND Privileged" />
+          <Publish Event="NewDialog" Value="LicenseAgreementDlg" Order="2" Condition="NOT Installed AND NOT Privileged" />
+          <Publish Event="NewDialog" Value="MaintenanceTypeDlg" Order="3" Condition="Installed" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Event="DoAction" Value="WixUIValidatePath_X64" Order="1" Condition="NOT Installed AND NOT WIXUI_DONTVALIDATEPATH" />
+          <Publish Event="SpawnDialog" Value="InvalidDirDlg" Order="2" Condition='NOT Installed AND NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;"1"' />
+          <Publish Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="3" Condition='NOT Installed AND (WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1")' />
+          <Publish Event="AddLocal" Value="PathFeature" Order="4" Condition='(Installed OR WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1") AND INSTALL_ADD_TO_PATH = "1"' />
+          <Publish Event="Remove" Value="PathFeature" Order="5" Condition='(Installed OR WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1") AND NOT INSTALL_ADD_TO_PATH' />
+          <Publish Event="AddLocal" Value="DesktopFeature" Order="6" Condition='(Installed OR WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1") AND INSTALL_DESKTOP_SHORTCUT = "1"' />
+          <Publish Event="Remove" Value="DesktopFeature" Order="7" Condition='(Installed OR WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1") AND NOT INSTALL_DESKTOP_SHORTCUT' />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="8" Condition='Installed OR WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" Order="1" Condition="1" />
+        </Control>
+      </Dialog>
+
+      <!-- Custom BrowseDlg clone without built-in unconditioned SetTargetPath/EndDialog rows,
+           guaranteeing strict validate-before-commit ordering for TermcOptionsDlg.ChangeFolder. -->
+      <Dialog Id="TermcBrowseDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="PathEdit" Type="PathEdit" X="25" Y="202" Width="320" Height="18" Property="_BrowseProperty" Indirect="yes" />
+        <Control Id="OK" Type="PushButton" X="240" Y="243" Width="56" Height="17" Default="yes" Text="OK">
+          <Publish Event="DoAction" Value="WixUIValidatePath_X64" Order="1" Condition="NOT WIXUI_DONTVALIDATEPATH" />
+          <Publish Event="SpawnDialog" Value="InvalidDirDlg" Order="2" Condition='NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;"1"' />
+          <Publish Event="SetTargetPath" Value="[_BrowseProperty]" Order="3" Condition='WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
+          <Publish Event="EndDialog" Value="Return" Order="4" Condition='WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="Reset" Value="0" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="ComboLabel" Type="Text" X="25" Y="58" Width="44" Height="10" TabSkip="no" Text="&amp;Look in:" />
+        <Control Id="DirectoryCombo" Type="DirectoryCombo" X="70" Y="55" Width="220" Height="80" Property="_BrowseProperty" Indirect="yes" Fixed="yes" Remote="yes" Removable="yes">
+          <Subscribe Event="IgnoreChange" Attribute="IgnoreChange" />
+        </Control>
+        <Control Id="WixUI_Bmp_Up" Type="PushButton" X="298" Y="55" Width="19" Height="19" ToolTip="Up one level" Icon="yes" FixedSize="yes" IconSize="16" Text="WixUI_Bmp_Up">
+          <Publish Event="DirectoryListUp" Value="0" Order="1" />
+        </Control>
+        <Control Id="NewFolder" Type="PushButton" X="325" Y="55" Width="19" Height="19" ToolTip="Create a new folder" Icon="yes" FixedSize="yes" IconSize="16" Text="WixUI_Bmp_New">
+          <Publish Event="DirectoryListNew" Value="0" Order="1" />
+        </Control>
+        <Control Id="DirectoryList" Type="DirectoryList" X="25" Y="83" Width="320" Height="98" Property="_BrowseProperty" Indirect="yes" Sunken="yes" TabSkip="no" />
+        <Control Id="PathLabel" Type="Text" X="25" Y="190" Width="320" Height="10" TabSkip="no" Text="&amp;Folder name:" />
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="Browse to the destination folder" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Change destination folder" />
+      </Dialog>
+
+      <!-- VerifyReadyDlg (action/Cancel events are built into VerifyReadyDlg.wxs) -->
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="TermcOptionsDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="TermcOptionsDlg" Order="2" Condition='Installed AND WixUI_InstallMode = "Change"' />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="3" Condition='Installed AND NOT PATCH AND WixUI_InstallMode &lt;&gt; "Change"' />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="4" Condition="Installed AND PATCH" />
+
+      <!-- Maintenance flow ([WixUI_InstallMode] events are built into MaintenanceTypeDlg.wxs) -->
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="1" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Property="INSTALL_ADD_TO_PATH" Value="1" Order="2" Condition="!PathFeature = 3" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Property="INSTALL_ADD_TO_PATH" Value="{}" Order="2" Condition="!PathFeature &lt;&gt; 3" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Property="INSTALL_DESKTOP_SHORTCUT" Value="1" Order="3" Condition="!DesktopFeature = 3" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Property="INSTALL_DESKTOP_SHORTCUT" Value="{}" Order="3" Condition="!DesktopFeature &lt;&gt; 3" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Event="NewDialog" Value="TermcOptionsDlg" Order="4" Condition="1" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2" Condition="1" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2" Condition="1" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" Condition="1" />
+    </UI>
+
+    <!-- Clear ALLUSERS during interactive UI startup when defaulting to per-user
+         (Scope="perUserOrMachine" sets ALLUSERS=2 and MSIINSTALLPERUSER=1).
+         This ensures Privileged users default to per-user and VerifyReadyDlg shows
+         InstallNoShield unless the user selects per-machine in InstallScopeDlg.
+         Silent installs skip InstallUISequence and respect ALLUSERS/MSIINSTALLPERUSER directly. -->
+    <CustomAction Id="InitPerUserUiAllUsers"
+                  Property="ALLUSERS"
+                  Value=""
+                  Execute="immediate" />
+
+    <!-- Sync InstallScopeDlg radio selection and active-scope tracker when UI starts in per-machine mode (e.g. ALLUSERS=1) -->
+    <CustomAction Id="InitPerMachineWixAppFolder"
+                  Property="WixAppFolder"
+                  Value="WixPerMachineFolder"
+                  Execute="immediate" />
+    <CustomAction Id="InitPerMachineActiveScope"
+                  Property="TERMC_ACTIVE_SCOPE"
+                  Value="WixPerMachineFolder"
+                  Execute="immediate" />
+
+    <!-- Normalize CLI "0" values to empty string during interactive UI startup so CheckBoxes render unchecked -->
+    <CustomAction Id="NormalizeUiAddToPath"
+                  Property="INSTALL_ADD_TO_PATH"
+                  Value=""
+                  Execute="immediate" />
+    <CustomAction Id="NormalizeUiDesktopShortcut"
+                  Property="INSTALL_DESKTOP_SHORTCUT"
+                  Value=""
+                  Execute="immediate" />
+
+    <!-- Default scope folders (using ProgramFiles64Folder for x64 per-machine installs).
+         Use Termc-prefixed IDs to avoid pulling in WixUI_Advanced's fragment. -->
+    <CustomAction Id="TermcSetDefaultPerUserFolder"
+                  Property="WixPerUserFolder"
+                  Value="[LocalAppDataFolder]Apps\[ApplicationFolderName]"
+                  Execute="immediate" />
+    <CustomAction Id="TermcSetDefaultPerMachineFolder"
+                  Property="WixPerMachineFolder"
+                  Value="[ProgramFiles64Folder][ApplicationFolderName]"
+                  Execute="immediate" />
+
+    <!-- Backfill saved custom directories into WixPerUserFolder / WixPerMachineFolder for GUI upgrades -->
+    <CustomAction Id="RestoreSavedPerUserFolder"
+                  Property="WixPerUserFolder"
+                  Value="[SAVED_INSTALLDIR_USER]"
+                  Execute="immediate" />
+    <CustomAction Id="RestoreSavedPerMachineFolder"
+                  Property="WixPerMachineFolder"
+                  Value="[SAVED_INSTALLDIR_MACHINE]"
+                  Execute="immediate" />
+
+    <!-- Restore remembered install directory for matching scope before default folder assignment -->
+    <CustomAction Id="RestorePerUserInstallDir"
+                  Property="APPLICATIONFOLDER"
+                  Value="[SAVED_INSTALLDIR_USER]"
+                  Execute="immediate" />
+    <CustomAction Id="RestorePerMachineInstallDir"
+                  Property="APPLICATIONFOLDER"
+                  Value="[SAVED_INSTALLDIR_MACHINE]"
+                  Execute="immediate" />
+
+    <CustomAction Id="TermcSetPerUserFolder"
+                  Property="APPLICATIONFOLDER"
+                  Value="[WixPerUserFolder]"
+                  Execute="immediate" />
+    <CustomAction Id="TermcSetPerMachineFolder"
+                  Property="APPLICATIONFOLDER"
+                  Value="[WixPerMachineFolder]"
+                  Execute="immediate" />
+
+    <InstallUISequence>
+      <Custom Action="InitPerUserUiAllUsers"
+              After="AppSearch"
+              Condition="NOT Installed AND ALLUSERS=2 AND MSIINSTALLPERUSER=1" />
+      <Custom Action="InitPerMachineWixAppFolder"
+              After="InitPerUserUiAllUsers"
+              Condition="NOT Installed AND ($(var.IsPerMachine))" />
+      <Custom Action="InitPerMachineActiveScope"
+              After="InitPerMachineWixAppFolder"
+              Condition="NOT Installed AND ($(var.IsPerMachine))" />
+      <Custom Action="TermcSetDefaultPerUserFolder"
+              Before="TermcSetDefaultPerMachineFolder" />
+      <Custom Action="TermcSetDefaultPerMachineFolder"
+              Before="RestoreSavedPerUserFolder" />
+      <Custom Action="RestoreSavedPerUserFolder"
+              Before="RestoreSavedPerMachineFolder"
+              Condition='ACTION="INSTALL" AND SAVED_INSTALLDIR_USER' />
+      <Custom Action="RestoreSavedPerMachineFolder"
+              Before="RestorePerUserInstallDir"
+              Condition='ACTION="INSTALL" AND SAVED_INSTALLDIR_MACHINE' />
+      <Custom Action="RestorePerUserInstallDir"
+              Before="RestorePerMachineInstallDir"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_USER AND ($(var.IsPerUser))' />
+      <Custom Action="RestorePerMachineInstallDir"
+              Before="TermcSetPerUserFolder"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_MACHINE AND ($(var.IsPerMachine))' />
+      <Custom Action="TermcSetPerUserFolder"
+              Before="TermcSetPerMachineFolder"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND ($(var.IsPerUser))' />
+      <Custom Action="TermcSetPerMachineFolder"
+              Before="CostFinalize"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND ($(var.IsPerMachine))' />
+      <Custom Action="NormalizeUiAddToPath"
+              Before="CostFinalize"
+              Condition='INSTALL_ADD_TO_PATH = "0"' />
+      <Custom Action="NormalizeUiDesktopShortcut"
+              Before="CostFinalize"
+              Condition='INSTALL_DESKTOP_SHORTCUT = "0"' />
+    </InstallUISequence>
+
+    <InstallExecuteSequence>
+      <Custom Action="TermcSetDefaultPerUserFolder"
+              Before="TermcSetDefaultPerMachineFolder" />
+      <Custom Action="TermcSetDefaultPerMachineFolder"
+              Before="RestorePerUserInstallDir" />
+      <Custom Action="RestorePerUserInstallDir"
+              Before="RestorePerMachineInstallDir"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_USER AND ($(var.IsPerUser))' />
+      <Custom Action="RestorePerMachineInstallDir"
+              Before="TermcSetPerUserFolder"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_MACHINE AND ($(var.IsPerMachine))' />
+      <Custom Action="TermcSetPerUserFolder"
+              Before="TermcSetPerMachineFolder"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND ($(var.IsPerUser))' />
+      <Custom Action="TermcSetPerMachineFolder"
+              Before="CostFinalize"
+              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND ($(var.IsPerMachine))' />
+    </InstallExecuteSequence>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="APPLICATIONFOLDER" Name="Termc" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="MainComponents">
+      <Component Id="TermcExe" Guid="*" Directory="APPLICATIONFOLDER">
+        <File Id="TermcExeFile" Source="$(var.ExePath)" KeyPath="yes">
+          <!-- Advertised shortcut binds directly to TermcExeFile with no HKCU KeyPath residue
+               and works cleanly in both per-user and per-machine scopes (0 ICE38/43/57/69/105). -->
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Termc"
+                    Description="Termc - Native Terminal Emulator"
+                    Icon="TermcIcon.ico"
+                    WorkingDirectory="APPLICATIONFOLDER"
+                    Advertise="yes" />
+        </File>
+      </Component>
+      <Component Id="LicenseFile" Guid="*" Directory="APPLICATIONFOLDER">
+        <File Id="LicenseFile" Source="$(var.LicensePath)" KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeFile" Guid="*" Directory="APPLICATIONFOLDER">
+        <File Id="ReadmeFile" Source="$(var.ReadmePath)" KeyPath="yes" />
+      </Component>
+      <Component Id="InstallDirRegistry" Guid="*" Directory="APPLICATIONFOLDER">
+        <RegistryValue Root="HKMU" Key="Software\nqcpn\Termc"
+                       Name="InstallDir" Type="string" Value="[APPLICATIONFOLDER]" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="DesktopComponents">
+      <Component Id="DesktopShortcutUser" Guid="*" Directory="DesktopFolder"
+                 Condition="$(var.IsPerUser)">
+        <Shortcut Id="DesktopShortcutUser" Name="Termc"
+                  Description="Termc - Native Terminal Emulator"
+                  Target="[APPLICATIONFOLDER]termc.exe"
+                  Icon="TermcIcon.ico"
+                  WorkingDirectory="APPLICATIONFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\nqcpn\Termc"
+                       Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="DesktopShortcutMachine" Guid="*" Directory="DesktopFolder"
+                 Condition="$(var.IsPerMachine)">
+        <!-- Uses HKMU (resolves to HKLM in per-machine scope) to avoid HKCU residue on
+             multi-user/cross-admin uninstall. Target uses [APPLICATIONFOLDER]termc.exe
+             because cross-feature [#TermcExeFile] triggers a hard ICE69 error. -->
+        <Shortcut Id="DesktopShortcutMachine" Name="Termc"
+                  Description="Termc - Native Terminal Emulator"
+                  Target="[APPLICATIONFOLDER]termc.exe"
+                  Icon="TermcIcon.ico"
+                  WorkingDirectory="APPLICATIONFOLDER" />
+        <RegistryValue Root="HKMU" Key="Software\nqcpn\Termc"
+                       Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="PathComponents">
+      <Component Id="PathUserComponent" Guid="*" Directory="APPLICATIONFOLDER"
+                 Condition="$(var.IsPerUser)">
+        <Environment Id="TermcUserPath" Name="PATH" Value="[APPLICATIONFOLDER]"
+                     Permanent="no" Part="last" Action="set" System="no" />
+        <RegistryValue Root="HKCU" Key="Software\nqcpn\Termc"
+                       Name="PathUserEntry" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="PathMachineComponent" Guid="*" Directory="APPLICATIONFOLDER"
+                 Condition="$(var.IsPerMachine)">
+        <Environment Id="TermcMachinePath" Name="PATH" Value="[APPLICATIONFOLDER]"
+                     Permanent="no" Part="last" Action="set" System="yes" />
+        <RegistryValue Root="HKMU" Key="Software\nqcpn\Termc"
+                       Name="PathMachineEntry" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Termc" Level="1" AllowAbsent="no" ConfigurableDirectory="APPLICATIONFOLDER">
+      <ComponentGroupRef Id="MainComponents" />
+    </Feature>
+
+    <Feature Id="PathFeature" Title="Add to PATH" Level="1">
+      <Level Value="2" Condition='NOT INSTALL_ADD_TO_PATH OR INSTALL_ADD_TO_PATH = "0"' />
+      <ComponentGroupRef Id="PathComponents" />
+    </Feature>
+
+    <Feature Id="DesktopFeature" Title="Desktop Shortcut" Level="1">
+      <Level Value="2" Condition='NOT INSTALL_DESKTOP_SHORTCUT OR INSTALL_DESKTOP_SHORTCUT = "0"' />
+      <ComponentGroupRef Id="DesktopComponents" />
+    </Feature>
+
+  </Package>
+</Wix>

@@ -10,6 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.ref_name }}
 
 jobs:
   build-windows:
@@ -31,15 +32,66 @@ jobs:
       - name: Package release archive
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $stage = "dist/termc-$tag-x86_64-pc-windows-msvc"
           $zip = "dist/termc-$tag-x86_64-pc-windows-msvc.zip"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/termc.exe $stage/
-          Copy-Item LICENSE, README.md $stage/
-          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
-          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-          "$hash  $(Split-Path $zip -Leaf)" | Set-Content -Encoding utf8 "dist/SHA256SUMS.txt"
+          Copy-Item -LiteralPath target/release/termc.exe -Destination $stage/
+          Copy-Item -LiteralPath LICENSE, README.md -Destination $stage/
+          Compress-Archive -LiteralPath "$stage/termc.exe", "$stage/LICENSE", "$stage/README.md" -DestinationPath $zip -Force
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $toolsDir = Join-Path $env:USERPROFILE ".dotnet\tools"
+          $wixExe = Join-Path $toolsDir "wix.exe"
+          dotnet tool update --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "dotnet tool update wix failed with exit code $LASTEXITCODE" }
+          $toolsDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $wixExe extension add -g WixToolset.UI.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add failed with exit code $LASTEXITCODE" }
+
+      - name: Build Windows MSI installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pwsh -File scripts/build-msi.ps1 -Tag $env:RELEASE_TAG -OutputDir dist -SkipCargoBuild
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Validate Windows MSI installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $wixExe = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
+          $msi = Join-Path "dist" "termc-$($env:RELEASE_TAG)-x86_64-pc-windows-msvc.msi"
+          # Suppress only ICE57: DesktopShortcutMachine is conditioned on per-machine scope
+          # where DesktopFolder maps to Public Desktop and HKMU maps to HKLM, which static
+          # ICE57 validation does not evaluate.
+          & $wixExe msi validate -sice ICE57 $msi
+          if ($LASTEXITCODE -ne 0) { throw "wix msi validate failed with exit code $LASTEXITCODE" }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $files = @(Get-ChildItem -LiteralPath dist -File |
+            Where-Object { $_.Extension -in ".zip", ".msi" } |
+            Sort-Object Name)
+          if ($files.Count -ne 2) {
+            throw "Expected exactly 2 release artifacts (.zip and .msi) in dist/, found $($files.Count): $($files.Name -join ', ')"
+          }
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLower()
+            "$hash  $($file.Name)"
+          }
+          $lines | Set-Content -Encoding utf8 -LiteralPath "dist/SHA256SUMS.txt"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -47,4 +99,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.zip
+            dist/*.msi
             dist/SHA256SUMS.txt
