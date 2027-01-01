@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="Termc"
+           Manufacturer="nqcpn"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="C7227A25-CAEF-4436-A100-5E942DB46F52"
+           Scope="perUserOrMachine"
+           InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+                  AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Per-User / Per-Machine installation scope -->
+    <Property Id="ApplicationFolderName" Value="Termc" />
+    <Property Id="WixAppFolder" Value="WixPerUserFolder" />
+
+    <!-- Control Panel (ARP) metadata -->
+    <Icon Id="TermcIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="TermcIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/nqcpn/termc" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/nqcpn/termc/issues" />
+
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfPath)" />
+    <ui:WixUI Id="WixUI_Advanced" />
+
+    <!-- WiX v5 WixUI_Advanced defaults WixPerMachineFolder to [ProgramFilesFolder] (x86).
+         Override it to [ProgramFiles64Folder] for x64 per-machine installations. -->
+    <CustomAction Id="FixWixPerMachineFolder"
+                  Property="WixPerMachineFolder"
+                  Value="[ProgramFiles64Folder][ApplicationFolderName]"
+                  Execute="immediate" />
+    <InstallUISequence>
+      <Custom Action="FixWixPerMachineFolder" After="WixSetDefaultPerMachineFolder" />
+    </InstallUISequence>
+    <InstallExecuteSequence>
+      <Custom Action="FixWixPerMachineFolder" After="WixSetDefaultPerMachineFolder" />
+    </InstallExecuteSequence>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="APPLICATIONFOLDER" Name="Termc" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="MainComponents">
+      <Component Id="TermcExe" Guid="*" Directory="APPLICATIONFOLDER">
+        <File Id="TermcExeFile" Source="$(var.ExePath)" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseFile" Guid="*" Directory="APPLICATIONFOLDER">
+        <File Id="LicenseFile" Source="$(var.LicensePath)" KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeFile" Guid="*" Directory="APPLICATIONFOLDER">
+        <File Id="ReadmeFile" Source="$(var.ReadmePath)" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="StartMenuComponents">
+      <Component Id="StartMenuShortcut" Guid="*" Directory="ProgramMenuFolder">
+        <Shortcut Id="StartMenuShortcut" Name="Termc"
+                  Description="Termc - Native Terminal Emulator"
+                  Target="[APPLICATIONFOLDER]termc.exe"
+                  Icon="TermcIcon.ico"
+                  WorkingDirectory="APPLICATIONFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\nqcpn\Termc"
+                       Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="DesktopComponents">
+      <Component Id="DesktopShortcut" Guid="*" Directory="DesktopFolder">
+        <Shortcut Id="DesktopShortcut" Name="Termc"
+                  Description="Termc - Native Terminal Emulator"
+                  Target="[APPLICATIONFOLDER]termc.exe"
+                  Icon="TermcIcon.ico"
+                  WorkingDirectory="APPLICATIONFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\nqcpn\Termc"
+                       Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="PathComponents">
+      <Component Id="PathUserComponent" Guid="*" Directory="APPLICATIONFOLDER" Condition="NOT ALLUSERS">
+        <Environment Id="TermcUserPath" Name="PATH" Value="[APPLICATIONFOLDER]"
+                     Permanent="no" Part="last" Action="set" System="no" />
+        <RegistryValue Root="HKCU" Key="Software\nqcpn\Termc"
+                       Name="PathUserEntry" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="PathMachineComponent" Guid="*" Directory="APPLICATIONFOLDER" Condition="ALLUSERS">
+        <Environment Id="TermcMachinePath" Name="PATH" Value="[APPLICATIONFOLDER]"
+                     Permanent="no" Part="last" Action="set" System="yes" />
+        <RegistryValue Root="HKLM" Key="Software\nqcpn\Termc"
+                       Name="PathMachineEntry" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Termc" Level="1" AllowAbsent="no">
+      <ComponentGroupRef Id="MainComponents" />
+      <ComponentGroupRef Id="StartMenuComponents" />
+    </Feature>
+
+    <Feature Id="PathFeature" Title="Add to PATH" Level="1">
+      <ComponentGroupRef Id="PathComponents" />
+    </Feature>
+
+    <Feature Id="DesktopFeature" Title="Desktop Shortcut" Level="1">
+      <ComponentGroupRef Id="DesktopComponents" />
+    </Feature>
+
+  </Package>
+</Wix>

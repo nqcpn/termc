@@ -39,7 +39,22 @@
 
 ### 下载预编译版本
 
-前往 [Releases](https://github.com/nqcpn/termc/releases) 下载对应平台的压缩包，解压后直接运行 `termc.exe`。
+前往 [Releases](https://github.com/nqcpn/termc/releases) 下载对应版本：
+
+- **Windows 安装包（`.msi`）**：推荐下载 `termc-<tag>-x86_64-pc-windows-msvc.msi`。默认免 UAC 每用户安装（可在安装向导中切换为“为所有用户安装”至 `Program Files\Termc`），并自动创建开始菜单快捷方式；安装时可按需勾选 **Add to PATH** 与 **Desktop Shortcut**（卸载时自动清理）。
+- **便携版压缩包（`.zip`）**：下载 `termc-<tag>-x86_64-pc-windows-msvc.zip`，解压后直接运行 `termc.exe`。
+
+### 本地构建 MSI 安装包
+
+在已安装 `.NET 8 SDK` 与锁定版本 WiX v5 工具链的环境中，可直接运行一键脚本生成 `.msi`：
+
+```powershell
+dotnet tool install --global wix --version 5.0.2
+wix extension add -g WixToolset.UI.wixext/5.0.2
+.\scripts\build-msi.ps1
+```
+
+若已编译好 `target\release\termc.exe`，可附加 `-SkipCargoBuild` 跳过 Cargo 编译；也可通过 `-Tag` 与 `-OutputDir` 指定发布标签和输出目录。
 
 ### 从源码编译
 
