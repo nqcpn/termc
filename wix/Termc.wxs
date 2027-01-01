@@ -20,6 +20,7 @@
     <!-- Per-User / Per-Machine installation scope -->
     <Property Id="ApplicationFolderName" Value="Termc" />
     <Property Id="WixAppFolder" Value="WixPerUserFolder" />
+    <Property Id="TERMC_ACTIVE_SCOPE" Value="WixPerUserFolder" />
     <Property Id="WIXUI_INSTALLDIR" Value="APPLICATIONFOLDER" />
     <Property Id="APPLICATIONFOLDER" Secure="yes" />
 
@@ -90,27 +91,68 @@
       <!-- LicenseAgreementDlg -->
       <Publish Dialog="LicenseAgreementDlg" Control="Print" Event="DoAction" Value="WixUIPrintEula_X64" Condition="1" />
       <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="1" />
-      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="InstallScopeDlg" Condition='LicenseAccepted = "1"' />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="InstallScopeDlg" Condition='LicenseAccepted = "1" AND Privileged' />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Condition='LicenseAccepted = "1" AND NOT Privileged' />
 
-      <!-- InstallScopeDlg (directly in main flow; defaults to WixPerUserFolder) -->
+      <!-- InstallScopeDlg (directly in main flow for Privileged users; defaults to WixPerUserFolder) -->
       <Publish Dialog="InstallScopeDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg" Condition="1" />
-      <Publish Dialog="InstallScopeDlg" Control="Next" Property="WixAppFolder" Value="WixPerUserFolder" Order="1" Condition="1 AND NOT Privileged" />
-      <Publish Dialog="InstallScopeDlg" Control="Next" Property="ALLUSERS" Value="{}" Order="2" Condition='WixAppFolder = "WixPerUserFolder"' />
-      <Publish Dialog="InstallScopeDlg" Control="Next" Property="MSIINSTALLPERUSER" Value="1" Order="2" Condition='WixAppFolder = "WixPerUserFolder"' />
-      <Publish Dialog="InstallScopeDlg" Control="Next" Property="ALLUSERS" Value="1" Order="3" Condition='WixAppFolder = "WixPerMachineFolder"' />
-      <Publish Dialog="InstallScopeDlg" Control="Next" Property="MSIINSTALLPERUSER" Value="{}" Order="3" Condition='WixAppFolder = "WixPerMachineFolder"' />
-      <Publish Dialog="InstallScopeDlg" Control="Next" Property="APPLICATIONFOLDER" Value="[WixPerUserFolder]" Order="4" Condition='WixAppFolder = "WixPerUserFolder"' />
-      <Publish Dialog="InstallScopeDlg" Control="Next" Property="APPLICATIONFOLDER" Value="[WixPerMachineFolder]" Order="5" Condition='WixAppFolder = "WixPerMachineFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="ALLUSERS" Value="{}" Order="1" Condition='WixAppFolder = "WixPerUserFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="MSIINSTALLPERUSER" Value="1" Order="1" Condition='WixAppFolder = "WixPerUserFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="ALLUSERS" Value="1" Order="2" Condition='WixAppFolder = "WixPerMachineFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="MSIINSTALLPERUSER" Value="{}" Order="2" Condition='WixAppFolder = "WixPerMachineFolder"' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="APPLICATIONFOLDER" Value="[WixPerUserFolder]" Order="3" Condition='WixAppFolder = "WixPerUserFolder" AND WixAppFolder &lt;&gt; TERMC_ACTIVE_SCOPE' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="APPLICATIONFOLDER" Value="[WixPerMachineFolder]" Order="4" Condition='WixAppFolder = "WixPerMachineFolder" AND WixAppFolder &lt;&gt; TERMC_ACTIVE_SCOPE' />
+      <Publish Dialog="InstallScopeDlg" Control="Next" Property="TERMC_ACTIVE_SCOPE" Value="[WixAppFolder]" Order="5" Condition="WixAppFolder &lt;&gt; TERMC_ACTIVE_SCOPE" />
       <Publish Dialog="InstallScopeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="6" Condition="1" />
 
       <!-- InstallDirDlg -->
-      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="InstallScopeDlg" Condition="1" />
-      <Publish Dialog="InstallDirDlg" Control="Next" Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1" Condition="1" />
-      <Publish Dialog="InstallDirDlg" Control="Next" Event="DoAction" Value="WixUIValidatePath_X64" Order="2" Condition="NOT WIXUI_DONTVALIDATEPATH" />
-      <Publish Dialog="InstallDirDlg" Control="Next" Event="SpawnDialog" Value="InvalidDirDlg" Order="3" Condition='NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;"1"' />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="InstallScopeDlg" Condition="Privileged" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg" Condition="NOT Privileged" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="DoAction" Value="WixUIValidatePath_X64" Order="1" Condition="NOT WIXUI_DONTVALIDATEPATH" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SpawnDialog" Value="InvalidDirDlg" Order="2" Condition='NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;"1"' />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="3" Condition='WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
       <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="CustomizeDlg" Order="4" Condition='WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
       <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1" Condition="1" />
-      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Event="SpawnDialog" Value="BrowseDlg" Order="2" Condition="1" />
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Event="SpawnDialog" Value="TermcBrowseDlg" Order="2" Condition="1" />
+
+      <!-- Custom BrowseDlg clone without built-in unconditioned SetTargetPath/EndDialog rows,
+           guaranteeing strict validate-before-commit ordering for InstallDirDlg.ChangeFolder. -->
+      <Dialog Id="TermcBrowseDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="PathEdit" Type="PathEdit" X="25" Y="202" Width="320" Height="18" Property="_BrowseProperty" Indirect="yes" />
+        <Control Id="OK" Type="PushButton" X="240" Y="243" Width="56" Height="17" Default="yes" Text="OK">
+          <Publish Event="DoAction" Value="WixUIValidatePath_X64" Order="1" Condition="NOT WIXUI_DONTVALIDATEPATH" />
+          <Publish Event="SpawnDialog" Value="InvalidDirDlg" Order="2" Condition='NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;"1"' />
+          <Publish Event="SetTargetPath" Value="[_BrowseProperty]" Order="3" Condition='WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
+          <Publish Event="EndDialog" Value="Return" Order="4" Condition='WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="Reset" Value="0" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="ComboLabel" Type="Text" X="25" Y="58" Width="44" Height="10" TabSkip="no" Text="&amp;Look in:" />
+        <Control Id="DirectoryCombo" Type="DirectoryCombo" X="70" Y="55" Width="220" Height="80" Property="_BrowseProperty" Indirect="yes" Fixed="yes" Remote="yes" Removable="yes">
+          <Subscribe Event="IgnoreChange" Attribute="IgnoreChange" />
+        </Control>
+        <Control Id="WixUI_Bmp_Up" Type="PushButton" X="298" Y="55" Width="19" Height="19" ToolTip="Up one level" Icon="yes" FixedSize="yes" IconSize="16" Text="WixUI_Bmp_Up">
+          <Publish Event="DirectoryListUp" Value="0" Order="1" />
+        </Control>
+        <Control Id="NewFolder" Type="PushButton" X="325" Y="55" Width="19" Height="19" ToolTip="Create a new folder" Icon="yes" FixedSize="yes" IconSize="16" Text="WixUI_Bmp_New">
+          <Publish Event="DirectoryListNew" Value="0" Order="1" />
+        </Control>
+        <Control Id="DirectoryList" Type="DirectoryList" X="25" Y="83" Width="320" Height="98" Property="_BrowseProperty" Indirect="yes" Sunken="yes" TabSkip="no" />
+        <Control Id="PathLabel" Type="Text" X="25" Y="190" Width="320" Height="10" TabSkip="no" Text="&amp;Folder name:" />
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="Browse to the destination folder" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Change destination folder" />
+      </Dialog>
+
+      <!-- BrowseDlg (also keep validation events for built-in CustomizeDlg.Browse) -->
+      <Publish Dialog="BrowseDlg" Control="OK" Event="DoAction" Value="WixUIValidatePath_X64" Order="1" Condition="NOT WIXUI_DONTVALIDATEPATH" />
+      <Publish Dialog="BrowseDlg" Control="OK" Event="SpawnDialog" Value="InvalidDirDlg" Order="2" Condition='NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;"1"' />
+      <Publish Dialog="BrowseDlg" Control="OK" Event="SetTargetPath" Value="[_BrowseProperty]" Order="3" Condition='WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
+      <Publish Dialog="BrowseDlg" Control="OK" Event="EndDialog" Value="Return" Order="4" Condition='WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"' />
 
       <!-- CustomizeDlg -->
       <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="InstallDirDlg" Condition="NOT Installed" />
@@ -139,6 +181,16 @@
     <CustomAction Id="InitPerUserUiAllUsers"
                   Property="ALLUSERS"
                   Value=""
+                  Execute="immediate" />
+
+    <!-- Sync InstallScopeDlg radio selection and active-scope tracker when UI starts in per-machine mode (e.g. ALLUSERS=1) -->
+    <CustomAction Id="InitPerMachineWixAppFolder"
+                  Property="WixAppFolder"
+                  Value="WixPerMachineFolder"
+                  Execute="immediate" />
+    <CustomAction Id="InitPerMachineActiveScope"
+                  Property="TERMC_ACTIVE_SCOPE"
+                  Value="WixPerMachineFolder"
                   Execute="immediate" />
 
     <!-- Default scope folders (using ProgramFiles64Folder for x64 per-machine installs).
@@ -185,16 +237,22 @@
       <Custom Action="InitPerUserUiAllUsers"
               After="AppSearch"
               Condition="NOT Installed AND ALLUSERS=2 AND MSIINSTALLPERUSER=1" />
+      <Custom Action="InitPerMachineWixAppFolder"
+              After="InitPerUserUiAllUsers"
+              Condition="NOT Installed AND ($(var.IsPerMachine))" />
+      <Custom Action="InitPerMachineActiveScope"
+              After="InitPerMachineWixAppFolder"
+              Condition="NOT Installed AND ($(var.IsPerMachine))" />
       <Custom Action="TermcSetDefaultPerUserFolder"
               Before="TermcSetDefaultPerMachineFolder" />
       <Custom Action="TermcSetDefaultPerMachineFolder"
               Before="RestoreSavedPerUserFolder" />
       <Custom Action="RestoreSavedPerUserFolder"
               Before="RestoreSavedPerMachineFolder"
-              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_USER' />
+              Condition='ACTION="INSTALL" AND SAVED_INSTALLDIR_USER' />
       <Custom Action="RestoreSavedPerMachineFolder"
               Before="RestorePerUserInstallDir"
-              Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_MACHINE' />
+              Condition='ACTION="INSTALL" AND SAVED_INSTALLDIR_MACHINE' />
       <Custom Action="RestorePerUserInstallDir"
               Before="RestorePerMachineInstallDir"
               Condition='ACTION="INSTALL" AND NOT APPLICATIONFOLDER AND SAVED_INSTALLDIR_USER AND ($(var.IsPerUser))' />
