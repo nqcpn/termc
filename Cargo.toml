@@ -1,6 +1,6 @@
 [package]
 name = "termc"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A lightweight native terminal emulator inspired by Tabby, built with CPUI."
 license = "MIT"
